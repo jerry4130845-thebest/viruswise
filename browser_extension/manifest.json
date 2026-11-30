@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "VirusWise 网页防护",
+  "version": "0.1.0",
+  "description": "在网页打开或跳转时，用 Safe Browsing 查询网址风险。",
+  "minimum_chrome_version": "120",
+  "incognito": "not_allowed",
+  "permissions": [
+    "webNavigation",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://safebrowsing.googleapis.com/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; connect-src https://safebrowsing.googleapis.com"
+  },
+  "background": {
+    "service_worker": "background.mjs",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "VirusWise · 等待网页导航",
+    "default_popup": "popup.html"
+  }
+}

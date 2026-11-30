@@ -52,6 +52,8 @@ def _authorize(engine, allow_network, allow_upload, allow_system_effects):
         raise ScanError("Authorization flags must be booleans")
     if engine == 'defender' and allow_upload:
         raise ScanError("Upload authorization is only applicable to VirusTotal")
+    if engine == 'clamav' and (allow_network or allow_upload or allow_system_effects):
+        raise ScanError("ClamAV scans offline without upload or remediation")
 
 
 # 说明：下面名为 duration 的函数负责实现本模块中的一项具体功能。
@@ -273,8 +275,12 @@ def _files(path, cancel, deadline, errors):
 def scan_path(path, engine, allow_network=False, allow_upload=False,
               allow_system_effects=False, api_key='', timeout=120,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
-              sensitive=False, poll_attempts=None, logger=None):
-    """Scan a file/directory with explicit vt or defender, never auto-detection.
+              sensitive=False, poll_attempts=None, logger=None,
+              clamav_engine_dir=None, clamav_database_dir=None):
+    """Scan a file/directory with the explicit engine; never fall back.
+
+    ClamAV requires explicit engine and database directories and no network,
+    upload, or system-effects authorization. It does not use the VT whitelist.
 
     Returns {scan_id, engine, path, status, verdict, results, counts, message}.
     status describes execution, NOT cleanliness; verdict is malicious, not_flagged
@@ -288,10 +294,15 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     synchronously and should not block or raise. Deadline is shared by traversal,
     hashing, lookup, upload and polls; in-flight blocking I/O is cooperative only.
     """
-    if not isinstance(engine, str) or engine.lower() not in ('vt', 'virustotal', 'defender'):
-        raise ScanError("engine must be vt (virustotal) or defender")
-    engine = 'vt' if engine.lower() in ('vt', 'virustotal') else 'defender'
+    if not isinstance(engine, str) or engine.lower() not in ('vt', 'virustotal', 'defender', 'clamav'):
+        raise ScanError("engine must be vt (virustotal), defender, or clamav")
+    engine = 'vt' if engine.lower() in ('vt', 'virustotal') else engine.lower()
     _authorize(engine, allow_network, allow_upload, allow_system_effects)
+    if engine == 'clamav':
+        if not clamav_engine_dir or not clamav_database_dir:
+            raise ScanError("ClamAV requires both engine and database directories")
+    elif clamav_engine_dir is not None or clamav_database_dir is not None:
+        raise ScanError("ClamAV directories require the ClamAV engine")
     timeout = _duration(timeout)
     if engine == 'vt' and (not isinstance(api_key, str) or not api_key.strip()):
         raise ScanError("VirusTotal requires an explicitly supplied API key")
@@ -310,6 +321,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                 config={'apikey': api_key, 'sensitive': sensitive})
     results, errors = [], []
     status, message = 'completed', ''
+    clamav_details = None
 
     # 说明：下面名为 emit 的函数负责实现本模块中的一项具体功能。
     def emit(kind, **data):
@@ -318,11 +330,13 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
 
     try:
         _checkpoint(cancel, deadline)
-        is_file = os.path.isfile(path)
-        is_directory = False if is_file else os.path.isdir(path)
-        _checkpoint(cancel, deadline)
-        if not is_file and not is_directory:
-            raise ScanError("path does not exist or is not a regular file/directory")
+        is_file = False
+        if engine != 'clamav':
+            is_file = os.path.isfile(path)
+            is_directory = False if is_file else os.path.isdir(path)
+            _checkpoint(cancel, deadline)
+            if not is_file and not is_directory:
+                raise ScanError("path does not exist or is not a regular file/directory")
         emit('start', path=path, engine=engine)
         _checkpoint(cancel, deadline)
         if engine == 'defender':
@@ -343,6 +357,32 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                         remediation_state=report['remediation_state'], type=message)
             results.append(item)
             emit('result', result=item)
+        elif engine == 'clamav':
+            from core.clamav import scan_clamav
+            report = scan_clamav(path, engine_dir=clamav_engine_dir,
+                                 database_dir=clamav_database_dir, deadline=deadline,
+                                 cancel_event=cancel, logger=logger)
+            status = report['status']
+            message = report.get('message') or 'ClamAV 未返回可用说明'
+            clamav_details = {key: report[key] for key in (
+                'engine_version', 'database', 'statistics', 'issues', 'exit_code') if key in report}
+            daily = clamav_details.get('database', {}).get('daily.cvd')
+            if daily:
+                message += f" 日库版本：{daily['version']}（{daily['build_time'][:10]} UTC）。"
+            for threat in report.get('threats', ()):
+                if not threat.get('path') or not threat.get('name'):
+                    continue
+                item = _result(task, threat['path'], status, 'malicious', 'ClamAV')
+                item['type'] = threat['name']
+                results.append(item)
+                emit('result', result=item)
+            if not results or status != 'completed':
+                # A match is still valid if other portions could not be scanned.
+                verdict = 'not_flagged' if status == 'completed' and report['verdict'] == 'not_flagged' else 'unknown'
+                item = _result(task, path, status, verdict, 'ClamAV')
+                item['type'] = message
+                results.append(item)
+                emit('result', result=item)
         else:
             attempts = poll_attempts if poll_attempts is not None else (20 if is_file else 6)
             paths = (path,) if is_file else _files(path, cancel, deadline, errors)
@@ -374,5 +414,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                and counts['not_flagged'] == len(results) else 'unknown')
     outcome = dict(scan_id=task['scan_id'], engine=engine, path=path, status=status,
                    verdict=verdict, results=results, counts=counts, message=message)
+    if clamav_details is not None:
+        outcome['clamav'] = clamav_details
     emit('complete', status=status)
     return outcome

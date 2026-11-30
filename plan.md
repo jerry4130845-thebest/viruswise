@@ -168,7 +168,7 @@ PASS: live Windows process path, creation time and wait handle
 - 如确需重建更新器，使用 [updater.spec](<updater.spec>) 单独构建后，在其 `_internal` 中加入 UTF-8 `updater-release.json`，内容为 `{"protocol":2}`；把 `VirusWiseUpdater.exe` 和 `_internal` 放在 ZIP 根目录。重新核对并配置 [viruswise.spec](<viruswise.spec#L13-L15>) 的包大小和 SHA-256。**不要直接覆盖已发布且被旧客户端固定的 ZIP**，否则这些客户端会拒绝下载；需另做兼容发布安排。
 - 已在空输出目录实际构建主程序，确认没有包含更新器。验证了模拟下载成功、404、摘要错误和取消；验证了下载后解压的更新器可启动、失败时不启动更新器，以及 Windows 临时目录的文件替换、回滚和用户数据保留。未上传 GitHub，也未通过真实发布地址做完整 GUI 更新。
 
-## 12. VirusWise 扫描与防护扩展（待确认，尚未实施）
+## 12. VirusWise 扫描与防护扩展（分阶段）
 
 ### 12.1 一眼看懂
 
@@ -178,9 +178,9 @@ PASS: live Windows process path, creation time and wait handle
 | 2. WinPE 救援 | U 盘携带扫描器和病毒库，用命令行只读检查硬盘 | 原版 x64 WinPE 实际启动后能选盘、断网扫描、不改待查盘 |
 | 3. 下载自动扫描 | Chrome、Edge、Firefox 下完文件后，后台调用选定引擎 | 临时文件不扫，下载完成后开始；扫不动就明确提示 |
 | 4. PowerShell / CMD 防御 | 先对可疑启动告警；事前拦截另走 Windows 策略 | 正常脚本不因进程名被拦，告警能说明原因 |
-| 5. 当前标签页检查 | 先支持粘贴网址，再给 Chrome / Edge 加一键检查 | 用 VirusTotal 查域名或具体网址，结果显示对应范围，不扫其他标签 |
+| 5. 网页自动检查 | Chrome / Edge 打开或跳转就查云端；VirusTotal 留给手动深查 | 启用一次就能自动查，命中才提醒，不上传原始网址 |
 
-实施顺序：先验证 ClamAV 在普通 Windows 与原版 x64 WinPE 能运行，再按 1 → 2 → 3 → 4 推进。第 5 步是独立功能，可以先做桌面入口，不等离线引擎。以下各步都先验收再扩范围。
+实施顺序：用户确认 PE 用微软原版 x64，先完成普通 Windows 的 ClamAV 离线扫描，再试跑原版 WinPE 并做救援包，随后再接下载扫描和命令防御。网页检查为独立功能。此次验证临时文件只放工作区，不安装系统组件。
 
 ### 12.2 第一步：独立本地扫描
 
@@ -190,6 +190,23 @@ PASS: live Windows process path, creation time and wait handle
 - 使用预先准备的固定兼容版本、官方病毒库和可信绝对路径。核验可执行文件及库来源与目录权限，禁止从 PATH、下载目录、临时目录或普通用户可写位置执行；不走 shell。病毒库更新独立处理，首版不自动安装、下载、更新或打包第三方组件。
 - 扫描时间、大小与归档深度设限；不自行解包到磁盘。只在确认目标完成扫描时显示「未命中」；缺库、超限、加密、不可读或取消说清楚。显示可确认的库版本或日期；本地引擎失效不静默改用 Defender 或 VirusTotal。
 - 验收：模拟命中、缺库、超时、取消、归档限额及不回退；获准后在预装环境断网运行，用无害标准检测文件验证命中并测量库加载开销。若必须完全不引入外部引擎，纯 Python SHA-256 黑名单只能作为有限补充，不能替代主引擎。
+
+**普通 Windows 怎么用：** 从 [ClamAV 官方发布](https://github.com/Cisco-Talos/clamav/releases) 准备 Windows x64 程序和官方签名病毒库。先验证官方便携 ZIP 的摘要，再由管理员放到受保护的 NTFS 目录，例如 `C:\Program Files\ClamAV`；不在下载目录直接运行提权扫描，也不改系统 ACL。VirusWise 的「病毒查杀」页选择 ClamAV 单文件或文件夹模式，首次点击「ClamAV 位置」选择程序和病毒库目录，再选择目标；路径仅本次会话记住。
+
+**实测状态（普通 Windows x64）：** 已接入 ClamAV 1.5.5。校验官方 ZIP 的 SHA-256 `90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4` 后，FreshClam 单次返回 0：主库 63、日库 28197、字节码库 339，含对应的分离签名。用真实扫描进程验证中文路径、安全样本及部分覆盖；工作区只作为非管理员测试目录，测试替换了部署位置检查和临时目录，另验证生产入口会拒绝从该目录启动。未做提权 GUI 验收，也没有启动 WinPE 或生成救援包。
+
+**这台电脑不必重下：** 便携 ZIP、官方库和验证日志留在 Git 忽略的 `data/clamav-win-smoke-f135f2a7/`（约 460 MiB）。管理员解压已验摘要的 ZIP 到 Program Files 下的新目录；把 `official-db/` 的三份 `.cvd` 和对应三份 `.cvd.sign` **复制**到 Program Files 下新建的病毒库目录，勿从工作区剪切，以免沿用可写权限。留着程序目录的 DLL 和 `certs/`。更新用 [FreshClam](https://docs.clamav.net/manual/Usage/Configuration.html) 单独进行，维持 `ScriptedUpdates no` 以保留完整签名 CVD，不混用 CLD。
+
+#### 12.2.1 扫描页改版与全盘验收（待确认）
+
+**给人看的说明：** 在「病毒查杀」页直接选「引擎 + 扫描范围」，不再用设置页的启停开关来选引擎。VirusTotal 可扫单文件和文件夹；ClamAV 可扫单文件、文件夹、自定义范围及全盘。自定义可添加多个文件、文件夹或盘符，开始前可删选项；切换引擎后，不支持的模式不显示或禁用，不自动换引擎。
+
+- 全盘定义为所有已挂载的本机固定卷上的可读取文件，不默认扫网络盘或移动盘；可在自定义中点选符合条件的本地卷。显示实际盘符、扫描项、命中和未扫原因。锁盘、重解析点、无权限、归档内部加密和文件超限按未扫或部分覆盖报告。
+- [ClamAV 后端](<core/clamav.py>) 目前固定 4,096 个枚举条目并保留句柄；不能仅加「全盘」按钮或把上限改成无穷。改成逐卷、可取消的受限批次扫描，用唯一文件身份去重，批次完成释放句柄，遍历继续推进；批次数超限、超时、输出和引擎故障都要显式计入未完成。继续使用受保护引擎和只读扫描，不恢复云端上传。验收用隔离临时卷／虚拟机验证跨批次（超过 4,096 项）仍能走到末尾及多卷汇总，不先扫用户实际全盘。
+- [界面](<ui/app.py>)、[扫描路由](<core/scanning.py>)、[ClamAV 后端](<core/clamav.py>) 和本计划为拟改范围；既有 VirusTotal 授权、API Key 设置、阈值及默认不上传的规则保持不变；不改配置文件、依赖、测试文件、浏览器扩展或 Minecraft 相关内容。
+- Defender 尚未决定是否彻底移除。建议只从 VirusWise 图形界面的扫描和引擎设置退场，ClamAV 接管全盘；保留现有 CLI/后端兼容，不卸载 Defender、不关闭 Windows 实时防护。若改成删除 CLI/后端，需重新确认范围及对既有下载方案的影响。
+- 阳性验收用 EICAR 无害标准测试件；真实 ClamAV 应报出签名，实际扫描页还需显示命中文件与签名，不把加密或限额写成病毒。EICAR 是阳性对照，不是运行真正的恶意样本，也不为验收停用系统防护。
+- 已验证引擎阳性：Windows x64 下 ClamAV 1.5.5 与官方库对标准样本输出 `stdin: Eicar-Test-Signature FOUND`、`Infected files: 1`，退出码 1。仅验证真实引擎命中；扫描页报表、多目标、全盘验收尚待实现。
 
 ### 12.3 第二步：Windows PE 救援扫描
 
@@ -217,16 +234,20 @@ PASS: live Windows process path, creation time and wait handle
 - 启动事件无法保证抓到短命进程，也看不到已打开终端里的每条输入。事前拦截另评估 Defender ASR 和 App Control／AppLocker，先审计再决定是否启用和如何回退。VirusWise 自己的进程启动点先只读核对，发现需修复的问题单独确认，不混改。
 - 验收：用无害模拟事件测试正常脚本、可疑场景、PID 复用、短命进程、WMI 降级、脱敏与误报；不跑真实破坏命令。
 
-### 12.6 第五步：检查当前浏览器标签页
+### 12.6 第五步：浏览器打开网页时自动检查
 
-**给人看的说明：** 先能粘贴网址查 VirusTotal，再做 Chrome／Edge 的「检查当前标签页」按钮。默认查域名，需要时才查具体网址。
+**给人看的说明：** Chrome／Edge 扩展开启一次后，打开网页或跳转时自动查最新的云端威胁情报；命中才提醒，不用每页点按钮。VirusTotal 保留为手动深查。页面行为检测单列，不混进首版。
 
-- 拟新增 `core/url_reputation.py` 与 [桌面入口](<ui/app.py>)，复用现有 API Key。域名信誉走 [GET /domains/{domain}](https://docs.virustotal.com/reference/domain-info)，具体网址先走 [GET /urls/{id}](https://docs.virustotal.com/reference/url-info)；无报告或太旧时由用户确认后 [POST /urls](https://docs.virustotal.com/reference/scan-url)，再 [查询分析结果](https://docs.virustotal.com/reference/analysis)。显示范围、时间和命中数；区分无报告、分析中、限流和未命中。
-- VirusTotal 公共接口查询也可能把指标纳入数据集。只对用户确认可公开的目标发请求，默认只发域名；完整网址另确认，首版不发带凭证／查询参数的地址、令牌、片段或内网地址。应用不直接访问待查站点，只连接固定的 VT API，不将密钥或完整地址记入日志；短期内存缓存、去重并遵守 [公共 API 配额与条款](https://docs.virustotal.com/reference/public-vs-premium-api)。
-- Chrome／Edge 扩展是下一小步：用 [activeTab](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab) 仅在点击时读取当前地址，不读历史、正文、Cookie 或其他标签，无痕页不查。拟用低权限 Native Messaging 宿主，只接指定扩展和固定查询请求；不开放调试端口或 HTTP 监听，不自动安装扩展或写注册表。Firefox 扩展与自动扫所有标签不在首版。
-- 验收：先模拟敏感地址零外发、无报告、手动提交、429、断网及导航后不串报告；再用空白浏览器配置和公开样例实测。
+- 先做独立 Manifest V3 扩展，拟放在新目录 `browser_extension/`。启用后用 [webNavigation](https://developer.chrome.com/docs/extensions/reference/api/webNavigation) 监听主框架导航提交，处理新开网页、客户端跳转及服务端重定向后的最终地址；不扫 iframe、历史、正文、Cookie、表单和无痕页，不为此开放调试端口或本地 HTTP 监听。首版在页面导航后提醒，不拦截或关标签。每次检查与标签页及该次导航绑定，旧结果不能贴到已跳转的新页面。Firefox、单页应用地址变化的补充监听及预加载一律等首版验收再评估。
+- 自动查询采用 [Google Safe Browsing v5](https://developers.google.com/safe-browsing/reference)：按官方规则在浏览器本地规范化公开 HTTP(S) 地址并计算哈希，用 [hashes:search](https://developers.google.com/safe-browsing/reference/rest/v5/hashes/search) 把哈希前缀发给云端，本地比对返回的完整哈希；不能把前缀相同当威胁命中。遵守服务端缓存期限、去重、限流和退避，不维护静态本地黑名单作为主防线。不发送原始网址、不记录浏览历史；内网、环回、非公网 IP 和明显含凭证或令牌的地址不查。未命中不展示「安全」；断网、超时、额度用完或服务不可达在扩展状态里显示「暂未检查」，不每页弹窗，不回退成自动提交 VirusTotal。
+- Safe Browsing 使用独立的用户自备 API Key，不打包共享密钥；真实接入前核对网络可用性、API 额度和警告文案。该 API 仅供[非商业用途](https://developers.google.com/safe-browsing/reference/Appropriate.Usage)，若用途不符合则另评估 Web Risk，不擅自替换服务。自动检查不依赖 VirusWise GUI 常驻，也不需要 Native Messaging。
+- 手动深查另做桌面入口，拟新增 `core/url_reputation.py` 并接 [界面](<ui/app.py>)，复用现有 VirusTotal API Key。域名信誉走 [GET /domains/{domain}](https://docs.virustotal.com/reference/domain-info)，具体公开网址先查 [GET /urls/{id}](https://docs.virustotal.com/reference/url-info)；只有用户确认后才 [POST /urls](https://docs.virustotal.com/reference/scan-url) 并 [查询分析结果](https://docs.virustotal.com/reference/analysis)。查询或提交都可能把指标纳入公共数据集，只发用户确认可公开的目标，不发带查询参数、凭证或令牌的网址，不把域名信誉当作具体页面的结论。扩展与桌面深查的联动、Native Messaging 注册另行确认，不是自动查询的前置条件。
+- 验收：用模拟 HTTP 验证新开和跳转自动查、前缀碰撞不报警、缓存到期后重新查、切页不串结果、敏感目标不外发、断网/限流状态及 VirusTotal 无自动调用；获准后用空白浏览器配置和官方公开测试地址验收 Chrome／Edge。页面行为检测（例如识别仿冒登录页）是后续独立提案，本轮不读取页面正文。
+
+- **当前进度：** 自动查询扩展已实现，见 [安装与使用说明](<browser_extension/README.md>)。开启后由后台自动查，命中时工具栏显示红色 `!`，查询不可用时用黄色 `?`；不强制弹窗或阻断。扩展自身只保存开关和用户的 Key，运行时短期缓存不写浏览历史。
+- **已通过模拟验收：** Manifest 及脚本语法、设置开关／清除密钥、主框架过滤、导航后不串报告、敏感地址零外发、四字节前缀和完整哈希确认、缓存过期、并发去重、429 与离线、关闭后取消网络。未在真实浏览器安装，未使用真实 Safe Browsing Key 联网验证；VirusTotal 桌面入口及页面行为检测仍未实现。
 
 ### 12.7 本次范围与待确认项
 
-- 本轮只恢复本节计划，保留第 1–11 节。实现不动既有测试、依赖、配置、.env 或更新器；不装包。只在临时环境或已有获准的测试环境验收。
-- 开工前确认：是否接受预备 ClamAV 与病毒库；是否有指定第三方 PE 镜像（没有就以原版 x64 为基线）；扩展清单、Native Messaging 注册和持久化设置需要另定修改范围。以上功能都未实施。
+- 本轮只新增独立网页扩展目录并更新本节状态；第 1–11 节和其他四项方案不变。未修改既有测试、依赖、主程序配置、.env 或更新器，未安装软件或扩展。
+- 后续确认：真实网页验收需要用户自备 Safe Browsing Key、测试浏览器配置及权限授权；Native Messaging 注册另行确认。ClamAV 及指定 PE 镜像仍按各步骤确认。

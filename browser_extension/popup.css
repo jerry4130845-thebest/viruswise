@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+body { margin: 0; padding: 16px; min-width: 290px; max-width: 350px; line-height: 1.45; }
+h1 { font-size: 18px; margin: 0 0 12px; }
+p { margin: 6px 0; overflow-wrap: anywhere; }
+.result { border: 1px solid GrayText; border-radius: 8px; padding: 10px; }
+.result[data-level="threat"] { border: 2px solid #e35d5b; padding: 9px; }
+.result[data-level="threat"] #tab-status { font-weight: bold; }
+.hint { font-size: 12px; }
+form { margin-top: 12px; }
+.toggle { display: block; margin-bottom: 8px; }
+#api-key { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 5px; }
+.buttons { display: flex; gap: 8px; margin-top: 10px; }
+button { padding: 4px 10px; }
+#feedback:empty { display: none; }

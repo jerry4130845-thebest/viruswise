@@ -566,11 +566,18 @@ class VirusWiseApp(ctk.CTk):
 
         mode_frame = ctk.CTkFrame(frame)
         mode_frame.pack(fill="x", padx=10, pady=5)
-        self.scan_mode = ctk.CTkComboBox(mode_frame, values=["单文件查杀", "文件夹查杀", "全盘查杀 (Defender)"])
+        self.scan_mode = ctk.CTkComboBox(
+            mode_frame, width=210, state="readonly",
+            values=["单文件查杀", "文件夹查杀", "全盘查杀 (Defender)",
+                    "单文件离线扫描 (ClamAV)", "文件夹离线扫描 (ClamAV)"],
+            command=self._on_scan_mode_changed)
         self.scan_mode.pack(side="left", padx=5)
         self.scan_mode.set("单文件查杀")
         self.sig_var = ctk.CTkCheckBox(mode_frame, text="数字签名验证")
         self.sig_var.pack(side="left", padx=10)
+        self._clamav_paths = None
+        self._clamav_setup_btn = ctk.CTkButton(
+            mode_frame, text="ClamAV 位置", width=110, command=self._select_clamav_paths)
 
         prog_frame = ctk.CTkFrame(frame)
         prog_frame.pack(fill="x", padx=10, pady=5)
@@ -1639,6 +1646,33 @@ class VirusWiseApp(ctk.CTk):
         self._post_scan_event(scan_id, "signatures", (generation, updates), cancel)
 
     # 说明：下面名为 start scan thread 的函数负责实现本模块中的一项具体功能。
+    @staticmethod
+    def _is_clamav_mode(mode):
+        return mode in ("单文件离线扫描 (ClamAV)", "文件夹离线扫描 (ClamAV)")
+
+    def _on_scan_mode_changed(self, mode):
+        if self._is_clamav_mode(mode):
+            self._clamav_setup_btn.pack(side="left", padx=5)
+        else:
+            self._clamav_setup_btn.pack_forget()
+
+    def _select_clamav_paths(self):
+        if self.scanning or self._closing:
+            return None
+        previous = self._clamav_paths or (None, None)
+        engine_dir = filedialog.askdirectory(
+            parent=self, title="选择 ClamAV 程序文件夹（包含 clamscan.exe）",
+            initialdir=previous[0], mustexist=True)
+        if not engine_dir:
+            return None
+        database_dir = filedialog.askdirectory(
+            parent=self, title="选择官方 ClamAV 病毒库文件夹（main 与 daily）",
+            initialdir=previous[1] or engine_dir, mustexist=True)
+        if not database_dir:
+            return None
+        self._clamav_paths = (engine_dir, database_dir)
+        return self._clamav_paths
+
     def start_scan_thread(self):
         if self.scanning or self._closing:
             messagebox.showinfo("提示", "已有扫描任务正在运行或程序正在关闭")
@@ -1646,6 +1680,7 @@ class VirusWiseApp(ctk.CTk):
         mode = self.scan_mode.get()
         target = None
         allow_upload = False
+        clamav_paths = None
         if mode in ("单文件查杀", "文件夹查杀"):
             if not self.config.get('virustotal'):
                 messagebox.showinfo("提示", "请开启virustotal云查杀引擎")
@@ -1664,14 +1699,27 @@ class VirusWiseApp(ctk.CTk):
                 "请勿上传敏感文件。选择‘否’仍会进行哈希查询。",
                 default="no")
             scan_func = self.single_file_scan if mode == "单文件查杀" else self.folder_scan
-        else:
+        elif self._is_clamav_mode(mode):
+            clamav_paths = self._clamav_paths or self._select_clamav_paths()
+            if clamav_paths is None:
+                return
+            target = (filedialog.askopenfilename(parent=self) if mode == "单文件离线扫描 (ClamAV)"
+                      else filedialog.askdirectory(parent=self, mustexist=True))
+            if not target:
+                return
+            scan_func = self._scan_clamav_path
+        elif mode == "全盘查杀 (Defender)":
             scan_func = self.full_scan
+        else:
+            messagebox.showinfo("提示", "请选择有效的扫描模式")
+            return
         self._scan_cancel.set()
         self._scan_id += 1
         self._scan_cancel = threading.Event()
         task = MappingProxyType({'scan_id': self._scan_id, 'cancel': self._scan_cancel,
                                  'allow_network': mode in ('单文件查杀', '文件夹查杀'),
                                  'allow_upload': bool(allow_upload),
+                                 'clamav_paths': clamav_paths,
                                  'config': MappingProxyType(dict(self.config))})
         self.prepare_scan_ui()
         self.scanning = True
@@ -1687,7 +1735,7 @@ class VirusWiseApp(ctk.CTk):
         if self.scanning:
             self._scan_cancel.set()
             self.cancel_btn.configure(state="disabled")
-            self._set_progress(0, "正在取消；等待当前请求返回，不会继续上传或查询")
+            self._set_progress(0, "正在取消；等待当前扫描操作停止")
 
     # 说明：下面名为 safe scan 的函数负责实现本模块中的一项具体功能。
     def _safe_scan(self, scan_func, target, task):
@@ -1752,6 +1800,21 @@ class VirusWiseApp(ctk.CTk):
         outcome['scan_id'] = task['scan_id']
         for item in outcome['results']:
             item['scan_id'] = task['scan_id']
+        return outcome
+
+    def _scan_clamav_path(self, target, task):
+        from core.scanning import scan_path
+
+        scan_id = task['scan_id']
+        engine_dir, database_dir = task['clamav_paths']
+        self._post_scan_event(scan_id, "progress", (0, "ClamAV 离线扫描中，正在读取病毒库及目标"))
+        outcome = scan_path(
+            target, 'clamav', clamav_engine_dir=engine_dir, clamav_database_dir=database_dir,
+            cancel_event=task['cancel'], timeout=task.get('timeout', 7200),
+            logger=lambda msg: self._post_scan_event(scan_id, "log", msg, task['cancel']))
+        outcome['scan_id'] = scan_id
+        for item in outcome['results']:
+            item['scan_id'] = scan_id
         return outcome
 
     # 说明：下面名为 single file scan 的函数负责实现本模块中的一项具体功能。
