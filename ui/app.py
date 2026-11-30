@@ -1,3 +1,4 @@
+# 文件作用：app：属于界面模块，提供本文件相关的功能。
 import os, sys, time, threading, queue, hashlib, random, ctypes, subprocess, zipfile
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -42,10 +43,12 @@ MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 API_KEY = ""
 
 
+# 说明：下面名为 record processes for 30 seconds 的函数负责实现本模块中的一项具体功能。
 def record_processes_for_30_seconds():
     from core.whitelist_recording import record_whitelist
     from core.defense_control import require_service_stopped
 
+    # 说明：下面名为 recording guard 的函数负责实现本模块中的一项具体功能。
     def recording_guard():
         require_service_stopped(allow_not_installed=True)
     app = getattr(sys, 'app', None)
@@ -65,7 +68,7 @@ def record_processes_for_30_seconds():
     ad_was_running = bool(app.ad and app.ad.running)
     if app.ad is not None:
         try:
-            # A previous stop may have timed out with running=False but live workers.
+
             app.ad.stop()
         except Exception:
             app._record_cancel = None
@@ -80,6 +83,7 @@ def record_processes_for_30_seconds():
     ctk.CTkLabel(popup, text="正在记录进程到白名单\n持续时间: 至少30秒\n本次GUI主动防御已暂停", font=("Arial", 12)).pack(pady=20)
     popup.update()
 
+    # 说明：下面名为 finish 的函数负责实现本模块中的一项具体功能。
     def finish(result):
         try:
             if result['ok']:
@@ -104,18 +108,21 @@ def record_processes_for_30_seconds():
             if popup.winfo_exists():
                 popup.destroy()
 
+    # 说明：下面名为 record 的函数负责实现本模块中的一项具体功能。
     def record():
-        # GUI manual recording updates the shared timestamp but has no hourly gate.
+
         result = record_whitelist(cancel_event=cancel, guard=recording_guard)
         try:
             app.after(0, lambda: finish(result))
         except (RuntimeError, tk.TclError):
-            pass  # GUI closed; do not restart defense from this worker.
+            pass
 
     threading.Thread(target=record, daemon=True).start()
 
 
+# 说明：下面名为 VirusWiseApp 的类负责实现本模块中的一项具体功能。
 class VirusWiseApp(ctk.CTk):
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, *, on_ready=None):
         super().__init__()
         sys.app = self
@@ -128,7 +135,7 @@ class VirusWiseApp(ctk.CTk):
         API_KEY = self.config.get('apikey', '').strip()
 
         theme = self.config.get('theme', 'default')
-        # Preserve the installed/user theme; one-folder builds bundle the default separately.
+
         warm_yellow = THEME_WARM_YELLOW
         bundle = getattr(sys, '_MEIPASS', None)
         if bundle and not os.path.isfile(warm_yellow):
@@ -185,6 +192,7 @@ class VirusWiseApp(ctk.CTk):
             self.after(1000, self._delayed_start_active_defense)
         elif admod.ACTIVE_DEFENSE_ENABLED and not watchdog_available:
             main_log("警告: 当前防御核心尚未实现 GUI 目录监控，GUI 主动防御未启动")
+            # 说明：下面名为 warn unavailable defense 的函数负责实现本模块中的一项具体功能。
             def warn_unavailable_defense():
                 if not self._closing:
                     messagebox.showwarning("主动防御未启动", "当前防御核心尚未实现 GUI 目录监控。\n这不是 watchdog 安装检测结果；安装依赖不能解除此限制。", parent=self)
@@ -194,6 +202,7 @@ class VirusWiseApp(ctk.CTk):
             else:
                 self.after_idle(warn_unavailable_defense)
 
+    # 说明：下面名为 build ui 的函数负责实现本模块中的一项具体功能。
     def _build_ui(self):
         self.nav_frame = ctk.CTkFrame(self, width=150, corner_radius=0)
         self.nav_frame.pack(side="left", fill="y")
@@ -231,6 +240,7 @@ class VirusWiseApp(ctk.CTk):
         self.show_main()
 
 
+    # 说明：下面名为 show about 的函数负责实现本模块中的一项具体功能。
     def show_about(self):
         if self._closing:
             return
@@ -248,6 +258,7 @@ class VirusWiseApp(ctk.CTk):
             padx=28, pady=(18, 4))
         ctk.CTkLabel(dialog, text=f"当前版本：{CURRENT_VERSION}").pack(padx=28, pady=(0, 12))
 
+        # 说明：下面名为 open link 的函数负责实现本模块中的一项具体功能。
         def open_link(url):
             try:
                 if webbrowser.open(url):
@@ -262,9 +273,11 @@ class VirusWiseApp(ctk.CTk):
                 padx=28, pady=4)
         ctk.CTkButton(dialog, text="关闭", command=dialog.destroy).pack(padx=28, pady=(10, 18))
 
+    # 说明：下面名为 check updates 的函数负责实现本模块中的一项具体功能。
     def check_updates(self):
         self._start_update_check(manual=True)
 
+    # 说明：下面名为 auto check updates 的函数负责实现本模块中的一项具体功能。
     def _auto_check_updates(self):
         self._update_timer = None
         if self._closing:
@@ -274,17 +287,19 @@ class VirusWiseApp(ctk.CTk):
         else:
             self._start_update_check(manual=False)
 
+    # 说明：下面名为 schedule update check 的函数负责实现本模块中的一项具体功能。
     def _schedule_update_check(self, checked_at=None):
         if self._closing:
             return
         if self._update_timer is not None:
             self.after_cancel(self._update_timer)
-        # On a configuration failure, retry tomorrow rather than spin in a loop.
+
         delay = (UPDATE_CHECK_INTERVAL if checked_at is None
                  else seconds_until_update_check(checked_at))
         self._update_timer = self.after(max(1000, math.ceil(delay * 1000)),
                                        self._auto_check_updates)
 
+    # 说明：下面名为 start update check 的函数负责实现本模块中的一项具体功能。
     def _start_update_check(self, *, manual):
         if self._closing or self._update_busy or self._close_prompt_open:
             return
@@ -295,8 +310,9 @@ class VirusWiseApp(ctk.CTk):
         self.update_check_btn.configure(state="disabled", text="正在检查…")
         results = self._update_results
 
+        # 说明：下面名为 work 的函数负责实现本模块中的一项具体功能。
         def work():
-            # No Tk calls here, including after(). Late results are harmless.
+
             try:
                 result = check_for_updates(force=manual)
             except Exception as exc:
@@ -316,6 +332,7 @@ class VirusWiseApp(ctk.CTk):
             return
         self._update_poll_timer = self.after(100, self._poll_update_check, manual)
 
+    # 说明：下面名为 poll update check 的函数负责实现本模块中的一项具体功能。
     def _poll_update_check(self, manual):
         self._update_poll_timer = None
         if self._closing:
@@ -343,11 +360,12 @@ class VirusWiseApp(ctk.CTk):
                     title = "检查更新失败" if result.status == "error" else "检查更新"
                     dialog(title, result.message, parent=self)
         finally:
-            # Keep the check reserved throughout any nested messagebox or preparation.
+
             if self._update_install_timer is None:
                 self._finish_update_flow()
             self._schedule_update_check(result.checked_at)
 
+    # 说明：下面名为 finish update flow 的函数负责实现本模块中的一项具体功能。
     def _finish_update_flow(self):
         self._update_busy = False
         self._update_cancel = None
@@ -355,6 +373,7 @@ class VirusWiseApp(ctk.CTk):
         if not self._closing:
             self.update_check_btn.configure(state="normal", text="检查更新")
 
+    # 说明：下面名为 offer update 的函数负责实现本模块中的一项具体功能。
     def _offer_update(self, result):
         version = result.latest_version
         main_log(f"发现 VirusWise 新版本：{version}")
@@ -377,7 +396,7 @@ class VirusWiseApp(ctk.CTk):
             self._report_update_failure(self._update_busy_message(version))
             return
 
-        # Reserve the cancel token before the modal dialog can process close events.
+
         cancel = self._update_cancel = threading.Event()
         if not messagebox.askyesno(
                 "发现新版本", f"可用更新，版本 {version}，是否下载并更新？\n\n"
@@ -396,34 +415,40 @@ class VirusWiseApp(ctk.CTk):
         except Exception as exc:
             self._report_update_failure(f"无法启动更新准备：{exc}")
 
+    # 说明：下面名为 update blocked by work 的函数负责实现本模块中的一项具体功能。
     def _update_blocked_by_work(self):
         return (self._service_busy or self.scanning or self.ad_restarting
                 or getattr(self, '_record_cancel', None) is not None
                 or any(worker.is_alive() for worker in self._scan_workers))
 
+    # 说明：下面名为 update busy message 的函数负责实现本模块中的一项具体功能。
     def _update_busy_message(self, version=None):
         prefix = f"可用更新，版本 {version}。\n" if version else ""
         return prefix + "服务操作、扫描、主动防御重启或白名单记录尚未完成。请稍后重试更新。"
 
+    # 说明：下面名为 report update failure 的函数负责实现本模块中的一项具体功能。
     def _report_update_failure(self, message):
         main_log(f"更新未提交：{message}")
         if not self._closing:
             messagebox.showwarning("未能更新", message, parent=self)
 
+    # 说明：下面名为 start update install 的函数负责实现本模块中的一项具体功能。
     def _start_update_install(self, version, asset, cancel):
         progress_updates = queue.Queue(maxsize=1)
         outcomes = queue.Queue(maxsize=1)
 
+        # 说明：下面名为 progress 的函数负责实现本模块中的一项具体功能。
         def progress(received, total):
-            # Single producer: replace the last sample without waiting for the UI.
+
             try:
                 progress_updates.get_nowait()
             except queue.Empty:
                 pass
             progress_updates.put_nowait((received, total))
 
+        # 说明：下面名为 work 的函数负责实现本模块中的一项具体功能。
         def work():
-            # No Tk calls on the worker; only the UI can commit a READY session.
+
             try:
                 session = prepare_update(version=version, url=asset.url, size=asset.size,
                                          sha256=asset.sha256, cancel=cancel, progress=progress)
@@ -443,6 +468,7 @@ class VirusWiseApp(ctk.CTk):
             bar.set(0)
             bar.pack(padx=20, pady=8)
 
+            # 说明：下面名为 request cancel 的函数负责实现本模块中的一项具体功能。
             def request_cancel():
                 cancel.set()
                 status.configure(text="正在取消更新…")
@@ -452,8 +478,8 @@ class VirusWiseApp(ctk.CTk):
             button.pack(pady=(8, 16))
             popup.protocol("WM_DELETE_WINDOW", request_cancel)
             self.update_check_btn.configure(text="正在准备更新…")
-            # An ordinary close cancels the download. Let its bounded I/O and
-            # finally block finish so normal exit does not strand a partial ZIP.
+
+
             threading.Thread(target=work, name="VirusWisePrepareUpdate").start()
             self._update_install_timer = self.after(100, self._poll_update_install, cancel, outcomes,
                                                    progress_updates, popup, status, bar)
@@ -462,6 +488,7 @@ class VirusWiseApp(ctk.CTk):
             popup.destroy()
             raise
 
+    # 说明：下面名为 poll update install 的函数负责实现本模块中的一项具体功能。
     def _poll_update_install(self, cancel, outcomes, progress_updates, popup, status, bar):
         self._update_install_timer = None
         if self._closing or self._update_cancel is not cancel:
@@ -496,33 +523,43 @@ class VirusWiseApp(ctk.CTk):
         finally:
             self._finish_update_flow()
 
+    # 说明：下面名为 cancel update session 的函数负责实现本模块中的一项具体功能。
     def _cancel_update_session(self, session):
         try:
             session.cancel()
         except Exception as exc:
             main_log(f"未能写入更新取消标记（未提交安装）：{exc}")
 
+    # 说明：下面名为 show page 的函数负责实现本模块中的一项具体功能。
     def _show_page(self, name):
         for page in self.pages.values(): page.pack_forget()
         self.pages[name].pack(expand=True, fill="both")
 
+    # 说明：下面名为 show main 的函数负责实现本模块中的一项具体功能。
     def show_main(self): self._show_page("main")
+    # 说明：下面名为 show scan 的函数负责实现本模块中的一项具体功能。
     def show_scan(self): self._show_page("scan")
+    # 说明：下面名为 show settings 的函数负责实现本模块中的一项具体功能。
     def show_settings(self): self._show_page("settings")
+    # 说明：下面名为 show tools 的函数负责实现本模块中的一项具体功能。
     def show_tools(self): self._show_page("tools")
+    # 说明：下面名为 show suspended 的函数负责实现本模块中的一项具体功能。
     def show_suspended(self):
         self.refresh_suspended_table()
         self._show_page("suspended")
+    # 说明：下面名为 show whitelist 的函数负责实现本模块中的一项具体功能。
     def show_whitelist(self):
         self.refresh_whitelist_display()
         self._show_page("whitelist")
 
+    # 说明：下面名为 build main page 的函数负责实现本模块中的一项具体功能。
     def _build_main_page(self):
         frame = ctk.CTkFrame(self.content_frame)
         self.main_log_box = ctk.CTkTextbox(frame, wrap="word")
         self.main_log_box.pack(expand=True, fill="both", padx=10, pady=10)
         ctk.CTkButton(frame, text="退出程序", command=self.destroy).pack(pady=10)
         return frame
+    # 说明：下面名为 build scan page 的函数负责实现本模块中的一项具体功能。
     def _build_scan_page(self):
         frame = ctk.CTkFrame(self.content_frame)
         ctk.CTkLabel(frame, text="病毒查杀", font=("Arial", 16, "bold")).pack(anchor="w", padx=10, pady=5)
@@ -561,6 +598,7 @@ class VirusWiseApp(ctk.CTk):
         self.proc_btn.pack(side="left", padx=5)
         self.proc_btn.configure(state="disabled")
         return frame
+    # 说明：下面名为 build settings page 的函数负责实现本模块中的一项具体功能。
     def _build_settings_page(self):
         frame = ctk.CTkScrollableFrame(self.content_frame)
 
@@ -694,9 +732,11 @@ class VirusWiseApp(ctk.CTk):
 
         return frame
 
+    # 说明：下面名为 record processes for 30 seconds 的函数负责实现本模块中的一项具体功能。
     def record_processes_for_30_seconds(self):
         record_processes_for_30_seconds()
 
+    # 说明：下面名为 manage windows service 的函数负责实现本模块中的一项具体功能。
     def _manage_windows_service(self, action):
         if action not in ("install", "uninstall") or self._closing or self._service_busy:
             return
@@ -704,7 +744,7 @@ class VirusWiseApp(ctk.CTk):
         prompt = ("是否安装当前程序的 Windows 防御服务？\n仅注册服务，不会自动启动或确认防御就绪。"
                   if action == "install" else
                   "是否卸载当前程序的 Windows 防御服务？\n服务必须已停止；本操作不会替你停止服务。")
-        # Reserve before the modal dialog: nested events must not open another request.
+
         self._service_busy = True
         self.install_service_btn.configure(state="disabled")
         self.uninstall_service_btn.configure(state="disabled")
@@ -722,8 +762,9 @@ class VirusWiseApp(ctk.CTk):
         self.service_status.configure(text=f"正在{label}服务，请等待；不会自动启动或停止服务。")
         results = queue.Queue(maxsize=1)
 
+        # 说明：下面名为 work 的函数负责实现本模块中的一项具体功能。
         def work():
-            # Workers only publish data; all Tk calls stay on the UI thread.
+
             try:
                 from core import defense_control
                 operation = defense_control.install if action == "install" else defense_control.uninstall
@@ -741,6 +782,7 @@ class VirusWiseApp(ctk.CTk):
             return
         self._service_ui_timer = self.after(100, self._poll_service_action, action, results)
 
+    # 说明：下面名为 poll service action 的函数负责实现本模块中的一项具体功能。
     def _poll_service_action(self, action, results):
         self._service_ui_timer = None
         if self._closing:
@@ -752,6 +794,7 @@ class VirusWiseApp(ctk.CTk):
             return
         self._finish_service_action(action, result)
 
+    # 说明：下面名为 finish service action 的函数负责实现本模块中的一项具体功能。
     def _finish_service_action(self, action, result):
         self._service_busy = False
         if self._closing:
@@ -789,6 +832,7 @@ class VirusWiseApp(ctk.CTk):
         dialog = messagebox.showinfo if confirmed else messagebox.showwarning
         dialog(f"服务{label}结果", message, parent=self)
 
+    # 说明：下面名为 build tools page 的函数负责实现本模块中的一项具体功能。
     def _build_tools_page(self):
         frame = ctk.CTkFrame(self.content_frame)
         ctk.CTkLabel(frame, text="小工具", font=("Arial", 14, "bold")).pack(pady=10)
@@ -810,6 +854,7 @@ class VirusWiseApp(ctk.CTk):
         ctk.CTkButton(grp3, text="管理自启动", command=self.manage_autoruns).pack(pady=5, padx=10, anchor="w")
 
         return frame
+    # 说明：下面名为 build whitelist page 的函数负责实现本模块中的一项具体功能。
     def _build_whitelist_page(self):
         frame = ctk.CTkFrame(self.content_frame)
         ctk.CTkLabel(frame, text="进程白名单", font=("Arial", 14, "bold")).pack(pady=10)
@@ -829,6 +874,7 @@ class VirusWiseApp(ctk.CTk):
         ctk.CTkButton(btn_row, text="返回设置", command=self.show_settings).pack(side="left", padx=5)
         return frame
 
+    # 说明：下面名为 build suspended page 的函数负责实现本模块中的一项具体功能。
     def _build_suspended_page(self):
         frame = ctk.CTkFrame(self.content_frame)
         ctk.CTkLabel(frame, text="已挂起的进程", font=("Arial", 14, "bold")).pack(pady=10)
@@ -851,10 +897,12 @@ class VirusWiseApp(ctk.CTk):
         self.susp_tree.heading("path", text="文件路径"); self.susp_tree.column("path", width=300)
         self.susp_tree.pack(expand=True, fill="both", padx=10, pady=5)
         return frame
+    # 说明：下面名为 save config key 的函数负责实现本模块中的一项具体功能。
     def save_config_key(self, key, val):
         self.config[key] = val
         save_config(self.config)
 
+    # 说明：下面名为 save api key 的函数负责实现本模块中的一项具体功能。
     def save_api_key(self):
         self.config['apikey'] = self.api_key_var.get().strip()
         save_config(self.config)
@@ -862,6 +910,7 @@ class VirusWiseApp(ctk.CTk):
         main_log("API Key已保存")
         messagebox.showinfo("成功", "API Key已保存")
 
+    # 说明：下面名为 toggle api visibility 的函数负责实现本模块中的一项具体功能。
     def toggle_api_visibility(self):
         current_show = self.api_key_var.cget("show")
         if current_show == "*":
@@ -871,6 +920,7 @@ class VirusWiseApp(ctk.CTk):
             self.api_key_var.configure(show="*")
             self.api_show_hide_btn.configure(text="显示")
 
+    # 说明：下面名为 save engine 的函数负责实现本模块中的一项具体功能。
     def save_engine(self):
         self.config['virustotal'] = self.vt_var.get()
         self.config['windows_defender'] = self.wd_var.get()
@@ -880,6 +930,7 @@ class VirusWiseApp(ctk.CTk):
         main_log("引擎设置已保存")
         messagebox.showinfo("成功", "引擎设置已保存")
 
+    # 说明：下面名为 add dir 的函数负责实现本模块中的一项具体功能。
     def add_dir(self):
         d = filedialog.askdirectory()
         if d:
@@ -887,10 +938,12 @@ class VirusWiseApp(ctk.CTk):
             if not any(d == self.dir_listbox.get(i) for i in range(self.dir_listbox.size())):
                 self.dir_listbox.insert("end", d)
 
+    # 说明：下面名为 remove dir 的函数负责实现本模块中的一项具体功能。
     def remove_dir(self):
         sel = self.dir_listbox.curselection()
         if sel: self.dir_listbox.delete(sel[0])
 
+    # 说明：下面名为 save ad 的函数负责实现本模块中的一项具体功能。
     def save_ad(self):
         if self.ad_restarting:
             messagebox.showinfo("提示", "主动防御正在重启中，请稍后...")
@@ -918,6 +971,7 @@ class VirusWiseApp(ctk.CTk):
         self.ad = None
         self.ad_restarting = True
 
+        # 说明：下面名为 restart 的函数负责实现本模块中的一项具体功能。
         def restart():
             if old_ad and old_ad.running: old_ad.stop()
             try:
@@ -926,6 +980,7 @@ class VirusWiseApp(ctk.CTk):
                 pass
         threading.Thread(target=restart, daemon=True).start()
 
+    # 说明：下面名为 start new ad 的函数负责实现本模块中的一项具体功能。
     def _start_new_ad(self):
         try:
             if admod.ACTIVE_DEFENSE_ENABLED and admod.WATCHDOG_AVAILABLE:
@@ -940,12 +995,14 @@ class VirusWiseApp(ctk.CTk):
         self.ad_restarting = False
         messagebox.showinfo("成功", "主动防御设置已保存")
 
+    # 说明：下面名为 save theme 的函数负责实现本模块中的一项具体功能。
     def save_theme(self):
         selected = self.theme_var.get()
         self.config['theme'] = selected
         save_config(self.config)
         messagebox.showinfo("主题已保存", f"主题“{selected}”将在下次启动程序时生效。")
 
+    # 说明：下面名为 alert popup 的函数负责实现本模块中的一项具体功能。
     def _alert_popup(self, title, info, score_bar=False, color="#ff6600", critical=False, suspicious=False, protection=False):
         key = f"{info.get('pid','')}_{info.get('name','')}_{title}"
         now = time.time()
@@ -986,11 +1043,16 @@ class VirusWiseApp(ctk.CTk):
         ctk.CTkButton(btn_frame, text="隔离病毒", fg_color="purple", command=lambda: self.alert_quarantine(info, top)).pack(side="left", padx=5)
         ctk.CTkButton(btn_frame, text="允许本次操作", command=lambda: self.allow_this_operation(info, top)).pack(side="left", padx=5)
 
+    # 说明：下面名为 show scoring alert 的函数负责实现本模块中的一项具体功能。
     def show_scoring_alert(self, info): self._alert_popup("主动防御告警 - 可疑进程", info, score_bar=True, color="#ff6600")
+    # 说明：下面名为 show viral alert 的函数负责实现本模块中的一项具体功能。
     def show_viral_alert(self, info): self._alert_popup("主动防御 - 发现恶意软件", info, critical=True)
+    # 说明：下面名为 show suspicious alert 的函数负责实现本模块中的一项具体功能。
     def show_suspicious_alert(self, info): self._alert_popup("主动防御告警 - 发现可疑操作", info, suspicious=True)
+    # 说明：下面名为 show protection alert 的函数负责实现本模块中的一项具体功能。
     def show_protection_alert(self, info): self._alert_popup("主动防御 - 文件保护触发", info, protection=True)
 
+    # 说明：下面名为 allow this operation 的函数负责实现本模块中的一项具体功能。
     def allow_this_operation(self, info, top):
         pid = info['pid']
         try: psutil.Process(pid).resume()
@@ -1001,6 +1063,7 @@ class VirusWiseApp(ctk.CTk):
         TEMPORARY_ALLOWED.add(pid)
         top.destroy()
 
+    # 说明：下面名为 alert add white 的函数负责实现本模块中的一项具体功能。
     def alert_add_white(self, info, top):
         wl = load_whitelist()
         h = None
@@ -1016,6 +1079,7 @@ class VirusWiseApp(ctk.CTk):
         if self.ad: self.ad.refresh_whitelist()
         top.destroy()
 
+    # 说明：下面名为 alert term 的函数负责实现本模块中的一项具体功能。
     def alert_term(self, info, top):
         pid = info['pid']
         try: proc = psutil.Process(pid); proc.terminate(); proc.wait(timeout=5)
@@ -1025,6 +1089,7 @@ class VirusWiseApp(ctk.CTk):
         with alert_lock: alerted_processes.discard(pid)
         top.destroy()
 
+    # 说明：下面名为 alert quarantine 的函数负责实现本模块中的一项具体功能。
     def alert_quarantine(self, info, top):
         pid = info['pid']
         try: proc = psutil.Process(pid); proc.terminate(); proc.wait(timeout=5)
@@ -1039,6 +1104,7 @@ class VirusWiseApp(ctk.CTk):
             messagebox.showerror("未完成隔离", result.get("error") or "原文件未移除")
         top.destroy()
 
+    # 说明：下面名为 alert online 的函数负责实现本模块中的一项具体功能。
     def alert_online(self, info):
         if not self.config.get('virustotal'): messagebox.showinfo("提示","VirusTotal已禁用"); return
         h = None
@@ -1049,6 +1115,7 @@ class VirusWiseApp(ctk.CTk):
         if not h: messagebox.showerror("错误","无法计算哈希"); return
         api_key = self.config.get('apikey','').strip()
         if not api_key: messagebox.showerror("错误","请先设置API Key"); return
+        # 说明：下面名为 analyze 的函数负责实现本模块中的一项具体功能。
         def analyze():
             try:
                 r = requests.get(f"{BASE_URL}/files/{h}", headers={"x-apikey":api_key}, timeout=15)
@@ -1072,6 +1139,7 @@ class VirusWiseApp(ctk.CTk):
                     pass
         threading.Thread(target=analyze, daemon=True).start()
 
+    # 说明：下面名为 refresh suspended table 的函数负责实现本模块中的一项具体功能。
     def refresh_suspended_table(self):
         for row in self.susp_tree.get_children(): self.susp_tree.delete(row)
         with suspended_lock:
@@ -1080,6 +1148,7 @@ class VirusWiseApp(ctk.CTk):
         for pid, p in SUSPENDED_PROCS.items():
             self.susp_tree.insert("", "end", values=(p['name'], pid, p['reason'], p['exe']))
 
+    # 说明：下面名为 get selected suspended 的函数负责实现本模块中的一项具体功能。
     def get_selected_suspended(self):
         sel = self.susp_tree.selection()
         if not sel: messagebox.showwarning("提示","请先选择进程"); return []
@@ -1089,6 +1158,7 @@ class VirusWiseApp(ctk.CTk):
             result.append({'pid':int(vals[1]), 'exe':vals[3], 'name':vals[0]})
         return result
 
+    # 说明：下面名为 suspended resume 的函数负责实现本模块中的一项具体功能。
     def suspended_resume(self):
         for p in self.get_selected_suspended():
             try: psutil.Process(p['pid']).resume()
@@ -1097,6 +1167,7 @@ class VirusWiseApp(ctk.CTk):
                 if p['pid'] in SUSPENDED_PROCS: del SUSPENDED_PROCS[p['pid']]
         self.refresh_suspended_table()
 
+    # 说明：下面名为 suspended add white 的函数负责实现本模块中的一项具体功能。
     def suspended_add_white(self):
         for p in self.get_selected_suspended():
             wl = load_whitelist()
@@ -1111,6 +1182,7 @@ class VirusWiseApp(ctk.CTk):
                 if p['pid'] in SUSPENDED_PROCS: del SUSPENDED_PROCS[p['pid']]
         self.refresh_suspended_table()
 
+    # 说明：下面名为 suspended kill 的函数负责实现本模块中的一项具体功能。
     def suspended_kill(self):
         for p in self.get_selected_suspended():
             try: proc = psutil.Process(p['pid']); proc.terminate(); proc.wait(timeout=5)
@@ -1119,11 +1191,13 @@ class VirusWiseApp(ctk.CTk):
                 if p['pid'] in SUSPENDED_PROCS: del SUSPENDED_PROCS[p['pid']]
         self.refresh_suspended_table()
 
+    # 说明：下面名为 suspended open loc 的函数负责实现本模块中的一项具体功能。
     def suspended_open_loc(self):
         for p in self.get_selected_suspended():
             if p['exe'] and os.path.exists(p['exe']):
                 os.startfile(os.path.dirname(p['exe']))
 
+    # 说明：下面名为 refresh whitelist display 的函数负责实现本模块中的一项具体功能。
     def refresh_whitelist_display(self, filter_text=""):
         self.wl_listbox.delete(0, "end")
         whitelist = load_whitelist()
@@ -1133,6 +1207,7 @@ class VirusWiseApp(ctk.CTk):
             if not filter_text or filter_text.lower() in name.lower() or filter_text.lower() in path.lower():
                 self.wl_listbox.insert("end", f"{name} - {path}")
 
+    # 说明：下面名为 remove whitelist item 的函数负责实现本模块中的一项具体功能。
     def remove_whitelist_item(self):
         sel = self.wl_listbox.curselection()
         if not sel: return
@@ -1145,6 +1220,7 @@ class VirusWiseApp(ctk.CTk):
         self.refresh_whitelist_display(self.search_entry.get())
         if self.ad: self.ad.refresh_whitelist()
 
+    # 说明：下面名为 create shortcut 的函数负责实现本模块中的一项具体功能。
     def create_shortcut(self):
         try:
             desktop = os.path.join(os.environ["USERPROFILE"], "Desktop")
@@ -1156,8 +1232,10 @@ class VirusWiseApp(ctk.CTk):
             main_log("已创建桌面快捷方式")
         except Exception as e: messagebox.showerror("错误", str(e))
 
+    # 说明：下面名为 open quarantine 的函数负责实现本模块中的一项具体功能。
     def open_quarantine(self): os.startfile(QUARANTINE_DIR)
 
+    # 说明：下面名为 manage autoruns 的函数负责实现本模块中的一项具体功能。
     def manage_autoruns(self):
         if not self.config.get('autoruns_prompted', False):
             if not messagebox.askyesno("提示", "该功能由Microsoft提供，将下载Autoruns(2.8MB)。是否继续？"): return
@@ -1170,7 +1248,7 @@ class VirusWiseApp(ctk.CTk):
                 self._extract_autoruns(autoruns_zip, DATA_DIR)
                 exe = self._find_autoruns_executable()
             if exe:
-                # 下载后必须验证数字签名，防止中间人篡改
+
                 if not check_digital_signature(exe):
                     messagebox.showerror("错误", "Autoruns 数字签名验证失败，已放弃执行，可能是文件被篡改")
                     return
@@ -1179,10 +1257,11 @@ class VirusWiseApp(ctk.CTk):
                 os.startfile(DATA_DIR)
         except Exception as e: messagebox.showerror("错误", str(e))
 
+    # 说明：下面名为 download autoruns 的函数负责实现本模块中的一项具体功能。
     def _download_autoruns(self, dest):
         r = requests.get("https://download.sysinternals.com/files/Autoruns.zip", stream=True, timeout=60)
         if r.status_code != 200: raise RuntimeError("下载失败")
-        # 校验 Content-Type 与大小（2.8MB 左右）
+
         ctype = r.headers.get('Content-Type', '')
         if 'zip' not in ctype.lower() and 'octet-stream' not in ctype.lower():
             raise RuntimeError(f"下载内容类型异常: {ctype}")
@@ -1190,16 +1269,18 @@ class VirusWiseApp(ctk.CTk):
             for chunk in r.iter_content(8192): f.write(chunk)
         return dest
 
+    # 说明：下面名为 extract autoruns 的函数负责实现本模块中的一项具体功能。
     def _extract_autoruns(self, zip_path, to):
         import zipfile as _zf
         with _zf.ZipFile(zip_path, "r") as z:
             for member in z.infolist():
-                # 防止 Zip Slip（路径遍历）
+
                 target = os.path.normpath(os.path.join(to, member.filename))
                 if not target.startswith(os.path.abspath(to) + os.sep) and target != os.path.abspath(to):
                     raise RuntimeError(f"ZIP 条目路径不安全: {member.filename}")
             z.extractall(to)
 
+    # 说明：下面名为 find autoruns executable 的函数负责实现本模块中的一项具体功能。
     def _find_autoruns_executable(self):
         for name in ["Autoruns64.exe", "Autoruns.exe"]:
             cand = os.path.join(DATA_DIR, name)
@@ -1209,6 +1290,7 @@ class VirusWiseApp(ctk.CTk):
                 return os.path.join(DATA_DIR, f)
         return None
 
+    # 说明：下面名为 play rickroll 的函数负责实现本模块中的一项具体功能。
     def play_rickroll(self):
         self._cleanup_all_rick_popups()
         try:
@@ -1227,6 +1309,7 @@ class VirusWiseApp(ctk.CTk):
         alien_path = os.path.join(DATA_DIR, "resources", "alien.png")
         self._rick_popups = []; self._rick_cleanup_done = False; self._rick_timer_id = None
 
+        # 说明：下面名为 spawn 的函数负责实现本模块中的一项具体功能。
         def spawn():
             try:
                 if self._rick_cleanup_done: return
@@ -1258,6 +1341,7 @@ class VirusWiseApp(ctk.CTk):
         spawn()
         self.after(220*1000, self._cleanup_all_rick_popups)
 
+    # 说明：下面名为 cleanup all rick popups 的函数负责实现本模块中的一项具体功能。
     def _cleanup_all_rick_popups(self):
         try:
             if self._rick_cleanup_done: return
@@ -1272,11 +1356,13 @@ class VirusWiseApp(ctk.CTk):
         except Exception as e:
             main_log(f"清理rickroll弹窗失败: {e}")
 
+    # 说明：下面名为 start timers 的函数负责实现本模块中的一项具体功能。
     def _start_timers(self):
         self._drain_scan_events()
         self._check_ad_queue()
         self._start_suspended_refresh()
 
+    # 说明：下面名为 check ad queue 的函数负责实现本模块中的一项具体功能。
     def _check_ad_queue(self):
         while not ad_queue.empty():
             try:
@@ -1288,15 +1374,19 @@ class VirusWiseApp(ctk.CTk):
             except queue.Empty: break
         self.ad_check_timer = self.after(100, self._check_ad_queue)
 
+    # 说明：下面名为 start suspended refresh 的函数负责实现本模块中的一项具体功能。
     def _start_suspended_refresh(self):
         self.refresh_suspended_table()
         self.suspended_timer_id = self.after(5000, self._start_suspended_refresh)
 
+    # 说明：下面名为 set progress 的函数负责实现本模块中的一项具体功能。
     def _set_progress(self, value, text):
         self.prog_bar.set(value / 100.0)
         self.prog_label.configure(text=text)
 
+    # 说明：下面名为 init defender check 的函数负责实现本模块中的一项具体功能。
     def _init_defender_check(self):
+        # 说明：下面名为 init check 的函数负责实现本模块中的一项具体功能。
         def init_check():
             try:
                 offline_only = self.config.get('windows_defender_offline_only', True)
@@ -1309,7 +1399,9 @@ class VirusWiseApp(ctk.CTk):
                 main_log(f"初始化Defender检测失败: {e}")
         threading.Thread(target=init_check, daemon=True).start()
 
+    # 说明：下面名为 check defender 的函数负责实现本模块中的一项具体功能。
     def check_defender(self):
+        # 说明：下面名为 check 的函数负责实现本模块中的一项具体功能。
         def check():
             try:
                 r = subprocess.run(['powershell', 'Get-MpComputerStatus | Select AntivirusEnabled'],
@@ -1323,13 +1415,15 @@ class VirusWiseApp(ctk.CTk):
                 pass
         threading.Thread(target=check, daemon=True).start()
 
+    # 说明：下面名为 delayed start active defense 的函数负责实现本模块中的一项具体功能。
     def _delayed_start_active_defense(self):
         """延迟启动主动防御，避免阻塞UI初始化"""
         try:
             if not self.ad or not self.ad.running:
                 whitelist = load_whitelist()
                 if not whitelist:
-                    # 改为后台提示，不阻塞
+
+                    # 说明：下面名为 check whitelist 的函数负责实现本模块中的一项具体功能。
                     def check_whitelist():
                         if messagebox.askyesno("白名单记录", "白名单为空，是否开始30秒进程记录？"):
                             record_processes_for_30_seconds()
@@ -1345,8 +1439,9 @@ class VirusWiseApp(ctk.CTk):
         except Exception as e:
             main_log(f"延迟启动主动防御失败: {e}")
 
+    # 说明：下面名为 post scan event 的函数负责实现本模块中的一项具体功能。
     def _post_scan_event(self, scan_id, kind, payload, cancel=None):
-        # Workers only touch this bounded Python queue, never Tk or the result model.
+
         while not self._closing and scan_id == self._scan_id:
             if cancel is not None and cancel.is_set():
                 return
@@ -1356,6 +1451,7 @@ class VirusWiseApp(ctk.CTk):
             except queue.Full:
                 continue
 
+    # 说明：下面名为 drain scan events 的函数负责实现本模块中的一项具体功能。
     def _drain_scan_events(self):
         if self._closing:
             return
@@ -1382,6 +1478,7 @@ class VirusWiseApp(ctk.CTk):
         self._scan_workers = {t for t in self._scan_workers if t.is_alive()}
         self._scan_ui_timer = self.after(50, self._drain_scan_events)
 
+    # 说明：下面名为 start scan worker 的函数负责实现本模块中的一项具体功能。
     def _start_scan_worker(self, target, *args):
         worker = threading.Thread(target=target, args=args, daemon=True)
         self._scan_workers.add(worker)
@@ -1391,6 +1488,7 @@ class VirusWiseApp(ctk.CTk):
             self._scan_workers.discard(worker)
             raise
 
+    # 说明：下面名为 cancel render 的函数负责实现本模块中的一项具体功能。
     def _cancel_render(self):
         self._render_generation += 1
         self._signature_cancel.set()
@@ -1398,6 +1496,7 @@ class VirusWiseApp(ctk.CTk):
             self.after_cancel(self._render_timer)
             self._render_timer = None
 
+    # 说明：下面名为 clear scan results 的函数负责实现本模块中的一项具体功能。
     def _clear_scan_results(self):
         self._cancel_render()
         for widget in self.file_scroll_frame.winfo_children():
@@ -1411,14 +1510,17 @@ class VirusWiseApp(ctk.CTk):
         self.scan_log_box.delete("1.0", "end")
         self._set_progress(0, "准备就绪")
 
+    # 说明：下面名为 prepare scan ui 的函数负责实现本模块中的一项具体功能。
     def prepare_scan_ui(self):
-        # Called by the UI thread before a worker can publish anything.
+
         self._clear_scan_results()
 
+    # 说明：下面名为 remember selection 的函数负责实现本模块中的一项具体功能。
     def _remember_selection(self):
         for item_id, cb in self._checkboxes.items():
             self._selection[item_id] = bool(cb.get())
 
+    # 说明：下面名为 toggle all 的函数负责实现本模块中的一项具体功能。
     def toggle_all(self):
         self._remember_selection()
         eligible = [f['item_id'] for f in self.danger_files if f.get('can_quarantine')]
@@ -1430,12 +1532,14 @@ class VirusWiseApp(ctk.CTk):
                 cb.select() if new_state else cb.deselect()
         self.update_btn_text()
 
+    # 说明：下面名为 update btn text 的函数负责实现本模块中的一项具体功能。
     def update_btn_text(self):
         self._remember_selection()
         enabled = any(f.get('can_quarantine') and self._selection.get(f['item_id'], False)
                       for f in self.danger_files)
         self.proc_btn.configure(state="normal" if enabled and not self.scanning else "disabled")
 
+    # 说明：下面名为 process selected 的函数负责实现本模块中的一项具体功能。
     def process_selected(self):
         if self.scanning or self._closing:
             return
@@ -1464,7 +1568,7 @@ class VirusWiseApp(ctk.CTk):
             else:
                 state = '已保存副本，但原文件未确认移除' if result['status'] == 'copied_not_removed' else '隔离失败，未确认移除原文件'
                 self.scan_log_box.insert("end", f"{state} {item['path']} -> {archive}: {item['error']}\n")
-        # Keep unchecked, failed and not-yet-rendered items; never rebuild by checkbox index.
+
         self.danger_files = [f for f in self.danger_files if f['item_id'] not in removed]
         for item_id in removed:
             self._selection.pop(item_id, None)
@@ -1472,6 +1576,7 @@ class VirusWiseApp(ctk.CTk):
         if removed:
             self.scan_log_box.insert("end", f"已隔离 {len(removed)} 个文件\n")
 
+    # 说明：下面名为 result text 的函数负责实现本模块中的一项具体功能。
     @staticmethod
     def _result_text(item):
         label = os.path.basename(item.get('path') or '') or item.get('engine', '扫描结果')
@@ -1480,6 +1585,7 @@ class VirusWiseApp(ctk.CTk):
                        'failed': '隔离失败', 'isolated': '已隔离'}.get(item.get('remediation_state'), '')
         return f"{label} [{item['status']}] {remediation} {detail} 恶意({item.get('malicious', '-')})"
 
+    # 说明：下面名为 refresh list 的函数负责实现本模块中的一项具体功能。
     def refresh_list(self):
         self._remember_selection()
         self._cancel_render()
@@ -1490,6 +1596,7 @@ class VirusWiseApp(ctk.CTk):
         self._remaining_to_add = deque(dict(f) for f in self.danger_files)
         self._render_timer = self.after(10, lambda g=self._render_generation: self._add_batch(g))
 
+    # 说明：下面名为 add batch 的函数负责实现本模块中的一项具体功能。
     def _add_batch(self, generation):
         if self._closing or generation != self._render_generation:
             return
@@ -1514,13 +1621,14 @@ class VirusWiseApp(ctk.CTk):
         if self._remaining_to_add:
             self._render_timer = self.after(10, lambda: self._add_batch(generation))
         elif self.sig_var.get():
-            # Capture IDs, paths and option on the UI thread, not in the worker.
+
             snapshot = tuple((f['item_id'], f.get('path'), self._result_text(f))
                              for f in self.danger_files if f.get('can_quarantine'))
             self._signature_cancel = threading.Event()
             self._start_scan_worker(self._update_signatures, self._scan_id, generation,
                                     snapshot, self._signature_cancel)
 
+    # 说明：下面名为 update signatures 的函数负责实现本模块中的一项具体功能。
     def _update_signatures(self, scan_id, generation, snapshot, cancel):
         updates = []
         for item_id, path, text in snapshot:
@@ -1530,6 +1638,7 @@ class VirusWiseApp(ctk.CTk):
             updates.append((item_id, text + (" 签名有效" if valid else " 签名无效或无法验证")))
         self._post_scan_event(scan_id, "signatures", (generation, updates), cancel)
 
+    # 说明：下面名为 start scan thread 的函数负责实现本模块中的一项具体功能。
     def start_scan_thread(self):
         if self.scanning or self._closing:
             messagebox.showinfo("提示", "已有扫描任务正在运行或程序正在关闭")
@@ -1573,12 +1682,14 @@ class VirusWiseApp(ctk.CTk):
         except Exception as exc:
             self._finish_scan({'results': [], 'status': 'failed', 'message': f"无法启动扫描: {exc}"})
 
+    # 说明：下面名为 cancel scan 的函数负责实现本模块中的一项具体功能。
     def cancel_scan(self):
         if self.scanning:
             self._scan_cancel.set()
             self.cancel_btn.configure(state="disabled")
             self._set_progress(0, "正在取消；等待当前请求返回，不会继续上传或查询")
 
+    # 说明：下面名为 safe scan 的函数负责实现本模块中的一项具体功能。
     def _safe_scan(self, scan_func, target, task):
         try:
             outcome = scan_func(target, task)
@@ -1589,6 +1700,7 @@ class VirusWiseApp(ctk.CTk):
             outcome = dict(outcome, status='cancelled', message=(message + " 扫描已取消；保留已取得结果，未检查部分不代表安全").strip())
         self._post_scan_event(task['scan_id'], "done", outcome)
 
+    # 说明：下面名为 finish scan 的函数负责实现本模块中的一项具体功能。
     def _finish_scan(self, outcome):
         self.scanning = False
         self.exec_btn.configure(state="normal")
@@ -1603,22 +1715,26 @@ class VirusWiseApp(ctk.CTk):
         self._set_progress(100 if outcome['status'] == 'completed' else 0, message)
         self.refresh_list()
 
+    # 说明：下面名为 scan result 的函数负责实现本模块中的一项具体功能。
     @staticmethod
     def _scan_result(task, path, status='unknown', verdict='unknown', engine='VirusTotal', **extra):
         return dict(scan_id=task['scan_id'], item_id=uuid4().hex, path=path,
                     status=status, verdict=verdict, engine=engine, error='',
                     remediation_state='not_attempted', can_quarantine=False, **extra)
 
+    # 说明：下面名为 scan vt file 的函数负责实现本模块中的一项具体功能。
     def _scan_vt_file(self, path, task, whitelist_hashes, poll_attempts):
         from core.scanning import scan_vt_file
         return scan_vt_file(path, task, whitelist_hashes, poll_attempts)
 
+    # 说明：下面名为 scan vt path 的函数负责实现本模块中的一项具体功能。
     def _scan_vt_path(self, target, task, poll_attempts):
         from core.scanning import scan_path
         whitelist = load_whitelist()
         hashes = {item.get('hash') for item in whitelist if item.get('hash')}
         completed = 0
 
+        # 说明：下面名为 on event 的函数负责实现本模块中的一项具体功能。
         def on_event(event):
             nonlocal completed
             if event['type'] == 'result':
@@ -1638,11 +1754,13 @@ class VirusWiseApp(ctk.CTk):
             item['scan_id'] = task['scan_id']
         return outcome
 
+    # 说明：下面名为 single file scan 的函数负责实现本模块中的一项具体功能。
     def single_file_scan(self, target, task):
         if not os.path.isfile(target):
             return {'results': [], 'status': 'failed', 'message': '目标不是有效文件'}
         return self._scan_vt_path(target, task, 20)
 
+    # 说明：下面名为 full scan 的函数负责实现本模块中的一项具体功能。
     def full_scan(self, target, task):
         scan_id = task['scan_id']
         self._post_scan_event(scan_id, "progress", (10, "Defender全盘扫描中，请耐心等待"))
@@ -1665,11 +1783,13 @@ class VirusWiseApp(ctk.CTk):
             items.append(item)
         return {'results': items, 'status': report['status'], 'message': message}
 
+    # 说明：下面名为 folder scan 的函数负责实现本模块中的一项具体功能。
     def folder_scan(self, target, task):
         if not os.path.isdir(target):
             return {'results': [], 'status': 'failed', 'message': '目标不是有效文件夹'}
         return self._scan_vt_path(target, task, 6)
 
+    # 说明：下面名为 destroy 的函数负责实现本模块中的一项具体功能。
     def destroy(self, *, update_session=None):
         if self._closing or self._close_prompt_open:
             return
@@ -1692,8 +1812,8 @@ class VirusWiseApp(ctk.CTk):
                 self._report_update_failure(failure)
                 return
         else:
-            # An ordinary close request never commits, even if its own dialog
-            # is dismissed while the helper becomes READY in the nested loop.
+
+
             if self._update_cancel is not None:
                 self._update_cancel.set()
             if self._service_busy:
@@ -1726,19 +1846,20 @@ class VirusWiseApp(ctk.CTk):
         self._update_timer = None
         self._update_poll_timer = None
         self._update_install_timer = None
-        # A queued READY session without commit is discarded by the helper on process exit.
+
         if self.ad and self.ad.running:
-            # Active-defense lifecycle is a separate repair batch; do not enable it here.
+
             threading.Thread(target=self.ad.stop, daemon=True).start()
         self._wait_for_scan_workers(time.monotonic() + 5)
 
+    # 说明：下面名为 wait for scan workers 的函数负责实现本模块中的一项具体功能。
     def _wait_for_scan_workers(self, deadline):
         alive = [worker for worker in self._scan_workers if worker.is_alive()]
         if alive and time.monotonic() < deadline:
             self._set_progress(0, "正在关闭，等待扫描工作线程退出...")
             self.after(50, lambda: self._wait_for_scan_workers(deadline))
             return
-        # A requests call cannot be force-cancelled safely. Late workers cannot touch Tk.
+
         if alive or self._shutdown_during_scan:
             messagebox.showwarning(
                 "关闭时的扫描状态",

@@ -1,3 +1,4 @@
+# 文件作用：config：属于工具模块，提供本文件相关的功能。
 import math
 import os
 import sys
@@ -23,6 +24,7 @@ _DEFAULTS = {
 }
 
 
+# 说明：下面名为 config path 的函数负责实现本模块中的一项具体功能。
 def config_path():
     override = globals().get('CONFIG_FILE')
     if override is not None:
@@ -32,6 +34,7 @@ def config_path():
     return os.path.join(base, 'data', 'config.txt')
 
 
+# 说明：下面名为 config lines 的函数负责实现本模块中的一项具体功能。
 def _config_lines(path):
     try:
         with open(path, 'r', encoding='utf-8-sig') as stream:
@@ -42,6 +45,7 @@ def _config_lines(path):
             return stream.readlines()
 
 
+# 说明：下面名为 read config 的函数负责实现本模块中的一项具体功能。
 def _read_config(path, strict):
     config = dict(_DEFAULTS, monitor_dirs=[])
     try:
@@ -76,11 +80,13 @@ def _read_config(path, strict):
     return config
 
 
+# 说明：下面名为 load config 的函数负责实现本模块中的一项具体功能。
 def load_config(*, path=None, strict=False):
     with _config_lock:
         return _read_config(path or config_path(), strict)
 
 
+# 说明：下面名为 write lock 的函数负责实现本模块中的一项具体功能。
 @contextmanager
 def _write_lock(path):
     """Lock a stable sidecar, not the atomically replaced configuration inode."""
@@ -123,6 +129,7 @@ def _write_lock(path):
                         pass
 
 
+# 说明：下面名为 atomic save 的函数负责实现本模块中的一项具体功能。
 def _atomic_save(config, path, before_replace=None):
     lines = []
     for key, value in config.items():
@@ -150,6 +157,7 @@ def _atomic_save(config, path, before_replace=None):
             os.unlink(temporary)
 
 
+# 说明：下面名为 save config 的函数负责实现本模块中的一项具体功能。
 def save_config(config, *, path=None, strict=False):
     path = path or config_path()
     try:
@@ -167,6 +175,7 @@ def save_config(config, *, path=None, strict=False):
         return False
 
 
+# 说明：下面名为 commit whitelist recording 的函数负责实现本模块中的一项具体功能。
 def commit_whitelist_recording(recorded_at, snapshot_id, *, path=None, before_commit=None):
     if isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float)) or not math.isfinite(recorded_at) or recorded_at <= 0:
         raise ValueError('Invalid recording success timestamp')
@@ -181,6 +190,7 @@ def commit_whitelist_recording(recorded_at, snapshot_id, *, path=None, before_co
     return True
 
 
+# 说明：下面名为 claim update check 的函数负责实现本模块中的一项具体功能。
 def claim_update_check(checked_at=None, *, force=False, path=None):
     path = path or config_path()
     with _write_lock(path):

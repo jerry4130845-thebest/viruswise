@@ -1,3 +1,4 @@
+# 文件作用：risk：属于工具模块，提供本文件相关的功能。
 RISK_LEVEL_1 = [
     "\\boot\\", "\\bootmgr", "\\bootnxt", "\\efi\\", "\\windows\\boot\\",
     "\\windows\\system32\\config\\", "\\windows\\system32\\drivers\\",
@@ -22,6 +23,7 @@ SYSTEM_PROCESSES = {
     'taskhost.exe', 'taskhostw.exe', 'dwm.exe', 'conhost.exe'
 }
 
+# 说明：下面名为 get risk level 的函数负责实现本模块中的一项具体功能。
 def get_risk_level(filepath):
     filepath_lower = filepath.lower()
     if filepath_lower.endswith('.log'): return 3

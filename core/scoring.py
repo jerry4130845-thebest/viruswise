@@ -1,7 +1,9 @@
+# 文件作用：scoring：属于核心功能模块，提供本文件相关的功能。
 import os, subprocess, time, threading
 from utils.config import load_config
 from utils.risk import get_risk_level
 
+# 说明：下面名为 TrustedPublishers 的类负责实现本模块中的一项具体功能。
 class TrustedPublishers:
     STRONG_TRUSTED = {
         'microsoft corporation', 'google llc', 'adobe inc', 'jetbrains',
@@ -13,7 +15,9 @@ class TrustedPublishers:
         'arista networks', 'broadcom', 'cisco systems',
     }
 
+# 说明：下面名为 ProcessBehavior 的类负责实现本模块中的一项具体功能。
 class ProcessBehavior:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, pid, name, exe):
         self.pid = pid
         self.name = name
@@ -44,11 +48,14 @@ class ProcessBehavior:
         self.publisher = None
         self.signature_forged = False
 
+# 说明：下面名为 ScoringEngine 的类负责实现本模块中的一项具体功能。
 class ScoringEngine:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self):
         self.trusted_publishers = TrustedPublishers()
         self.high_risk_dirs = {'C:\\Windows\\System32': True, 'C:\\Windows\\SysWOW64': True, 'C:\\Windows\\System32\\drivers': True}
 
+    # 说明：下面名为 calculate total score 的函数负责实现本模块中的一项具体功能。
     def calculate_total_score(self, behavior):
         score = 0
         triggered_rules = []
@@ -67,6 +74,7 @@ class ScoringEngine:
             score = combo_score; triggered_rules = combo_rules
         return score, triggered_rules
 
+    # 说明：下面名为 calculate signature score 的函数负责实现本模块中的一项具体功能。
     def _calculate_signature_score(self, behavior):
         score = 0; rules = []
         if behavior.signature_forged:
@@ -83,6 +91,7 @@ class ScoringEngine:
             score += 40; rules.append("无签名+40")
         return score, rules
 
+    # 说明：下面名为 calculate file write score 的函数负责实现本模块中的一项具体功能。
     def _calculate_file_write_score(self, behavior):
         score = 0; rules = []
         if behavior.appdata_writes:
@@ -99,6 +108,7 @@ class ScoringEngine:
             score += 30 * len(behavior.fake_log_writes); rules.append(f"写伪日志文件+30x{len(behavior.fake_log_writes)}")
         return score, rules
 
+    # 说明：下面名为 calculate process behavior score 的函数负责实现本模块中的一项具体功能。
     def _calculate_process_behavior_score(self, behavior):
         score = 0; rules = []
         if behavior.child_processes:
@@ -111,6 +121,7 @@ class ScoringEngine:
             score += 80 * len(behavior.remote_thread_injections); rules.append(f"远程线程注入+80x{len(behavior.remote_thread_injections)}")
         return score, rules
 
+    # 说明：下面名为 calculate network behavior score 的函数负责实现本模块中的一项具体功能。
     def _calculate_network_behavior_score(self, behavior):
         score = 0; rules = []
         if behavior.suspicious_ip_requests:
@@ -121,6 +132,7 @@ class ScoringEngine:
             score += 90 * len(behavior.c2_behaviors); rules.append(f"C2行为特征+90x{len(behavior.c2_behaviors)}")
         return score, rules
 
+    # 说明：下面名为 calculate other behavior score 的函数负责实现本模块中的一项具体功能。
     def _calculate_other_behavior_score(self, behavior):
         score = 0; rules = []
         if behavior.startup_registrations:
@@ -133,6 +145,7 @@ class ScoringEngine:
             score += 70; rules.append("自解压+持久化+70")
         return score, rules
 
+    # 说明：下面名为 calculate combination rules 的函数负责实现本模块中的一项具体功能。
     def _calculate_combination_rules(self, behavior):
         if not behavior.signature_valid and behavior.system32_writes:
             return 50, ["无签名+写System32+50"]
@@ -142,6 +155,7 @@ class ScoringEngine:
             return 60, ["写System32+启动项+60"]
         return 0, []
 
+    # 说明：下面名为 check signature 的函数负责实现本模块中的一项具体功能。
     def _check_signature(self, exe_path):
         try:
             safe_path = exe_path.replace("'", "''")
@@ -158,7 +172,9 @@ if (Test-Path $file) {{
             return result.stdout.strip() == "Valid"
         except: return False
 
+# 说明：下面名为 ProcessScoreTracker 的类负责实现本模块中的一项具体功能。
 class ProcessScoreTracker:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self):
         self.process_scores = {}
         self.scoring_engine = ScoringEngine()
@@ -167,6 +183,7 @@ class ProcessScoreTracker:
         self.kill_threshold = 120
         self.score_lock = threading.Lock()
 
+    # 说明：下面名为 add or update process 的函数负责实现本模块中的一项具体功能。
     def add_or_update_process(self, pid, name, exe):
         with self.score_lock:
             if pid not in self.process_scores:
@@ -174,6 +191,7 @@ class ProcessScoreTracker:
                 self.process_scores[pid] = {'behavior': behavior, 'score': 0, 'last_update': time.time(), 'alerted': False, 'triggered_rules': []}
             return self.process_scores[pid]
 
+    # 说明：下面名为 get process score 的函数负责实现本模块中的一项具体功能。
     def get_process_score(self, pid):
         with self.score_lock:
             if pid not in self.process_scores: return 0, []
@@ -181,6 +199,7 @@ class ProcessScoreTracker:
             decayed = max(0, record['score'] - self.score_decay_rate * (time.time() - record['last_update']))
             return decayed, record['triggered_rules']
 
+    # 说明：下面名为 update process score 的函数负责实现本模块中的一项具体功能。
     def update_process_score(self, pid, name, exe):
         with self.score_lock:
             if pid not in self.process_scores:
@@ -192,6 +211,7 @@ class ProcessScoreTracker:
             record['triggered_rules'] = triggered_rules
             return new_score, triggered_rules
 
+    # 说明：下面名为 record file write 的函数负责实现本模块中的一项具体功能。
     def record_file_write(self, pid, file_path):
         with self.score_lock:
             if pid not in self.process_scores: return
@@ -203,6 +223,7 @@ class ProcessScoreTracker:
             elif 'temp' in fl or 'cache' in fl: behavior.temp_writes.append(file_path)
             elif fl.endswith(('.exe', '.dll')): behavior.exe_dll_writes.append(file_path)
 
+    # 说明：下面名为 record log write 的函数负责实现本模块中的一项具体功能。
     def record_log_write(self, pid, file_path, is_fake):
         with self.score_lock:
             if pid not in self.process_scores: return
@@ -210,51 +231,62 @@ class ProcessScoreTracker:
             if is_fake: behavior.fake_log_writes.append(file_path)
             else: behavior.normal_log_writes.append(file_path)
 
+    # 说明：下面名为 record process injection 的函数负责实现本模块中的一项具体功能。
     def record_process_injection(self, pid, target_pid):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].process_injections.append(target_pid)
 
+    # 说明：下面名为 record remote thread injection 的函数负责实现本模块中的一项具体功能。
     def record_remote_thread_injection(self, pid, target_pid):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].remote_thread_injections.append(target_pid)
 
+    # 说明：下面名为 record child process 的函数负责实现本模块中的一项具体功能。
     def record_child_process(self, pid, child_pid, child_name):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].child_processes.append({'pid': child_pid, 'name': child_name})
 
+    # 说明：下面名为 record startup registration 的函数负责实现本模块中的一项具体功能。
     def record_startup_registration(self, pid, registry_path):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].startup_registrations.append(registry_path)
 
+    # 说明：下面名为 record service creation 的函数负责实现本模块中的一项具体功能。
     def record_service_creation(self, pid, service_name):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].service_creations.append(service_name)
 
+    # 说明：下面名为 record suspicious network 的函数负责实现本模块中的一项具体功能。
     def record_suspicious_network(self, pid, ip_address):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].suspicious_ip_requests.append(ip_address)
 
+    # 说明：下面名为 record c2 behavior 的函数负责实现本模块中的一项具体功能。
     def record_c2_behavior(self, pid, behavior_desc):
         with self.score_lock:
             if pid not in self.process_scores: return
             self.process_scores[pid]['behavior'].c2_behaviors.append(behavior_desc)
 
+    # 说明：下面名为 remove process 的函数负责实现本模块中的一项具体功能。
     def remove_process(self, pid):
         with self.score_lock:
             if pid in self.process_scores: del self.process_scores[pid]
 
+# 说明：下面名为 ProcessAnalyzer 的类负责实现本模块中的一项具体功能。
 class ProcessAnalyzer:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self):
-        # ProcessProfiler 已随 legacy_patch 移除，此处保留占位以避免实例化崩溃
+
         self.profiler = None
         self.config = load_config()
 
+    # 说明：下面名为 calculate risk 的函数负责实现本模块中的一项具体功能。
     def calculate_risk(self, monitor):
         score = 0
         if self.config['delete_protection'] and hasattr(monitor, 'delete_count'):

@@ -1,4 +1,5 @@
-# -*- mode: python ; coding: utf-8 -*-
+# 文件作用：更新器：负责下载、校验和替换程序更新。
+
 """Standalone Windows update helper; build before viruswise.spec."""
 from pathlib import Path
 

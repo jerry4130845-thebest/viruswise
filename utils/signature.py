@@ -1,5 +1,7 @@
+# 文件作用：signature：属于工具模块，提供本文件相关的功能。
 import subprocess
 
+# 说明：下面名为 check digital signature 的函数负责实现本模块中的一项具体功能。
 def check_digital_signature(filepath):
     try:
         safe_path = filepath.replace("'", "''")

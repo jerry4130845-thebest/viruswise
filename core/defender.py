@@ -1,3 +1,4 @@
+# 文件作用：defender：属于核心功能模块，提供本文件相关的功能。
 import math
 import os
 import subprocess
@@ -6,18 +7,21 @@ import time
 from utils.logging import main_log
 
 
+# 说明：下面名为 is offline 的函数负责实现本模块中的一项具体功能。
 def is_offline():
     """Load the optional network dependency only for automatic engine choice."""
     from utils.network import is_offline as probe
     return probe()
 
 
+# 说明：下面名为 DefenderScanner 的类负责实现本模块中的一项具体功能。
 class DefenderScanner:
     name = "Windows Defender"
     SCAN_TIMEOUT = 7200
     WAIT_INTERVAL = 0.25
     CLIENT_STOP_TIMEOUT = 2
 
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, offline_only=True, force_use=False, logger=None, timeout=None,
                  deadline=None):
         if timeout is not None:
@@ -40,6 +44,7 @@ class DefenderScanner:
         )
         self._check_available()
 
+    # 说明：下面名为 check available 的函数负责实现本模块中的一项具体功能。
     def _check_available(self):
         if os.path.exists(self.mpcmdrun_path):
             self.available = True
@@ -48,6 +53,7 @@ class DefenderScanner:
             self.available = False
             self._log(f"找不到 MpCmdRun.exe: {self.mpcmdrun_path}")
 
+    # 说明：下面名为 should use 的函数负责实现本模块中的一项具体功能。
     def should_use(self):
         if not self.available:
             return False
@@ -57,6 +63,7 @@ class DefenderScanner:
             return is_offline()
         return True
 
+    # 说明：下面名为 result 的函数负责实现本模块中的一项具体功能。
     @staticmethod
     def _result(status, returncode=None, error=None, message=""):
         """Return execution state, never infer a clean verdict from empty threats.
@@ -76,6 +83,7 @@ class DefenderScanner:
             'message': message + " 需到 Windows 安全中心确认检测及处置结果。",
         }
 
+    # 说明：下面名为 stop client 的函数负责实现本模块中的一项具体功能。
     def _stop_client(self, process):
         """Bounded cleanup of our client only, not the Defender service scan."""
         for action in (process.terminate, process.kill):
@@ -86,10 +94,11 @@ class DefenderScanner:
                 process.wait(timeout=self.CLIENT_STOP_TIMEOUT)
                 return ""
             except (OSError, subprocess.TimeoutExpired):
-                # Terminate may race with normal exit; still try a bounded reap.
+
                 continue
         return " 无法确认 MpCmdRun 客户端已退出。"
 
+    # 说明：下面名为 run scan 的函数负责实现本模块中的一项具体功能。
     def _run_scan(self, arguments, cancel_event=None):
         """Wait cooperatively; cancellation never claims the service has stopped."""
         if cancel_event is not None and cancel_event.is_set():
@@ -113,8 +122,8 @@ class DefenderScanner:
                     'timeout', error="扫描等待超时",
                     message="任务期限已到，未启动扫描客户端。",
                 )
-            # Do not parse localized console output or leave unread PIPEs that
-            # can deadlock a long scan. Return code is execution evidence only.
+
+
             process = subprocess.Popen(
                 [self.mpcmdrun_path] + arguments,
                 stdin=subprocess.DEVNULL,
@@ -153,15 +162,15 @@ class DefenderScanner:
                     message=("Defender 返回成功：可能未发现威胁，也可能已修复威胁；"
                              "没有可信结构化资源，不能据此断言无毒或提供隔离路径。"),
                 )
-            # Code 2 can mean unremediated threats OR execution errors. Other
-            # nonzero codes also must not be represented as a clean scan.
+
+
             return self._result(
                 'failed', returncode=returncode,
                 error=f"MpCmdRun 返回非零代码: {returncode}",
                 message="扫描未能确认成功，可能存在未处置威胁或执行错误。",
             )
         except KeyboardInterrupt:
-            # Ctrl+C must reap our client too; it cannot stop service-side work.
+
             if process is not None:
                 self._stop_client(process)
             raise
@@ -178,17 +187,19 @@ class DefenderScanner:
                 error=str(exc), message=message,
             )
 
+    # 说明：下面名为 full scan 的函数负责实现本模块中的一项具体功能。
     def full_scan(self, cancel_event=None):
         """Return a structured result; optionally observe a threading.Event."""
         self._log("正在请求 Windows Defender 全盘扫描，请耐心等待...")
         return self._run_scan(['-Scan', '-ScanType', '2'], cancel_event)
 
+    # 说明：下面名为 scan drive 的函数负责实现本模块中的一项具体功能。
     def scan_drive(self, drive, cancel_event=None):
         """Scan a target without ever treating that target as an infected file."""
         if cancel_event is not None and cancel_event.is_set():
             return self._result('cancelled', message="已取消，未启动扫描客户端。")
         try:
-            # Reject empty targets instead of silently turning them into cwd.
+
             target = os.fspath(drive)
             if not isinstance(target, str) or not target.strip():
                 raise ValueError("扫描目标必须是非空路径")

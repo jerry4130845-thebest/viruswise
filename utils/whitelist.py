@@ -1,3 +1,4 @@
+# 文件作用：whitelist：属于工具模块，提供本文件相关的功能。
 """Lazy whitelist storage; strict callers never confuse unreadable with empty."""
 import hashlib
 import json
@@ -6,6 +7,7 @@ import sys
 import tempfile
 
 
+# 说明：下面名为 whitelist path 的函数负责实现本模块中的一项具体功能。
 def whitelist_path():
     override = globals().get('WHITELIST_FILE')
     if override is not None:
@@ -15,6 +17,7 @@ def whitelist_path():
     return os.path.join(base, 'data', 'whitelist.json')
 
 
+# 说明：下面名为 validate whitelist 的函数负责实现本模块中的一项具体功能。
 def validate_whitelist(entries, *, require_hashes=False):
     if not isinstance(entries, list):
         raise ValueError('Whitelist must be a list')
@@ -34,12 +37,14 @@ def validate_whitelist(entries, *, require_hashes=False):
     return entries
 
 
+# 说明：下面名为 snapshot identity 的函数负责实现本模块中的一项具体功能。
 def snapshot_identity(entries):
     validate_whitelist(entries, require_hashes=True)
     return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(',', ':'),
                                      ensure_ascii=True, allow_nan=False).encode('utf-8')).hexdigest()
 
 
+# 说明：下面名为 load whitelist 的函数负责实现本模块中的一项具体功能。
 def load_whitelist(*, path=None, strict=False, require_hashes=False):
     try:
         with open(path or whitelist_path(), 'r', encoding='utf-8') as stream:
@@ -50,6 +55,7 @@ def load_whitelist(*, path=None, strict=False, require_hashes=False):
         return []
 
 
+# 说明：下面名为 save whitelist 的函数负责实现本模块中的一项具体功能。
 def save_whitelist(whitelist, *, path=None, strict=False):
     """Atomic durable save. Returns bool; strict=True propagates all failures."""
     temporary = None

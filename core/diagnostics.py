@@ -1,3 +1,4 @@
+# 文件作用：diagnostics：属于核心功能模块，提供本文件相关的功能。
 """Read-only phase-one diagnostics; never import application initialization."""
 
 import importlib.machinery
@@ -6,7 +7,7 @@ import stat
 import sys
 
 
-# Top-level module names only; never execute dependency code or path hooks.
+
 DEPENDENCIES = {
     "gui": ("tkinter", "customtkinter"),
     "cloud_scan": ("requests",),
@@ -18,6 +19,7 @@ DEPENDENCIES = {
 }
 
 
+# 说明：下面名为 capabilities 的函数负责实现本模块中的一项具体功能。
 def capabilities():
     """Describe implemented interfaces, not health or protection effectiveness."""
     return {
@@ -67,6 +69,7 @@ def capabilities():
     }
 
 
+# 说明：下面名为 local kind 的函数负责实现本模块中的一项具体功能。
 def _local_kind(path):
     """Conservatively inspect Windows local paths, without following reparse points."""
     if os.name != "nt":
@@ -78,7 +81,7 @@ def _local_kind(path):
         if len(drive) != 2 or drive[1] != ":":
             return "unchecked"
         root = drive + os.sep
-        # Removable, fixed, and RAM disks only; never probe mapped network drives.
+
         if ctypes.windll.kernel32.GetDriveTypeW(root) not in (2, 3, 6):
             return "unchecked"
         current = root
@@ -101,6 +104,7 @@ def _local_kind(path):
         return "unchecked"
 
 
+# 说明：下面名为 dependency paths 的函数负责实现本模块中的一项具体功能。
 def _dependency_paths():
     directories = []
     skipped = False
@@ -113,11 +117,12 @@ def _dependency_paths():
         if kind == "directory":
             directories.append(path)
         elif kind != "missing":
-            # Archives, remote paths, and custom loaders are not inspected.
+
             skipped = True
     return directories, skipped
 
 
+# 说明：下面名为 dependency 的函数负责实现本模块中的一项具体功能。
 def _dependency(name, search=None):
     directories, skipped = _dependency_paths() if search is None else search
     suffixes = (".py", ".pyc") + tuple(importlib.machinery.EXTENSION_SUFFIXES)
@@ -127,7 +132,7 @@ def _dependency(name, search=None):
             if kind == "file":
                 return {"status": "discoverable", "runtime_status": "unchecked"}
             skipped = skipped or kind == "unchecked"
-        # A directory can also be a namespace package; this is discovery only.
+
         kind = _local_kind(os.path.join(directory, name))
         if kind == "directory":
             return {"status": "discoverable", "runtime_status": "unchecked"}
@@ -139,6 +144,7 @@ def _dependency(name, search=None):
     }
 
 
+# 说明：下面名为 permissions 的函数负责实现本模块中的一项具体功能。
 def _permissions():
     if os.name != "nt":
         return {"status": "unsupported", "reason_code": "WINDOWS_ONLY"}
@@ -153,10 +159,11 @@ def _permissions():
     }
 
 
+# 说明：下面名为 defender 的函数负责实现本模块中的一项具体功能。
 def _defender():
     if os.name != "nt":
         return {"status": "unsupported", "reason_code": "WINDOWS_ONLY"}
-    # Match the existing scanner's location without importing or constructing it.
+
     program_files = os.environ.get("ProgramFiles", "C:/Program Files")
     if not os.path.isabs(program_files):
         return {"status": "unchecked", "reason_code": "INVALID_PROGRAM_FILES"}
@@ -174,6 +181,7 @@ def _defender():
     }
 
 
+# 说明：下面名为 doctor 的函数负责实现本模块中的一项具体功能。
 def doctor():
     """Perform local observations only; missing optional modules are findings."""
     search = _dependency_paths()

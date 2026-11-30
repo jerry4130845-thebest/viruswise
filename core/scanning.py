@@ -1,3 +1,4 @@
+# 文件作用：scanning：属于核心功能模块，提供本文件相关的功能。
 """Shared, explicitly authorized scanners (stdlib-only at import time).
 
 No configuration or environment API key is read here. Authorization precedes
@@ -20,20 +21,25 @@ BASE_URL = "https://www.virustotal.com/api/v3"
 MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 
 
+# 说明：下面名为 ScanError 的类负责实现本模块中的一项具体功能。
 class ScanError(ValueError):
     """Preflight error: code plus CLI exit_code (2 args, 4 auth, 3 capability)."""
 
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, message, code="invalid_argument", exit_code=2):
         super().__init__(message)
         self.code = code
         self.exit_code = exit_code
 
 
+# 说明：下面名为 Stopped 的类负责实现本模块中的一项具体功能。
 class _Stopped(Exception):
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, status):
         self.status = status
 
 
+# 说明：下面名为 authorize 的函数负责实现本模块中的一项具体功能。
 def _authorize(engine, allow_network, allow_upload, allow_system_effects):
     if engine == 'vt' and allow_network is not True:
         raise ScanError("VirusTotal requires explicit network authorization",
@@ -48,6 +54,7 @@ def _authorize(engine, allow_network, allow_upload, allow_system_effects):
         raise ScanError("Upload authorization is only applicable to VirusTotal")
 
 
+# 说明：下面名为 duration 的函数负责实现本模块中的一项具体功能。
 def _duration(value):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or not math.isfinite(value) or value <= 0):
@@ -55,6 +62,7 @@ def _duration(value):
     return float(value)
 
 
+# 说明：下面名为 checkpoint 的函数负责实现本模块中的一项具体功能。
 def _checkpoint(cancel, deadline):
     if cancel is not None and cancel.is_set():
         raise _Stopped('cancelled')
@@ -62,6 +70,7 @@ def _checkpoint(cancel, deadline):
         raise _Stopped('timeout')
 
 
+# 说明：下面名为 remaining 的函数负责实现本模块中的一项具体功能。
 def _remaining(deadline, maximum):
     if deadline is None:
         return maximum
@@ -71,14 +80,16 @@ def _remaining(deadline, maximum):
     return min(maximum, remaining)
 
 
+# 说明：下面名为 result 的函数负责实现本模块中的一项具体功能。
 def _result(task, path, status='unknown', verdict='unknown', engine='VirusTotal'):
     return dict(scan_id=task['scan_id'], item_id=uuid4().hex, path=path,
                 status=status, verdict=verdict, engine=engine, error='',
                 remediation_state='not_attempted', can_quarantine=False)
 
 
+# 说明：下面名为 hash file 的函数负责实现本模块中的一项具体功能。
 def _hash_file(path, cancel, deadline):
-    # Same SHA256 lookup as the GUI, streamed so cancellation can be observed.
+
     digest = hashlib.sha256()
     with open(path, 'rb') as file:
         while True:
@@ -91,6 +102,7 @@ def _hash_file(path, cancel, deadline):
     return digest.hexdigest()
 
 
+# 说明：下面名为 load requests 的函数负责实现本模块中的一项具体功能。
 def _load_requests():
     try:
         import requests
@@ -100,6 +112,7 @@ def _load_requests():
     return requests
 
 
+# 说明：下面名为 request 的函数负责实现本模块中的一项具体功能。
 def _request(requests, method, url, cancel, deadline, maximum=30, **kwargs):
     _checkpoint(cancel, deadline)
     response = None
@@ -119,6 +132,7 @@ def _request(requests, method, url, cancel, deadline, maximum=30, **kwargs):
             response.close()
 
 
+# 说明：下面名为 scan vt file 的函数负责实现本模块中的一项具体功能。
 def scan_vt_file(path, task, whitelist_hashes, poll_attempts, logger=None):
     """Use the existing GUI VT result/threshold/upload contract.
 
@@ -232,7 +246,7 @@ def scan_vt_file(path, task, whitelist_hashes, poll_attempts, logger=None):
     except ScanError:
         raise
     except Exception:
-        # Request/header exceptions can embed the API key; never serialize them.
+
         result.update(status='failed', error='VT操作失败：文件、请求或响应异常；未判定',
                       error_code='vt_operation_failed')
     if logger is not None:
@@ -240,11 +254,13 @@ def scan_vt_file(path, task, whitelist_hashes, poll_attempts, logger=None):
     return result
 
 
+# 说明：下面名为 files 的函数负责实现本模块中的一项具体功能。
 def _files(path, cancel, deadline, errors):
+    # 说明：下面名为 onerror 的函数负责实现本模块中的一项具体功能。
     def onerror(exc):
         errors.append(str(exc))
-    # os.walk does not follow directory symlinks. Check between directories AND
-    # entries, without first accumulating the entire tree in memory.
+
+
     for root, dirs, names in os.walk(path, onerror=onerror, followlinks=False):
         _checkpoint(cancel, deadline)
         for name in names:
@@ -253,6 +269,7 @@ def _files(path, cancel, deadline, errors):
         _checkpoint(cancel, deadline)
 
 
+# 说明：下面名为 scan path 的函数负责实现本模块中的一项具体功能。
 def scan_path(path, engine, allow_network=False, allow_upload=False,
               allow_system_effects=False, api_key='', timeout=120,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
@@ -294,6 +311,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     results, errors = [], []
     status, message = 'completed', ''
 
+    # 说明：下面名为 emit 的函数负责实现本模块中的一项具体功能。
     def emit(kind, **data):
         if on_event is not None:
             on_event(dict(type=kind, scan_id=task['scan_id'], **data))

@@ -1,5 +1,7 @@
+# 文件作用：fake log：属于工具模块，提供本文件相关的功能。
 import os
 
+# 说明：下面名为 is fake log 的函数负责实现本模块中的一项具体功能。
 def is_fake_log(filepath):
     try:
         if not os.path.exists(filepath) or os.path.getsize(filepath) == 0: return True

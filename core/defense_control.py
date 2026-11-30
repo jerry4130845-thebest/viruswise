@@ -1,3 +1,4 @@
+# 文件作用：defense control：属于核心功能模块，提供本文件相关的功能。
 """Explicit control and provisioning of the VirusWiseActiveDefense service.
 
 Installation/removal require explicit consent; no elevation, ACL changes, or
@@ -26,7 +27,9 @@ _STATE_NAMES = {1: 'stopped', 2: 'start_pending', 3: 'stop_pending',
                 4: 'running', 5: 'continue_pending', 6: 'pause_pending', 7: 'paused'}
 
 
+# 说明：下面名为 DefenseControlError 的类负责实现本模块中的一项具体功能。
 class DefenseControlError(RuntimeError):
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, code, message, exit_code=5, next_action=None):
         super().__init__(message)
         self.code = code
@@ -34,11 +37,13 @@ class DefenseControlError(RuntimeError):
         self.next_action = next_action
 
 
+# 说明：下面名为 result 的函数负责实现本模块中的一项具体功能。
 def _result(ok, code, **fields):
     exit_code = fields.pop("exit_code", 0 if ok else 5)
     return dict(ok=ok, ready=False, code=code, exit_code=exit_code, **fields)
 
 
+# 说明：下面名为 failure 的函数负责实现本模块中的一项具体功能。
 def _failure(exc):
     if isinstance(exc, KeyboardInterrupt):
         return _result(False, 'cancelled', exit_code=130, error='Operation interrupted')
@@ -54,6 +59,7 @@ def _failure(exc):
                    next_action='Check service availability and permissions; no elevation was attempted')
 
 
+# 说明：下面名为 emit 的函数负责实现本模块中的一项具体功能。
 def _emit(callback, event, **fields):
     if callback is not None:
         try:
@@ -62,6 +68,7 @@ def _emit(callback, event, **fields):
             pass
 
 
+# 说明：下面名为 check 的函数负责实现本模块中的一项具体功能。
 def _check(cancel_event, deadline):
     if cancel_event is not None and cancel_event.is_set():
         raise DefenseControlError('cancelled', 'Operation cancelled', 130)
@@ -69,6 +76,7 @@ def _check(cancel_event, deadline):
         raise DefenseControlError('timeout', 'Service operation timed out', 124)
 
 
+# 说明：下面名为 deadline 的函数负责实现本模块中的一项具体功能。
 def _deadline(timeout):
     try:
         timeout = float(timeout)
@@ -79,12 +87,15 @@ def _deadline(timeout):
     return time.monotonic() + timeout
 
 
+# 说明：下面名为 Service 的类负责实现本模块中的一项具体功能。
 class _Service:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, action='query'):
         self.action = action
         self.manager = None
         self.handle = None
 
+    # 说明：下面名为 enter 的函数负责实现本模块中的一项具体功能。
     def __enter__(self):
         if os.name != 'nt':
             raise DefenseControlError('unsupported_platform', 'Service control requires Windows', 3)
@@ -114,25 +125,30 @@ class _Service:
                 raise DefenseControlError('access_denied', 'Service access denied; no elevation was attempted', 4) from exc
             raise
 
+    # 说明：下面名为 exit 的函数负责实现本模块中的一项具体功能。
     def __exit__(self, *_):
         for handle in (self.handle, self.manager):
             if handle is not None:
                 self.api.CloseServiceHandle(handle)
         self.handle = self.manager = None
 
+    # 说明：下面名为 query 的函数负责实现本模块中的一项具体功能。
     def query(self):
         info = self.api.QueryServiceStatusEx(self.handle)
         return dict(service_state=_STATE_NAMES.get(info['CurrentState'], 'unknown'),
                     process_id=info.get('ProcessId'),
                     service_exit_code=info.get('Win32ExitCode', 0))
 
+    # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
     def start(self, payload):
         self.api.StartService(self.handle, [BASELINE_ARGUMENT, payload])
 
+    # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self):
         self.api.ControlService(self.handle, self.api.SERVICE_CONTROL_STOP)
 
 
+# 说明：下面名为 service command 的函数负责实现本模块中的一项具体功能。
 def service_command():
     """Canonical SCM ImagePath for this deployment; never use bundle extraction paths."""
     if not sys.executable:
@@ -145,6 +161,7 @@ def service_command():
     return subprocess.list2cmdline(args)
 
 
+# 说明：下面名为 deployment api 的函数负责实现本模块中的一项具体功能。
 def _deployment_api():
     if os.name != 'nt':
         raise DefenseControlError('unsupported_platform', 'Service control requires Windows', 3)
@@ -155,28 +172,35 @@ def _deployment_api():
     return win32service
 
 
+# 说明：下面名为 winerror 的函数负责实现本模块中的一项具体功能。
 def _winerror(exc):
     code = getattr(exc, 'winerror', None)
     return code if code is not None else (exc.args[0] if exc.args else None)
 
 
+# 说明：下面名为 DeploymentHandles 的类负责实现本模块中的一项具体功能。
 class _DeploymentHandles:
     """Close every acquired handle, even if an earlier close fails or is interrupted."""
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, api):
         self.api = api
         self.handles = []
 
+    # 说明：下面名为 enter 的函数负责实现本模块中的一项具体功能。
     def __enter__(self):
         return self
 
+    # 说明：下面名为 own 的函数负责实现本模块中的一项具体功能。
     def own(self, handle):
         self.handles.append(handle)
         return handle
 
+    # 说明：下面名为 close 的函数负责实现本模块中的一项具体功能。
     def close(self, handle):
         self.api.CloseServiceHandle(handle)
         self.handles.remove(handle)
 
+    # 说明：下面名为 exit 的函数负责实现本模块中的一项具体功能。
     def __exit__(self, exc_type, exc, traceback):
         failure = None
         while self.handles:
@@ -190,10 +214,11 @@ class _DeploymentHandles:
             raise failure
 
 
+# 说明：下面名为 check deployment 的函数负责实现本模块中的一项具体功能。
 def _check_deployment(api, handle, command):
     config = api.QueryServiceConfig(handle)
-    # Exact ImagePath matching is deliberate: do not adopt an ambiguous command
-    # or repair another deployment, even if it uses the same service name.
+
+
     if (config[0] != api.SERVICE_WIN32_OWN_PROCESS
             or config[1] != api.SERVICE_DEMAND_START
             or config[3] != command
@@ -203,18 +228,21 @@ def _check_deployment(api, handle, command):
                                   next_action='Review the existing service manually; its configuration was not changed')
 
 
+# 说明：下面名为 pending delete 的函数负责实现本模块中的一项具体功能。
 def _pending_delete():
     return _result(False, 'pending_delete', exit_code=6,
                    error='Service deletion is pending or could not be confirmed',
                    next_action='Wait for outstanding service handles to close, then query again; no stop was requested')
 
 
+# 说明：下面名为 deployment failure 的函数负责实现本模块中的一项具体功能。
 def _deployment_failure(exc):
     if not isinstance(exc, KeyboardInterrupt) and _winerror(exc) == 1072:
         return _pending_delete()
     return _failure(exc)
 
 
+# 说明：下面名为 install 的函数负责实现本模块中的一项具体功能。
 def install(allow_system_effects=False):
     """Register this deployment without starting it or changing an existing service.
 
@@ -235,14 +263,14 @@ def install(allow_system_effects=False):
             except Exception as exc:
                 if _winerror(exc) != 1060:
                     raise
-                requested = True  # The submission can succeed before an interruption.
+                requested = True
                 try:
                     handle = handles.own(api.CreateService(
                         manager, SERVICE_NAME, SERVICE_NAME, api.SERVICE_QUERY_CONFIG,
                         api.SERVICE_WIN32_OWN_PROCESS, api.SERVICE_DEMAND_START,
                         api.SERVICE_ERROR_NORMAL, command, None, 0, None, None, None))
                 except Exception as create_error:
-                    if _winerror(create_error) != 1073:  # A concurrent installer won.
+                    if _winerror(create_error) != 1073:
                         raise
                     handle = handles.own(api.OpenService(manager, SERVICE_NAME, api.SERVICE_QUERY_CONFIG))
                     _check_deployment(api, handle, command)
@@ -257,6 +285,7 @@ def install(allow_system_effects=False):
         return result
 
 
+# 说明：下面名为 uninstall 的函数负责实现本模块中的一项具体功能。
 def uninstall(allow_system_effects=False):
     """Delete only this deployment while stopped; never stop it implicitly.
 
@@ -272,7 +301,7 @@ def uninstall(allow_system_effects=False):
         command = service_command()
         with _DeploymentHandles(api) as handles:
             manager = handles.own(api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT))
-            # DELETE is a standard Windows access right, not SERVICE_ALL_ACCESS.
+
             access = api.SERVICE_QUERY_CONFIG | api.SERVICE_QUERY_STATUS | 0x00010000
             handle = handles.own(api.OpenService(manager, SERVICE_NAME, access))
             _check_deployment(api, handle, command)
@@ -282,7 +311,7 @@ def uninstall(allow_system_effects=False):
             requested = True
             api.DeleteService(handle)
             deleted = True
-            handles.close(handle)  # Our own handle must not keep deletion pending.
+            handles.close(handle)
             try:
                 handles.own(api.OpenService(manager, SERVICE_NAME, api.SERVICE_QUERY_STATUS))
             except Exception as exc:
@@ -297,6 +326,7 @@ def uninstall(allow_system_effects=False):
         return result
 
 
+# 说明：下面名为 baseline 的函数负责实现本模块中的一项具体功能。
 def _baseline():
     from utils.config import load_config
     from utils.whitelist import load_whitelist, snapshot_identity
@@ -319,10 +349,12 @@ def _baseline():
         return dict(valid=False, reason='baseline_unreadable', error='Baseline/configuration could not be validated')
 
 
+# 说明：下面名为 baseline summary 的函数负责实现本模块中的一项具体功能。
 def _baseline_summary(baseline):
     return {key: value for key, value in baseline.items() if key != 'entries'}
 
 
+# 说明：下面名为 require service stopped 的函数负责实现本模块中的一项具体功能。
 def require_service_stopped(*, allow_not_installed=False):
     """Recording guard: unknown/access-denied states must never permit learning."""
     try:
@@ -338,6 +370,7 @@ def require_service_stopped(*, allow_not_installed=False):
                                   next_action='Explicitly stop defense, then retry start on a known-clean baseline')
 
 
+# 说明：下面名为 unconfirmed 的函数负责实现本模块中的一项具体功能。
 def _unconfirmed(info, baseline, *, start_requested=False):
     return _result(False, 'readiness_unconfirmed', exit_code=6, **info,
                    baseline=_baseline_summary(baseline), start_requested=start_requested,
@@ -345,6 +378,7 @@ def _unconfirmed(info, baseline, *, start_requested=False):
                    next_action='Do not run tests requiring protection; verify an authenticated service snapshot acknowledgement')
 
 
+# 说明：下面名为 status 的函数负责实现本模块中的一项具体功能。
 def status():
     """Read-only query; ready=False even when SCM reports RUNNING."""
     try:
@@ -357,6 +391,7 @@ def status():
         return _failure(exc)
 
 
+# 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
 def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=False):
     """Record/reuse baseline, request start; never claim acknowledged readiness.
 
@@ -400,7 +435,7 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
             else:
                 _emit(on_event, 'baseline_reused', **_baseline_summary(baseline))
             _check(cancel_event, deadline)
-            # Recheck the same service handle immediately before the start call.
+
             if service.query()['service_state'] != 'stopped':
                 raise DefenseControlError('service_state_changed', 'Service became active; refusing concurrent start')
             payload = json.dumps(dict(version=1, entries=baseline['entries'],
@@ -411,7 +446,7 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
                 raise DefenseControlError('baseline_too_large', 'Baseline exceeds bounded SCM handoff size',
                                           next_action='Provision a protected, acknowledged snapshot transport; no profile fallback is allowed')
             _check(cancel_event, deadline)
-            requested = True  # Submission may succeed even if the call is interrupted.
+            requested = True
             service.start(payload)
             _emit(on_event, 'service_start_requested', snapshot_id=baseline['snapshot_id'])
             while True:
@@ -437,6 +472,7 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
         return result
 
 
+# 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
 def stop(timeout=120, cancel_event=None, on_event=None, allow_system_effects=False):
     """Explicitly request stop of the installed service; never install/elevate."""
     requested = False
@@ -451,7 +487,7 @@ def stop(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fal
                 return _result(True, 'already_stopped', **info, stop_requested=False)
             if info['service_state'] != 'stop_pending':
                 _check(cancel_event, deadline)
-                requested = True  # Preserve possible effects if SCM call is interrupted.
+                requested = True
                 service.stop()
                 _emit(on_event, 'service_stop_requested')
             while True:

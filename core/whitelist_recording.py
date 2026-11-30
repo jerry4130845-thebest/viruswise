@@ -1,3 +1,4 @@
+# 文件作用：whitelist recording：属于核心功能模块，提供本文件相关的功能。
 """Shared explicit recorder for GUI and non-GUI callers (no hourly policy here).
 
 Importing this module performs no filesystem/process/service operations and uses
@@ -15,7 +16,9 @@ MIN_RECORDING_SECONDS = 30.0
 _record_lock = threading.Lock()
 
 
+# 说明：下面名为 RecordingError 的类负责实现本模块中的一项具体功能。
 class RecordingError(RuntimeError):
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
@@ -23,15 +26,17 @@ class RecordingError(RuntimeError):
                           'invalid_timeout': 2, 'dependency_missing': 3}.get(code, 5)
 
 
+# 说明：下面名为 emit 的函数负责实现本模块中的一项具体功能。
 def _emit(callback, event, **fields):
     if callback is not None:
         try:
             callback(dict(event=event, **fields))
         except Exception:
-            # A display callback must not alter persistence semantics.
+
             pass
 
 
+# 说明：下面名为 check 的函数负责实现本模块中的一项具体功能。
 def _check(cancel_event, deadline):
     if cancel_event is not None and cancel_event.is_set():
         raise RecordingError('cancelled', 'Whitelist recording cancelled')
@@ -39,6 +44,7 @@ def _check(cancel_event, deadline):
         raise RecordingError('timeout', 'Whitelist recording timed out')
 
 
+# 说明：下面名为 enumerate processes 的函数负责实现本模块中的一项具体功能。
 def _enumerate_processes():
     try:
         import psutil
@@ -47,6 +53,7 @@ def _enumerate_processes():
     return psutil.process_iter(['pid', 'name', 'exe'])
 
 
+# 说明：下面名为 hash executable 的函数负责实现本模块中的一项具体功能。
 def _hash_executable(path, check):
     digest = hashlib.sha256()
     with open(path, 'rb') as stream:
@@ -63,6 +70,7 @@ def _hash_executable(path, check):
     return digest.hexdigest()
 
 
+# 说明：下面名为 record whitelist 的函数负责实现本模块中的一项具体功能。
 def record_whitelist(duration=30, timeout=120, cancel_event=None, on_event=None,
                      *, config_path=None, whitelist_path=None, guard=None):
     """Observe processes for >=30 monotonic seconds, save, then commit timestamp.
@@ -82,6 +90,7 @@ def record_whitelist(duration=30, timeout=120, cancel_event=None, on_event=None,
     started = time.monotonic()
     locked = False
 
+    # 说明：下面名为 report 的函数负责实现本模块中的一项具体功能。
     def report(code, message, pid=None, path=None):
         nonlocal error_count
         key = (code, pid, path, message)
@@ -124,7 +133,7 @@ def record_whitelist(duration=30, timeout=120, cancel_event=None, on_event=None,
             report('previous_baseline_unreadable', str(exc))
         existing = {item['hash'].lower() for item in entries if item.get('hash')}
         _emit(on_event, 'recording_started', duration=duration)
-        # Measure the actual observation interval, excluding setup/loading time.
+
         observation_started = time.monotonic()
         while time.monotonic() - observation_started < duration:
             _check(cancel_event, deadline)
@@ -142,7 +151,7 @@ def record_whitelist(duration=30, timeout=120, cancel_event=None, on_event=None,
                         name = info.get('name')
                         if not path or not name:
                             raise ValueError('Process executable/name is unavailable')
-                        # Re-hash new paths once per recording, not merely each PID.
+
                         if path in observed:
                             continue
                         digest = _hash_executable(path, lambda: _check(cancel_event, deadline))
@@ -160,7 +169,7 @@ def record_whitelist(duration=30, timeout=120, cancel_event=None, on_event=None,
             except RecordingError:
                 raise
             except Exception as exc:
-                # Enumeration failure is not hidden by previously loaded entries.
+
                 report('enumeration_failed', str(exc))
                 raise RecordingError('enumeration_failed', str(exc)) from exc
             elapsed = time.monotonic() - observation_started
@@ -187,9 +196,10 @@ def record_whitelist(duration=30, timeout=120, cancel_event=None, on_event=None,
         _check(cancel_event, deadline)
         recorded_at = time.time()
 
+        # 说明：下面名为 before commit 的函数负责实现本模块中的一项具体功能。
         def before_commit():
-            # Recheck after waiting for the cross-process config lock and after
-            # temporary-file flush, immediately before the success replacement.
+
+
             _check(cancel_event, deadline)
             if snapshot_identity(load_whitelist(path=whitelist_path, strict=True, require_hashes=True)) != identity:
                 raise RecordingError('baseline_changed', 'Whitelist changed before timestamp commit')

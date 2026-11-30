@@ -1,3 +1,4 @@
+# 文件作用：更新器：负责下载、校验和替换程序更新。
 """VirusWise update handoff. The onedir application imports this without I/O."""
 import ctypes
 import json
@@ -28,33 +29,38 @@ VERSION = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,12}){2}")
 ACK_TIMEOUT = 60
 
 
+# 说明：下面名为 base 的函数负责实现本模块中的一项具体功能。
 def _base():
     from win32com.shell import shell, shellcon
     location = shell.SHGetFolderPath(0, shellcon.CSIDL_PROGRAM_FILES, None, 0)
     return safe_path(Path(location), kind="dir")
 
 
+# 说明：下面名为 admin 的函数负责实现本模块中的一项具体功能。
 def _admin():
     return os.name == "nt" and bool(ctypes.windll.shell32.IsUserAnAdmin())
 
 
+# 说明：下面名为 work path 的函数负责实现本模块中的一项具体功能。
 def _work_path(token):
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         raise UpdateError("更新事务编号无效。")
     return _base() / (PREFIX + token)
 
 
+# 说明：下面名为 stage root 的函数负责实现本模块中的一项具体功能。
 def _stage_root(root, token):
     return root / (".viruswise-update-" + token)
 
 
+# 说明：下面名为 private mkdir 的函数负责实现本模块中的一项具体功能。
 def _private_mkdir(path, *, runtime=False):
     import pywintypes
     import win32file
     import win32security
 
-    # Admin and SYSTEM own the transaction. Only the installed runtime needs
-    # read/execute permissions for unprivileged CLI users after its rename.
+
+
     sddl = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
     if runtime:
         sddl += "(A;OICI;GRGX;;;AU)"
@@ -63,6 +69,7 @@ def _private_mkdir(path, *, runtime=False):
     win32file.CreateDirectory(str(path), attrs)
 
 
+# 说明：下面名为 trusted work 的函数负责实现本模块中的一项具体功能。
 def _trusted_work(work):
     import win32security as security
 
@@ -86,6 +93,7 @@ def _trusted_work(work):
     return work
 
 
+# 说明：下面名为 read 的函数负责实现本模块中的一项具体功能。
 def _read(path):
     try:
         with safe_path(path, kind="file").open("rb") as stream:
@@ -100,6 +108,7 @@ def _read(path):
     return value
 
 
+# 说明：下面名为 write 的函数负责实现本模块中的一项具体功能。
 def _write(path, value, *, replace=False):
     tmp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
     try:
@@ -112,6 +121,7 @@ def _write(path, value, *, replace=False):
         tmp.unlink(missing_ok=True)
 
 
+# 说明：下面名为 remove tree 的函数负责实现本模块中的一项具体功能。
 def _remove_tree(path):
     try:
         validate_plain_tree(path)
@@ -120,10 +130,12 @@ def _remove_tree(path):
     shutil.rmtree(path)
 
 
+# 说明：下面名为 same path 的函数负责实现本模块中的一项具体功能。
 def _same_path(a, b):
     return os.path.normcase(os.fspath(a)) == os.path.normcase(os.fspath(b))
 
 
+# 说明：下面名为 install root 的函数负责实现本模块中的一项具体功能。
 def _install_root():
     if os.name != "nt" or not getattr(sys, "frozen", False):
         raise UpdateError("自动更新仅支持 Windows 打包版。")
@@ -133,6 +145,7 @@ def _install_root():
     return exe.parent
 
 
+# 说明：下面名为 helper pin 的函数负责实现本模块中的一项具体功能。
 def _helper_pin(root):
     meta = _read(root / RUNTIME_DIR / HELPER_PIN)
     if (not meta or meta.keys() != {"size", "sha256"}
@@ -142,6 +155,7 @@ def _helper_pin(root):
     return meta["size"], meta["sha256"]
 
 
+# 说明：下面名为 can auto update 的函数负责实现本模块中的一项具体功能。
 def can_auto_update():
     try:
         root = _install_root()
@@ -151,12 +165,14 @@ def can_auto_update():
         return False
 
 
+# 说明：下面名为 clean launch env 的函数负责实现本模块中的一项具体功能。
 def _clean_launch_env():
     env = os.environ.copy()
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return env
 
 
+# 说明：下面名为 launch 的函数负责实现本模块中的一项具体功能。
 def _launch(exe, args, *, cwd, hidden=False):
     env = _clean_launch_env()
     set_dir = ctypes.windll.kernel32.SetDllDirectoryW
@@ -169,6 +185,7 @@ def _launch(exe, args, *, cwd, hidden=False):
         set_dir(getattr(sys, "_MEIPASS", None))
 
 
+# 说明：下面名为 open process 的函数负责实现本模块中的一项具体功能。
 @contextmanager
 def _open_process(pid, *, expected_image=None, expected_started=None):
     import win32api
@@ -177,8 +194,8 @@ def _open_process(pid, *, expected_image=None, expected_started=None):
 
     if type(pid) is not int or pid <= 0:
         raise UpdateError("更新进程身份无效。")
-    # QueryFullProcessImageName permits a limited query handle and yields the
-    # executable path even when the job working directory differs.
+
+
     handle = win32api.OpenProcess(win32con.SYNCHRONIZE | 0x1000, False, pid)
     try:
         if expected_image is not None:
@@ -198,8 +215,9 @@ def _open_process(pid, *, expected_image=None, expected_started=None):
         handle.Close()
 
 
+# 说明：下面名为 started 的函数负责实现本模块中的一项具体功能。
 def _started(handle):
-    # Use the raw FILETIME, not a rounded timestamp or a recyclable PID alone.
+
     import ctypes.wintypes as wt
     times = [wt.FILETIME() for _ in range(4)]
     fn = ctypes.windll.kernel32.GetProcessTimes
@@ -209,6 +227,7 @@ def _started(handle):
     return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
 
 
+# 说明：下面名为 exited 的函数负责实现本模块中的一项具体功能。
 def _exited(handle, milliseconds=0):
     import win32event
     result = win32event.WaitForSingleObject(handle, milliseconds)
@@ -219,25 +238,30 @@ def _exited(handle, milliseconds=0):
     raise UpdateError("无法确认旧程序已退出。")
 
 
+# 说明：下面名为 Session 的类负责实现本模块中的一项具体功能。
 class _Session:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, work, process, cancelled):
         self.work = work
         self.process = process
         self.cancelled = cancelled
 
+    # 说明：下面名为 commit 的函数负责实现本模块中的一项具体功能。
     def commit(self):
         if self.cancelled.is_set() or self.process.poll() is not None:
             raise UpdateError("更新已取消或安装程序已经退出。")
         _write(self.work / "decision.json", {"install": True})
 
+    # 说明：下面名为 cancel 的函数负责实现本模块中的一项具体功能。
     def cancel(self):
         self.cancelled.set()
         try:
             _write(self.work / "decision.json", {"install": False})
         except OSError:
-            pass  # Another decision already exists or helper already left.
+            pass
 
 
+# 说明：下面名为 prepare update 的函数负责实现本模块中的一项具体功能。
 def prepare_update(*, version, url, size, sha256, cancel, progress):
     if not can_auto_update() or not _admin():
         raise UpdateError("当前安装不支持自动更新，请手动获取新版。")
@@ -300,7 +324,7 @@ def prepare_update(*, version, url, size, sha256, cancel, progress):
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                pass  # helper is still alive; leave the transaction intact
+                pass
         if process is None or process.poll() is not None:
             try:
                 _remove_tree(work)
@@ -309,6 +333,7 @@ def prepare_update(*, version, url, size, sha256, cancel, progress):
         raise
 
 
+# 说明：下面名为 request 的函数负责实现本模块中的一项具体功能。
 def _request(work):
     work = _trusted_work(work)
     req = _read(work / "request.json")
@@ -324,14 +349,17 @@ def _request(work):
     return req, root
 
 
+# 说明：下面名为 set phase 的函数负责实现本模块中的一项具体功能。
 def _set_phase(work, phase):
     _write(work / "phase.json", {"phase": phase}, replace=True)
 
 
+# 说明：下面名为 phase 的函数负责实现本模块中的一项具体功能。
 def _phase(work):
     return (_read(work / "phase.json") or {}).get("phase")
 
 
+# 说明：下面名为 record error 的函数负责实现本模块中的一项具体功能。
 def _record_error(work, exc, rollback_error=None):
     details = {"message": str(exc)}
     if rollback_error is not None:
@@ -339,31 +367,36 @@ def _record_error(work, exc, rollback_error=None):
     try:
         _write(work / "error.json", details, replace=True)
     except OSError:
-        pass  # An unavailable log must not prevent rollback.
+        pass
 
 
+# 说明：下面名为 release gate 的函数负责实现本模块中的一项具体功能。
 def _release_gate(root, token):
     if _read(root / PENDING) != {"token": token}:
         raise UpdateError("安装保护标记已改变，拒绝清理。")
     (root / PENDING).unlink()
 
 
+# 说明：下面名为 cleanup files 的函数负责实现本模块中的一项具体功能。
 def _cleanup_files(work, stage_root):
     try:
         _remove_tree(stage_root)
         (work / "package.zip").unlink(missing_ok=True)
     except (OSError, UpdateError):
-        return  # eligible for a subsequent startup cleanup retry
+        return
 
 
+# 说明：下面名为 notice 的函数负责实现本模块中的一项具体功能。
 def _notice(message):
     ctypes.windll.user32.MessageBoxW(None, str(message), "VirusWise 更新", 0x10)
 
 
+# 说明：下面名为 accept ack 的函数负责实现本模块中的一项具体功能。
 def _accept_ack(work, candidate, version):
     return _read(work / "ack.json") == {"pid": candidate.pid, "version": version}
 
 
+# 说明：下面名为 apply after exit 的函数负责实现本模块中的一项具体功能。
 def _apply_after_exit(work, root, token, req):
     stage_root = _stage_root(root, token)
     stage, backup = stage_root / "stage", stage_root / "backup"
@@ -381,7 +414,7 @@ def _apply_after_exit(work, root, token, req):
             extract_package(work / "package.zip", stage, version=req["version"])
             _private_mkdir(backup)
             ensure_service_stopped()
-            # The journal is durable before the gate/first program file rename.
+
             _set_phase(work, "applying")
             _write(root / PENDING, {"token": token})
             phase = "applying"
@@ -395,8 +428,8 @@ def _apply_after_exit(work, root, token, req):
             time.sleep(0.1)
         if candidate.poll() is not None or not _accept_ack(work, candidate, req["version"]):
             raise UpdateError("新版未在限时内确认启动。")
-        # Never rollback after the durable success record, even if the cleanup
-        # or gate release fails. Recovery only removes the gate in that case.
+
+
         _set_phase(work, "confirmed")
         phase = "confirmed"
         _release_gate(root, token)
@@ -407,8 +440,8 @@ def _apply_after_exit(work, root, token, req):
             return 1
         try:
             if candidate is not None and candidate.poll() is None:
-                # This is exactly the unconfirmed child we created, not an
-                # unrelated app instance or the SCM service.
+
+
                 candidate.terminate()
                 candidate.wait(timeout=10)
             if phase == "applying":
@@ -438,6 +471,7 @@ def _apply_after_exit(work, root, token, req):
     return 0
 
 
+# 说明：下面名为 apply 的函数负责实现本模块中的一项具体功能。
 def _apply(work, root, token, req):
     with _open_process(req["parent"], expected_image=root / APP_EXE,
                        expected_started=req.get("parent_started")) as parent:
@@ -450,8 +484,8 @@ def _apply(work, root, token, req):
             decision = _read(work / "decision.json")
             if decision is not None or _exited(parent, 100):
                 break
-        # Check once more after exit to avoid losing a decision written just
-        # before the waited process became signalled.
+
+
         if _read(work / "decision.json") != {"install": True}:
             _set_phase(work, "cancelled")
             (work / "package.zip").unlink(missing_ok=True)
@@ -464,9 +498,10 @@ def _apply(work, root, token, req):
     return _apply_after_exit(work, root, token, req)
 
 
+# 说明：下面名为 recover 的函数负责实现本模块中的一项具体功能。
 def _recover(work, root, token):
-    # Manual, elevated recovery via the surviving external copy.
-    # No just-created candidate or other instance may be running.
+
+
     stage_root = _stage_root(root, token)
     with installation_lock(root, exclusive=True):
         ensure_service_stopped()
@@ -484,6 +519,7 @@ def _recover(work, root, token):
     return 0
 
 
+# 说明：下面名为 application gate 的函数负责实现本模块中的一项具体功能。
 @contextmanager
 def application_gate(token=None):
     """Hold a shared install lease while any packaged mode is running."""
@@ -518,6 +554,7 @@ def application_gate(token=None):
         yield (work, req["version"])
 
 
+# 说明：下面名为 acknowledge startup 的函数负责实现本模块中的一项具体功能。
 def acknowledge_startup(launch, version):
     work, expected_version = launch
     if version != expected_version:
@@ -525,6 +562,7 @@ def acknowledge_startup(launch, version):
     _write(work / "ack.json", {"pid": os.getpid(), "version": version})
 
 
+# 说明：下面名为 cleanup finished updates 的函数负责实现本模块中的一项具体功能。
 def cleanup_finished_updates():
     """Best effort, from a normal elevated GUI, after a helper no longer runs."""
     if not can_auto_update() or not _admin():
@@ -538,14 +576,14 @@ def cleanup_finished_updates():
             _, target = _request(work)
             if not _same_path(root, target):
                 continue
-            # Do not remove rollback diagnostics or an active transaction.
+
             with installation_lock(work, exclusive=True):
                 if _phase(work) not in ("confirmed", "cancelled"):
                     continue
                 if _read(root / PENDING) == {"token": token}:
                     continue
-                # The helper may still be unmapping its own EXE. Try
-                # this deletion first, leaving the request intact on failure.
+
+
                 helper = work / HELPER_DIR / HELPER_EXE
                 try:
                     safe_path(helper, kind="file").unlink()
@@ -559,6 +597,7 @@ def cleanup_finished_updates():
             continue
 
 
+# 说明：下面名为 helper main 的函数负责实现本模块中的一项具体功能。
 def _helper_main():
     if len(sys.argv) != 3 or sys.argv[1] not in ("--apply", "--recover") or not _admin():
         return 2

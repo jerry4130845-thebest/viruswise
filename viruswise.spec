@@ -1,4 +1,5 @@
-# -*- mode: python ; coding: utf-8 -*-
+# 文件作用：打包配置：告诉 PyInstaller 如何生成 VirusWise Windows 程序。
+
 """Windows onedir build; never collect the user's runtime data directories."""
 import ast
 import json
@@ -10,11 +11,11 @@ from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 ROOT = Path(SPECPATH).resolve()
 ENTRYPOINT = ROOT / "main.py"
-# Pin the exact independently published updater.zip; never fetch it at build time.
+
 UPDATER_SIZE = 12925800
 UPDATER_SHA256 = "157b7aa148b124020b5c23be27484fb2aecca5cc4af077b9cc1515d4447f97d8"
 
-# Extract a checked-in literal without importing GUI code or reading user data.
+
 tree = ast.parse((ROOT / "ui" / "theme.py").read_text(encoding="utf-8"))
 theme = next(
     ast.literal_eval(node.value)
@@ -29,7 +30,7 @@ static_dir.mkdir(parents=True, exist_ok=True)
 theme_file = static_dir / "warm_yellow.json"
 theme_file.write_text(theme, encoding="utf-8")
 
-# Read the same release version as the GUI without importing configuration.
+
 version_tree = ast.parse((ROOT / "versions.py").read_text(encoding="utf-8"))
 version = next(
     ast.literal_eval(node.value)
@@ -47,8 +48,8 @@ if not 0 < UPDATER_SIZE <= 512 * 1024**2 or not re.fullmatch(r"[0-9a-f]{64}", UP
     raise SystemExit("The independently published updater.zip needs an exact size and SHA-256 pin.")
 updater_pin.write_text(json.dumps({"size": UPDATER_SIZE, "sha256": UPDATER_SHA256}), encoding="utf-8")
 
-# Standard hooks handle customtkinter/Tcl, pythoncom/pywintypes DLLs and psutil.
-# win10toast needs its default icon and distribution metadata for pkg_resources.
+
+
 datas = [(str(theme_file), "resources"), (str(manifest), "."), (str(updater_pin), ".")]
 datas += collect_data_files("win10toast", includes=["data/python.ico"])
 datas += copy_metadata("win10toast")
@@ -88,7 +89,7 @@ exe = EXE(
     upx=False,
     console=False,
     uac_admin=False,
-    # Only this runtime subtree is managed by the updater; data remains at the root.
+
     contents_directory="_internal",
 )
 coll = COLLECT(

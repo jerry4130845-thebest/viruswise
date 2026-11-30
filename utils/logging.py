@@ -1,6 +1,8 @@
+# 文件作用：logging：属于工具模块，提供本文件相关的功能。
 import sys
 from datetime import datetime
 
+# 说明：下面名为 main log 的函数负责实现本模块中的一项具体功能。
 def main_log(msg):
     if hasattr(sys, 'app') and sys.app:
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -10,6 +12,7 @@ def main_log(msg):
         except RuntimeError:
             pass
 
+# 说明：下面名为 scan log 的函数负责实现本模块中的一项具体功能。
 def scan_log(msg):
     if hasattr(sys, 'app') and sys.app:
         if msg.startswith("=") or msg.startswith("-"):
@@ -25,6 +28,7 @@ def scan_log(msg):
             except RuntimeError:
                 pass
 
+# 说明：下面名为 update progress 的函数负责实现本模块中的一项具体功能。
 def update_progress(value, text):
     if hasattr(sys, 'app') and sys.app:
         try:

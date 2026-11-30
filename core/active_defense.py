@@ -1,3 +1,4 @@
+# 文件作用：active defense：属于核心功能模块，提供本文件相关的功能。
 import os
 import sys
 import time
@@ -25,7 +26,7 @@ import psutil
 import pythoncom
 import win32com.client
 
-# ---- 兼容 UI 的变量与结构 ----
+
 alerted_processes = set()
 alert_lock = threading.Lock()
 TEMPORARY_ALLOWED = set()
@@ -33,20 +34,23 @@ ad_queue = queue.Queue()
 SUSPENDED_PROCS = {}
 suspended_lock = threading.Lock()
 MONITOR_DIRS = []
-# The current ActiveDefense adapter does not implement the watchdog-based
-# monitor expected by the UI. Keep the UI's feature gate explicit so startup
-# can disable this optional feature instead of raising AttributeError.
+
+
+
 WATCHDOG_AVAILABLE = False
 
+# 说明：下面名为 WhitelistGuard 的类负责实现本模块中的一项具体功能。
 class WhitelistGuard:
     """Content-hash exemptions shared by GUI and service enforcement paths.
 
     Never trust a PID, name, cached caller hash, or SYSTEM-profile whitelist.
     Hash the executable resolved from the current process before each action.
     """
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, entries):
         self.replace(entries)
 
+    # 说明：下面名为 replace 的函数负责实现本模块中的一项具体功能。
     def replace(self, entries):
         from utils.whitelist import snapshot_identity
         identity = snapshot_identity(entries)
@@ -54,16 +58,18 @@ class WhitelistGuard:
         self._snapshot = (identity, hashes)
         return identity
 
+    # 说明：下面名为 snapshot id 的函数负责实现本模块中的一项具体功能。
     @property
     def snapshot_id(self):
         return self._snapshot[0]
 
+    # 说明：下面名为 allows 的函数负责实现本模块中的一项具体功能。
     def allows(self, proc_info):
         try:
             process = psutil.Process(proc_info['pid'])
             expected_created = proc_info.get('create_time')
             if expected_created is None or process.create_time() != expected_created:
-                # Do not score or enforce a stale event against a reused PID.
+
                 raise RuntimeError('Process identity changed before whitelist check')
             path = process.exe()
             digest = hashlib.sha256()
@@ -79,10 +85,11 @@ class WhitelistGuard:
             raise
         except Exception as exc:
             log_block(f"Whitelist lookup failed for PID {proc_info.get('pid')}: {exc}")
-            # Unverifiable identity is not permission to suspend/terminate.
+
             raise RuntimeError('Cannot verify process against whitelist') from exc
 
 
+# 说明：下面名为 baseline from service args 的函数负责实现本模块中的一项具体功能。
 def _baseline_from_service_args(args):
     """Use only caller's SCM handoff, never LocalSystem profile defaults."""
     from core.defense_control import BASELINE_ARGUMENT, MAX_HANDOFF_BYTES
@@ -105,13 +112,15 @@ def _baseline_from_service_args(args):
     return WhitelistGuard(entries)
 
 
+# 说明：下面名为 observe process creation 的函数负责实现本模块中的一项具体功能。
 def observe_process_creation(proc_info):
-    # Creation is not file-write evidence. Legacy block_rules have no reliable
-    # provenance (the old adapter scored creation as system_write); retain them
-    # for inspection, but never replay them against a newly created process.
+
+
+
     log_wmi(f"Observed process creation PID {proc_info.get('pid')}; no enforcement")
 
 
+# 说明：下面名为 join threads 的函数负责实现本模块中的一项具体功能。
 def _join_threads(threads, timeout=5.0):
     deadline = time.monotonic() + timeout
     for thread in threads:
@@ -121,9 +130,10 @@ def _join_threads(threads, timeout=5.0):
         raise TimeoutError("Defense workers did not stop; database must remain open")
 
 
+# 说明：下面名为 stop workers 的函数负责实现本模块中的一项具体功能。
 def _stop_workers(workers):
     workers = [worker for worker in workers if worker is not None]
-    # Signal every producer/consumer before waiting, even if one join times out.
+
     for worker in workers:
         worker.running = False
         worker.stop_event.set()
@@ -137,7 +147,9 @@ def _stop_workers(workers):
         raise RuntimeError("Defense shutdown incomplete; database left open") from failures[0]
 
 
+# 说明：下面名为 ActiveDefense 的类负责实现本模块中的一项具体功能。
 class ActiveDefense:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self):
         self.running = False
         self.monitor = None
@@ -146,13 +158,14 @@ class ActiveDefense:
         self.db_conn = None
         self.whitelist = None
 
+    # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
     def start(self, monitor_dirs=None):
         if self.running:
             return
         if self.db_conn is not None:
             raise RuntimeError("Previous defense shutdown is incomplete")
-        # GUI intentionally has no hourly recording policy. A readable hashed
-        # baseline is still mandatory before any enforcement worker starts.
+
+
         self.refresh_whitelist()
         try:
             init_service_environment()
@@ -162,6 +175,7 @@ class ActiveDefense:
             scoring = ScoringEngine(self.db_conn, config, self.whitelist)
             self.attribution = AttributionEngine()
 
+            # 说明：下面名为 handle event 的函数负责实现本模块中的一项具体功能。
             def handle_event(proc_info):
                 observe_process_creation(proc_info)
 
@@ -171,11 +185,12 @@ class ActiveDefense:
             self.running = True
             log_wmi("ActiveDefense 进程观察已启动；文件行为监控未实现，当前不执行自动阻断。")
         except Exception:
-            # Tear down partially initialized workers before reporting failure.
+
             self.running = True
             self.stop()
             raise
 
+    # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self):
         self.running = False
         _stop_workers((self.monitor, self.attribution, self.pipeline))
@@ -184,6 +199,7 @@ class ActiveDefense:
             self.db_conn = None
         log_wmi("ActiveDefense 已停止。")
 
+    # 说明：下面名为 refresh whitelist 的函数负责实现本模块中的一项具体功能。
     def refresh_whitelist(self):
         from utils.whitelist import load_whitelist
         entries = load_whitelist(strict=True, require_hashes=True)
@@ -194,24 +210,29 @@ class ActiveDefense:
         return self.whitelist.snapshot_id
 
 
-# ---- 模块日志前缀 ----
+
+# 说明：下面名为 log wmi 的函数负责实现本模块中的一项具体功能。
 def log_wmi(msg):
     print(f"[WMI] [{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
+# 说明：下面名为 log attrib 的函数负责实现本模块中的一项具体功能。
 def log_attrib(msg):
     print(f"[归因] [{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
+# 说明：下面名为 log fingerprint 的函数负责实现本模块中的一项具体功能。
 def log_fingerprint(msg):
     print(f"[指纹] [{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
+# 说明：下面名为 log block 的函数负责实现本模块中的一项具体功能。
 def log_block(msg):
     print(f"[阻断] [{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
+# 说明：下面名为 log queue 的函数负责实现本模块中的一项具体功能。
 def log_queue(msg):
     print(f"[队列] [{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
 
-# ---- P0: 服务化 + 自身保护 + 目录ACL ----
+
 SERVICE_NAME = "VirusWiseActiveDefense"
 SERVICE_DISPLAY_NAME = "VirusWise Active Defense Service"
 SERVICE_DESC = "Python-based Active Defense Service without ETW"
@@ -224,6 +245,7 @@ CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 DB_FILE = os.path.join(DATA_DIR, "defense.db")
 HMAC_KEY = b"VirusWiseSecretMasterKey2026"
 
+# 说明：下面名为 init service environment 的函数负责实现本模块中的一项具体功能。
 def init_service_environment():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(QUARANTINE_DIR, exist_ok=True)
@@ -241,6 +263,7 @@ def init_service_environment():
     except Exception as e:
         print(f"设置 ACL 异常: {e}")
 
+# 说明：下面名为 check localsystem 的函数负责实现本模块中的一项具体功能。
 def check_localsystem():
     try:
         user = win32security.GetUserName()
@@ -252,7 +275,8 @@ def check_localsystem():
         sys.exit(1)
 
 
-# ---- P5: 配置完整性 + 持久化 ----
+
+# 说明：下面名为 verify or create config 的函数负责实现本模块中的一项具体功能。
 def verify_or_create_config():
     os.makedirs(DATA_DIR, exist_ok=True)
     default_config = {
@@ -298,6 +322,7 @@ def verify_or_create_config():
             raise ValueError("Invalid core configuration") from e
     return default_config
 
+# 说明：下面名为 init db 的函数负责实现本模块中的一项具体功能。
 def init_db():
     conn = sqlite3.connect(DB_FILE, check_same_thread=False)
     cursor = conn.cursor()
@@ -316,8 +341,10 @@ def init_db():
     return conn
 
 
-# ---- P4: 两级队列与背压 ----
+
+# 说明：下面名为 TwoTierPipeline 的类负责实现本模块中的一项具体功能。
 class TwoTierPipeline:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, worker_callback):
         self.ring_buffer = queue.Queue(maxsize=100000)
         self.high_queue = queue.PriorityQueue(maxsize=10000)
@@ -331,6 +358,7 @@ class TwoTierPipeline:
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
 
+    # 说明：下面名为 push 的函数负责实现本模块中的一项具体功能。
     def push(self, priority, event_type, data):
         if not self.running:
             return
@@ -359,6 +387,7 @@ class TwoTierPipeline:
                 self.dropped_count += 1
                 log_queue("低优先级队列满，丢弃低优先级事件。")
 
+    # 说明：下面名为 worker loop 的函数负责实现本模块中的一项具体功能。
     def _worker_loop(self):
         while self.running:
             try:
@@ -378,14 +407,17 @@ class TwoTierPipeline:
             except Exception as e:
                 log_queue(f"Worker 异常: {e}")
 
+    # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self, timeout=5.0):
         self.running = False
         self.stop_event.set()
         _join_threads((self.worker_thread,), timeout)
 
 
-# ---- P1: WMI 进程创建监控 + 轮询兜底 ----
+
+# 说明：下面名为 ProcessMonitor 的类负责实现本模块中的一项具体功能。
 class ProcessMonitor:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, event_callback):
         self.event_callback = event_callback
         self.process_table = {}
@@ -396,10 +428,12 @@ class ProcessMonitor:
         self.wmi_thread = threading.Thread(target=self._wmi_listener_loop, daemon=True)
         self.fallback_thread = threading.Thread(target=self._polling_fallback_loop, daemon=True)
 
+    # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
     def start(self):
         self.wmi_thread.start()
         self.fallback_thread.start()
 
+    # 说明：下面名为 wmi listener loop 的函数负责实现本模块中的一项具体功能。
     def _wmi_listener_loop(self):
         backoff = 1
         while self.running:
@@ -428,6 +462,7 @@ class ProcessMonitor:
                 except Exception:
                     pass
 
+    # 说明：下面名为 async fill cmdline 的函数负责实现本模块中的一项具体功能。
     def _async_fill_cmdline(self, pid, ppid, name):
         cmdline = "cmdline_unknown"
         created = None
@@ -451,6 +486,7 @@ class ProcessMonitor:
         
         self.event_callback(proc_info)
 
+    # 说明：下面名为 polling fallback loop 的函数负责实现本模块中的一项具体功能。
     def _polling_fallback_loop(self):
         while self.running:
             try:
@@ -487,14 +523,17 @@ class ProcessMonitor:
                 log_wmi(f"轮询兜底异常: {e}")
             self.stop_event.wait(2)
 
+    # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self, timeout=5.0):
         self.running = False
         self.stop_event.set()
         _join_threads((self.wmi_thread, self.fallback_thread), timeout)
 
 
-# ---- P2: 缓存式归因（Restart Manager + 句柄快照缓存） ----
+
+# 说明：下面名为 AttributionEngine 的类负责实现本模块中的一项具体功能。
 class AttributionEngine:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self):
         self.handle_cache = {}
         self.running = True
@@ -502,6 +541,7 @@ class AttributionEngine:
         self.cache_thread = threading.Thread(target=self._snapshot_loop, daemon=True)
         self.cache_thread.start()
 
+    # 说明：下面名为 snapshot loop 的函数负责实现本模块中的一项具体功能。
     def _snapshot_loop(self):
         while self.running:
             try:
@@ -517,6 +557,7 @@ class AttributionEngine:
                 log_attrib(f"快照线程异常: {e}")
             self.stop_event.wait(2)
 
+    # 说明：下面名为 attribute event 的函数负责实现本模块中的一项具体功能。
     def attribute_event(self, event_type, path):
         if event_type in ["modified", "system_write", "created"]:
             pid = self._query_restart_manager(path)
@@ -534,20 +575,24 @@ class AttributionEngine:
         log_attrib(f"无法归因文件路径: {path} (标记为 unknown_operator)")
         return None
 
+    # 说明：下面名为 query restart manager 的函数负责实现本模块中的一项具体功能。
     def _query_restart_manager(self, path):
         try:
             return None
         except Exception:
             return None
 
+    # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self, timeout=5.0):
         self.running = False
         self.stop_event.set()
         _join_threads((self.cache_thread,), timeout)
 
 
-# ---- P3: 行为级积分 + 滑动窗口 + 动作阶梯 ----
+
+# 说明：下面名为 ScoringEngine 的类负责实现本模块中的一项具体功能。
 class ScoringEngine:
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, db_conn, config, whitelist=None):
         self.whitelist = whitelist
         self.conn = db_conn
@@ -558,12 +603,14 @@ class ScoringEngine:
         self.score_events = {}
         self.lock = threading.Lock()
 
+    # 说明：下面名为 compute fingerprint 的函数负责实现本模块中的一项具体功能。
     def compute_fingerprint(self, proc_info):
         path = proc_info.get("name", "unknown")
         cmdline = proc_info.get("cmdline", "")
         norm_cmd = cmdline.replace("\\", "/")
         return hashlib.sha256(f"{path}:{norm_cmd}".encode('utf-8')).hexdigest()[:16]
 
+    # 说明：下面名为 evaluate 的函数负责实现本模块中的一项具体功能。
     def evaluate(self, proc_info, action_type):
         if action_type not in {"delete", "modify", "system_write"}:
             return
@@ -600,7 +647,7 @@ class ScoringEngine:
                     events.popleft()
                 if not events:
                     del self.score_events[key]
-            # Never carry legacy DB scores or another PID incarnation forward.
+
             key = (fingerprint, proc_info['pid'], proc_info['create_time'])
             events = self.score_events.setdefault(key, deque())
             events.append((now, score_increment))
@@ -613,6 +660,7 @@ class ScoringEngine:
         log_fingerprint(f"指纹 {fingerprint} 积分累加 +{score_increment:.1f} -> 总分 {new_score:.1f}")
         self.action_ladder(proc_info, new_score, fingerprint)
 
+    # 说明：下面名为 is elevated 的函数负责实现本模块中的一项具体功能。
     def _is_elevated(self, pid):
         process = token = None
         try:
@@ -620,7 +668,7 @@ class ScoringEngine:
             token = win32security.OpenProcessToken(process, win32con.TOKEN_QUERY)
             return bool(win32security.GetTokenInformation(token, win32security.TokenElevation))
         except Exception:
-            # Access denied / exited process is not evidence of elevation.
+
             return False
         finally:
             if token is not None:
@@ -628,6 +676,7 @@ class ScoringEngine:
             if process is not None:
                 process.Close()
 
+    # 说明：下面名为 action ladder 的函数负责实现本模块中的一项具体功能。
     def action_ladder(self, proc_info, score, fingerprint):
         if score < 20:
             log_block(f"动作 [0-20]: 记录日志。")
@@ -639,6 +688,7 @@ class ScoringEngine:
             log_block(f"动作 [80+]: 触顶阻断！挂起/终止进程，并持久化阻断规则。")
             self.enforce_block(proc_info, fingerprint)
 
+    # 说明：下面名为 enforce block 的函数负责实现本模块中的一项具体功能。
     def enforce_block(self, proc_info, fingerprint):
         if self.whitelist is None:
             raise RuntimeError("No whitelist loaded; enforcement is disabled")
@@ -661,12 +711,14 @@ class ScoringEngine:
             self.conn.commit()
 
 
-# ---- 主防御服务调度器 ----
+
+# 说明：下面名为 VirusWiseService 的类负责实现本模块中的一项具体功能。
 class VirusWiseService(win32serviceutil.ServiceFramework):
     _svc_name_ = SERVICE_NAME
     _svc_display_name_ = SERVICE_DISPLAY_NAME
     _svc_description_ = SERVICE_DESC
 
+    # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
     def __init__(self, args):
         win32serviceutil.ServiceFramework.__init__(self, args)
         self.stop_event = win32event.CreateEvent(None, 0, 0, None)
@@ -674,17 +726,19 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         self.baseline_args = tuple(args)
         self.whitelist = None
 
+    # 说明：下面名为 SvcStop 的函数负责实现本模块中的一项具体功能。
     def SvcStop(self):
         self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
         win32event.SetEvent(self.stop_event)
         self.is_running = False
 
+    # 说明：下面名为 SvcDoRun 的函数负责实现本模块中的一项具体功能。
     def SvcDoRun(self):
         monitor = attribution = pipeline = db_conn = None
         try:
             check_localsystem()
-            # Fail before initializing storage/workers if no valid SCM snapshot
-            # was supplied. Never blindly load a LocalSystem profile baseline.
+
+
             self.whitelist = _baseline_from_service_args(self.baseline_args)
             init_service_environment()
             config = verify_or_create_config()
@@ -693,6 +747,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             scoring = ScoringEngine(db_conn, config, self.whitelist)
             attribution = AttributionEngine()
             
+            # 说明：下面名为 handle event 的函数负责实现本模块中的一项具体功能。
             def handle_event(proc_info):
                 observe_process_creation(proc_info)
 
@@ -708,8 +763,8 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                     break
 
         except Exception:
-            # Invalid handoff may precede directory initialization. Do not create
-            # profile storage just to log, and do not leave enforcement workers.
+
+
             try:
                 servicemanager.LogErrorMsg(traceback.format_exc())
             except Exception:
@@ -722,6 +777,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                 db_conn.close()
 
 
+# 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。
 def run_service_host():
     """Host the service under SCM, independently of GUI/source/frozen startup.
 

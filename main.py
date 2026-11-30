@@ -1,3 +1,4 @@
+# 文件作用：程序入口：负责启动界面、处理命令行参数，并协调其他模块。
 import os
 import sys
 import traceback
@@ -9,7 +10,9 @@ PROJECT_ROOT = os.path.dirname(ENTRY_SCRIPT)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+# 说明：下面名为 setup exception handler 的函数负责实现本模块中的一项具体功能。
 def setup_exception_handler(crash_log):
+    # 说明：下面名为 global handler 的函数负责实现本模块中的一项具体功能。
     def global_handler(exc_type, exc_value, exc_traceback):
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, exc_traceback)
@@ -30,6 +33,7 @@ def setup_exception_handler(crash_log):
     sys.excepthook = global_handler
 
 
+# 说明：下面名为 is admin 的函数负责实现本模块中的一项具体功能。
 def is_admin():
     import ctypes
     try:
@@ -38,11 +42,12 @@ def is_admin():
         return False
 
 
+# 说明：下面名为 elevate if needed 的函数负责实现本模块中的一项具体功能。
 def elevate_if_needed():
     if is_admin():
         return
 
-    # UAC does not require a console; pythonw and packaged GUI launches have no stdin.
+
     import ctypes
     try:
         args = list(sys.argv[1:])
@@ -60,8 +65,9 @@ def elevate_if_needed():
     sys.exit(0)
 
 
+# 说明：下面名为 run gui 的函数负责实现本模块中的一项具体功能。
 def _run_gui(update_launch=None):
-    # These imports create directories: never run them for management or SCM.
+
     from utils.paths import BASE_DIR, DATA_DIR, QUARANTINE_DIR, PROFILES_DIR, CRASH_LOG
 
     try:
@@ -82,8 +88,9 @@ def _run_gui(update_launch=None):
         from updater import acknowledge_startup, cleanup_finished_updates
         from utils.update_checker import CURRENT_VERSION
 
+        # 说明：下面名为 cleanup 的函数负责实现本模块中的一项具体功能。
         def cleanup():
-            # The helper cannot delete its own running image.
+
             for delay in ((0, 2, 5) if update_launch is not None else (0,)):
                 time.sleep(delay)
                 try:
@@ -91,6 +98,7 @@ def _run_gui(update_launch=None):
                 except Exception as exc:
                     print(f"更新临时文件清理未完成：{exc}")
 
+        # 说明：下面名为 ready 的函数负责实现本模块中的一项具体功能。
         def ready():
             if update_launch is not None:
                 try:
@@ -107,6 +115,7 @@ def _run_gui(update_launch=None):
     return 0
 
 
+# 说明：下面名为 write result 的函数负责实现本模块中的一项具体功能。
 def _write_result(result):
     """Management uses the controller result dict, not the CLI envelope."""
     import json
@@ -114,17 +123,19 @@ def _write_result(result):
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
         sys.stdout.flush()
     except (OSError, ValueError, AttributeError):
-        # Avoid another failing flush during interpreter shutdown.
+
         sys.stdout = None
         return 5
     return result["exit_code"]
 
 
+# 说明：下面名为 error 的函数负责实现本模块中的一项具体功能。
 def _error(code, exit_code, message):
     return _write_result(dict(ok=False, ready=False, code=code,
                               exit_code=exit_code, error=message))
 
 
+# 说明：下面名为 install elevated 的函数负责实现本模块中的一项具体功能。
 def _install_elevated():
     """Wait for one UAC child; only its exit status crosses the privilege boundary."""
     process = None
@@ -149,7 +160,7 @@ def _install_elevated():
             return _error("elevation_wait_failed", 5,
                           "UAC launch returned no process handle; installation outcome is unknown. "
                           "Inspect service state before retrying; no service start was requested.")
-        # Bounded waits allow Ctrl+C without terminating an elevated installer midway.
+
         while True:
             status = win32event.WaitForSingleObject(process, 200)
             if status == win32event.WAIT_OBJECT_0:
@@ -188,17 +199,18 @@ def _install_elevated():
             try:
                 win32api.CloseHandle(process)
             except Exception:
-                # Do not replace the child's exit status with a cleanup error.
+
                 pass
 
 
+# 说明：下面名为 main 的函数负责实现本模块中的一项具体功能。
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     post_update = len(args) == 2 and args[0] == "--post-update"
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return _dispatch(args)
-    # Elevate normal GUI before opening any application data or install lease.
-    # The post-update child must already inherit the updater's administrator token.
+
+
     if not args:
         elevate_if_needed()
     from contextlib import ExitStack
@@ -215,10 +227,11 @@ def main(argv=None):
         return _run_gui(launch) if post_update else _dispatch(args)
 
 
+# 说明：下面名为 dispatch 的函数负责实现本模块中的一项具体功能。
 def _dispatch(args):
     if not args:
         return _run_gui()
-    # CLI owns all following arguments; it never implies service installation.
+
     if args[0] == "--cli":
         from cli import main as cli_main
         return cli_main(args[1:])

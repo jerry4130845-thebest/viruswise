@@ -1,3 +1,4 @@
+# 文件作用：theme：属于界面模块，提供本文件相关的功能。
 import os, json, copy
 import customtkinter as ctk
 from utils.paths import DATA_DIR, THEME_WARM_YELLOW
@@ -28,6 +29,7 @@ THEME_PRESETS = {
     '浅色绿': ("light", "green"),
 }
 
+# 说明：下面名为 apply startup theme 的函数负责实现本模块中的一项具体功能。
 def apply_startup_theme(theme_name):
     if theme_name in THEME_PRESETS: mode, color_theme = THEME_PRESETS[theme_name]
     else: mode, color_theme = "dark", "blue"

@@ -1,3 +1,4 @@
+# 文件作用：命令行入口：负责解析终端参数并执行对应操作。
 """Noninteractive VirusWise CLI, independent of GUI and application startup."""
 
 import argparse
@@ -7,15 +8,19 @@ import sys
 import uuid
 
 
+# 说明：下面名为 UsageError 的类负责实现本模块中的一项具体功能。
 class UsageError(Exception):
     """Invalid arguments; never echo raw user values."""
 
 
+# 说明：下面名为 Parser 的类负责实现本模块中的一项具体功能。
 class Parser(argparse.ArgumentParser):
+    # 说明：下面名为 error 的函数负责实现本模块中的一项具体功能。
     def error(self, message):
         raise UsageError()
 
 
+# 说明：下面名为 parser 的函数负责实现本模块中的一项具体功能。
 def _parser():
     parser = Parser(
         prog="viruswise", add_help=False, allow_abbrev=False,
@@ -37,12 +42,14 @@ def _parser():
     return parser
 
 
+# 说明：下面名为 fail 的函数负责实现本模块中的一项具体功能。
 def _fail(response, code, message, next_action, status="failed"):
     response["status"] = status
     response["result"] = None
     response["errors"] = [{"code": code, "message": message, "next_action": next_action}]
 
 
+# 说明：下面名为 validate 的函数负责实现本模块中的一项具体功能。
 def _validate(args):
     if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
         raise UsageError()
@@ -66,6 +73,7 @@ def _validate(args):
         raise UsageError()
 
 
+# 说明：下面名为 outcome 的函数负责实现本模块中的一项具体功能。
 def _outcome(response, result):
     """Preserve partial evidence while giving automation an honest process status."""
     response["result"] = result
@@ -89,6 +97,7 @@ def _outcome(response, result):
     return exit_code
 
 
+# 说明：下面名为 main 的函数负责实现本模块中的一项具体功能。
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     option_args = argv[:argv.index("--")] if "--" in argv else argv

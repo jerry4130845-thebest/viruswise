@@ -1,3 +1,4 @@
+# 文件作用：quarantine：属于工具模块，提供本文件相关的功能。
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -16,20 +17,23 @@ _PAYLOAD = "payload"
 _METADATA = "metadata.json"
 
 
+# 说明：下面名为 identity 的函数负责实现本模块中的一项具体功能。
 def _identity(info):
     return (info.st_dev, info.st_ino, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+# 说明：下面名为 require regular 的函数负责实现本模块中的一项具体功能。
 def _require_regular(info):
     if (not stat.S_ISREG(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & 0x400):
         raise ValueError("Only regular, non-reparse files can be quarantined")
 
 
+# 说明：下面名为 open source 的函数负责实现本模块中的一项具体功能。
 def _open_source(path):
     if os.name != "nt":
-        # There is no portable unlink-by-open-handle. Preserve the source here.
+
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
             return os.fdopen(fd, "rb"), False
@@ -50,12 +54,12 @@ def _open_source(path):
     close.argtypes = (wintypes.HANDLE,)
     close.restype = wintypes.BOOL
     invalid = ctypes.c_void_p(-1).value
-    # GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING,
-    # FILE_FLAG_OPEN_REPARSE_POINT. Never follow a final-component reparse point.
+
+
     may_delete = True
     handle = create(path, 0x80000000 | 0x10000, 1, None, 3, 0x00200000, None)
     if handle == invalid:
-        # Read permission alone can still preserve a verified recovery copy.
+
         may_delete = False
         handle = create(path, 0x80000000, 1, None, 3, 0x00200000, None)
     if handle == invalid:
@@ -72,6 +76,7 @@ def _open_source(path):
         raise
 
 
+# 说明：下面名为 delete open source 的函数负责实现本模块中的一项具体功能。
 def _delete_open_source(source, may_delete):
     """Mark the exact locked Windows handle for deletion, never a pathname."""
     if os.name != "nt" or not may_delete:
@@ -79,6 +84,7 @@ def _delete_open_source(source, may_delete):
     import msvcrt
     from ctypes import wintypes
 
+    # 说明：下面名为 FileDispositionInfo 的类负责实现本模块中的一项具体功能。
     class FileDispositionInfo(ctypes.Structure):
         _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
 
@@ -88,12 +94,13 @@ def _delete_open_source(source, may_delete):
                         wintypes.DWORD)
     dispose.restype = wintypes.BOOL
     info = FileDispositionInfo(1)
-    # FileDispositionInfo (3) applies to this file object, even if a parent moves.
+
     if not dispose(msvcrt.get_osfhandle(source.fileno()), 3,
                    ctypes.byref(info), ctypes.sizeof(info)):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+# 说明：下面名为 verify archive 的函数负责实现本模块中的一项具体功能。
 def _verify_archive(path, metadata):
     with zipfile.ZipFile(path, "r") as archive:
         if archive.namelist() != [_PAYLOAD, _METADATA]:
@@ -112,6 +119,7 @@ def _verify_archive(path, metadata):
             raise ValueError("Quarantine payload validation failed")
 
 
+# 说明：下面名为 quarantine 的函数负责实现本模块中的一项具体功能。
 def quarantine(path, expected_sha256=None):
     """Return status/id/source_path/archive_path/error, not a boolean.
 
@@ -135,12 +143,12 @@ def quarantine(path, expected_sha256=None):
         source_path = os.path.abspath(os.fsdecode(os.fspath(path)))
         result["source_path"] = source_path
         quarantine_dir = os.path.abspath(QUARANTINE_DIR)
-        # Do not consume existing recovery archives, including legacy ZIPs.
+
         real_source = os.path.normcase(os.path.realpath(source_path))
         real_quarantine = os.path.normcase(os.path.realpath(quarantine_dir))
         try:
             already_quarantined = os.path.commonpath([real_source, real_quarantine]) == real_quarantine
-        except ValueError:  # Different Windows drives cannot contain each other.
+        except ValueError:
             already_quarantined = False
         if already_quarantined:
             raise ValueError("Source is already inside the quarantine directory")
@@ -186,8 +194,8 @@ def quarantine(path, expected_sha256=None):
                 output.flush()
                 os.fsync(output.fileno())
             _verify_archive(temporary, metadata)
-            # Hard-link publication is atomic and fails if the destination exists.
-            # Unsupported filesystems fail closed: never fall back to overwrite.
+
+
             os.link(temporary, archive_path)
             published = True
             result["archive_path"] = archive_path
@@ -208,7 +216,7 @@ def quarantine(path, expected_sha256=None):
             try:
                 os.unlink(temporary)
             except OSError as exc:
-                # A leftover temp is preferable to losing a recovery archive.
+
                 warning = "Temporary archive cleanup failed: " + str(exc)
                 result["error"] = (result["error"] + "; " + warning
                                    if result["error"] else warning)

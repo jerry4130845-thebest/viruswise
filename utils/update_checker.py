@@ -1,3 +1,4 @@
+# 文件作用：update checker：属于工具模块，提供本文件相关的功能。
 """GitHub release checks; no GUI imports, downloads, or import-time I/O."""
 from dataclasses import dataclass, replace
 import math
@@ -19,6 +20,7 @@ _VERSION_PATTERN = re.compile(r"([0-9]+)[.]([0-9]+)[.]([0-9]+)")
 _DIGEST_PATTERN = re.compile(r"sha256:([0-9a-fA-F]{64})")
 
 
+# 说明：下面名为 UpdateAsset 的类负责实现本模块中的一项具体功能。
 @dataclass(frozen=True)
 class UpdateAsset:
     url: str
@@ -26,6 +28,7 @@ class UpdateAsset:
     sha256: str
 
 
+# 说明：下面名为 UpdateCheckResult 的类负责实现本模块中的一项具体功能。
 @dataclass(frozen=True)
 class UpdateCheckResult:
     status: str
@@ -36,6 +39,7 @@ class UpdateCheckResult:
     asset: UpdateAsset | None = None
 
 
+# 说明：下面名为 parse version 的函数负责实现本模块中的一项具体功能。
 def parse_version(version):
     """Compare integer triples, not floats or lexicographic strings."""
     if not isinstance(version, str):
@@ -46,6 +50,7 @@ def parse_version(version):
     return tuple(int(part) for part in match.groups())
 
 
+# 说明：下面名为 seconds until update check 的函数负责实现本模块中的一项具体功能。
 def seconds_until_update_check(last_checked_at, *, now=None):
     now = time.time() if now is None else now
     if (isinstance(last_checked_at, bool)
@@ -56,6 +61,7 @@ def seconds_until_update_check(last_checked_at, *, now=None):
     return max(0, UPDATE_CHECK_INTERVAL - (now - last_checked_at))
 
 
+# 说明：下面名为 auto update asset 的函数负责实现本模块中的一项具体功能。
 def _auto_update_asset(release, tag):
     assets = release.get("assets")
     name = f"VirusWise-{tag}.zip"
@@ -77,6 +83,7 @@ def _auto_update_asset(release, tag):
     return UpdateAsset(url, size, match[1].lower()) if match else None
 
 
+# 说明：下面名为 fetch latest release 的函数负责实现本模块中的一项具体功能。
 def _fetch_latest_release():
     with requests.get(
             LATEST_RELEASE_API,
@@ -109,6 +116,7 @@ def _fetch_latest_release():
     return UpdateCheckResult("up_to_date", latest_version=version, release_url=url)
 
 
+# 说明：下面名为 check for updates 的函数负责实现本模块中的一项具体功能。
 def check_for_updates(*, force=False, path=None):
     try:
         claimed, checked_at = claim_update_check(force=force, path=path)
