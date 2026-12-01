@@ -15,11 +15,17 @@ import struct
 import subprocess
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from collections import Counter, OrderedDict
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 
-_MAX_ENTRIES = 4096
-_MAX_DIR_DEPTH = 24
+_MAX_ENTRIES = 4096  # protected installation tree, not scan coverage
+_BATCH_FILES = 1024
+_BATCH_DIRECTORIES = 1024
+_MAX_BATCHES = 65536
+_DEDUP_FILES = 65536
+_SKIP_EXAMPLES = 32
+_MAX_DIR_DEPTH = 128
 _MAX_FILE = 64 * 1024 * 1024
 _MAX_OUTPUT = 2 * 1024 * 1024
 _MAX_PROCESS_MEMORY = 2 * 1024 * 1024 * 1024
@@ -32,18 +38,21 @@ _SUMMARY = {
     "Total errors": "errors",
 }
 _MESSAGES = {
-    "bad_deadline": "ClamAV requires a finite monotonic deadline.",
-    "unsupported_platform": "ClamAV requires native Windows x64.",
-    "untrusted_installation": "Use an administrator-provisioned, protected ClamAV installation under Program Files.",
-    "missing_database": "需准备官方 main.cvd、daily.cvd、bytecode.cvd 及匹配的 .cvd.sign 文件。",
-    "invalid_database": "ClamAV could not load and verify the selected signed CVD databases.",
-    "incompatible_engine": "需要 ClamAV 1.5.5 Windows x64 官方便携引擎。",
-    "setup_error": "ClamAV could not start with its required Windows security settings.",
-    "target_unreadable": "The local scan target could not be read safely.",
-    "cancelled": "ClamAV scan cancelled.",
-    "timeout": "ClamAV scan deadline exceeded.",
-    "output_limit": "ClamAV output exceeded its limit; scan coverage is incomplete.",
-    "engine_error": "ClamAV stopped without confirming scan coverage.",
+    "bad_deadline": "扫描时限无效",
+    "unsupported_platform": "ClamAV 需要原生 Windows x64",
+    "untrusted_installation": "无法验证 Program Files 中的 ClamAV 安装",
+    "missing_database": "缺少官方病毒库或分离签名",
+    "invalid_database": "病毒库加载或签名校验失败",
+    "incompatible_engine": "需要官方 ClamAV 1.5.5 Windows x64 引擎",
+    "setup_error": "无法在 Windows 安全限制下启动 ClamAV",
+    "target_unreadable": "无法安全读取目标",
+    "cancelled": "已取消 · 保留已扫描结果",
+    "timeout": "扫描超时",
+    "output_limit": "ClamAV 输出超限",
+    "engine_error": "ClamAV 未确认完整覆盖",
+    "empty_target": "没有可扫描的文件",
+    "batch_limit": "扫描批次超限",
+    "target_changed": "扫描目标发生变化",
 }
 
 
@@ -114,6 +123,12 @@ class _Windows:
                 ("CreateFileW", H, (S, D, D, P, D, D, H)),
                 ("CloseHandle", B, (H,)), ("GetFileType", D, (H,)),
                 ("GetFileInformationByHandle", B, (H, P)),
+                ("GetFileInformationByHandleEx", B, (H, c.c_int, P, D)),
+                ("GetLogicalDrives", D, ()),
+                ("FindFirstVolumeW", H, (w.LPWSTR, D)),
+                ("FindNextVolumeW", B, (H, w.LPWSTR, D)),
+                ("FindVolumeClose", B, (H,)),
+                ("GetVolumePathNamesForVolumeNameW", B, (S, w.LPWSTR, D, P)),
                 ("GetFinalPathNameByHandleW", D, (H, w.LPWSTR, D, D)),
                 ("GetVolumeInformationByHandleW", B, (H, P, D, P, P, P, w.LPWSTR, D)),
                 ("QueryDosDeviceW", D, (S, w.LPWSTR, D)), ("GetDriveTypeW", D, (S,)),
@@ -187,16 +202,76 @@ class _Windows:
             raise ValueError("not a fixed, directly mapped local volume")
         return buf.value
 
+    def fixed_roots(self, check):
+        """Enumerate drive letters only; do not touch remote/removable paths."""
+        mask = self.kernel.GetLogicalDrives()
+        self.require(mask)
+        for n in range(26):
+            if mask & (1 << n):
+                check()
+                root = chr(ord("A") + n) + ":\\"
+                if self.kernel.GetDriveTypeW(root) in (0, 1, 3):
+                    # QueryDosDevice + handle validation separate real fixed
+                    # roots from unknown, stale or redirected mappings.
+                    yield root
+
+    def folder_mounts(self, check):
+        """Report fixed volumes mounted only at junctions, without opening them."""
+        c, k = self.c, self.kernel
+        name = c.create_unicode_buffer(64)
+        h = k.FindFirstVolumeW(name, len(name))
+        if h == c.c_void_p(-1).value:
+            if c.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                self.require(False)
+            return
+        try:
+            # Reused and bounded even on systems with many mount aliases.
+            names = c.create_unicode_buffer(32768)
+            size = self.w.DWORD()
+            while True:
+                check()
+                guid = name.value
+                if k.GetDriveTypeW(guid) == 3:
+                    if k.GetVolumePathNamesForVolumeNameW(guid, names, len(names), c.byref(size)):
+                        paths = names[:size.value].rstrip("\0").split("\0")
+                        if paths[0] and not any(re.fullmatch(r"[A-Za-z]:\\", p) for p in paths):
+                            yield paths[0]
+                    else:
+                        # Cannot establish what is mounted under this GUID.
+                        yield guid
+                if not k.FindNextVolumeW(h, name, len(name)):
+                    if c.get_last_error() != 18:
+                        self.require(False)
+                    return
+        finally:
+            k.FindVolumeClose(h)
+
+    def identity(self, handle, info):
+        """Versioned physical ID. An unsupported query means rescan, not skip."""
+        c = self.c
+        ident = c.create_string_buffer(24)  # FILE_ID_INFO (serial + 128-bit ID)
+        basic = c.create_string_buffer(40)  # FILE_BASIC_INFO (includes ChangeTime)
+        if (self.kernel.GetFileInformationByHandleEx(handle, 18, ident, len(ident))
+                and self.kernel.GetFileInformationByHandleEx(handle, 0, basic, len(basic))):
+            created, _, modified, changed = struct.unpack_from("<4q", basic.raw)
+            if any(ident.raw[8:]) and changed:
+                return ident.raw, created, modified, changed, _size(info)
+        return None
+
     def info(self, handle):
         info = self.FileInfo()
         self.require(self.kernel.GetFileInformationByHandle(handle, self.c.byref(info)))
         return info
 
-    def lock(self, path, volume, stack, *, trusted=False, directory=None, data=True):
+    def lock(self, path, volume, stack, *, trusted=False, directory=None, data=True,
+             publish_parent=False):
         # OPEN_REPARSE_POINT, BACKUP_SEMANTICS, OPEN_NO_RECALL. Never share DELETE;
         # never share writes for payload files. Parent handles are kept open.
+        if publish_parent and not (trusted and directory is True):
+            raise ValueError("Publication requires trusted directory handles")
+        # Permit publishing into a locked destination parent without sharing DELETE.
         access = (0x80000000 if data else 0x80) | (0x20000 if trusted else 0)
-        h = self.kernel.CreateFileW("\\\\?\\" + path, access, 1,
+        h = self.kernel.CreateFileW("\\\\?\\" + path, access, 3 if publish_parent else 1,
                                     None, 3, 0x02300000, None)
         self.require(h != self.c.c_void_p(-1).value and bool(h))
         try:
@@ -268,26 +343,30 @@ class _Windows:
             self.kernel.LocalFree(sd)
 
     @contextmanager
-    def scratch(self, program_files):
-        # Atomically install a private DACL; do not use user TEMP or inherited
-        # world-readable permissions for archive scratch / target lists.
+    def security_attributes(self, sddl):
         c = self.c
         sd = c.c_void_p()
         self.require(self.advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, c.byref(sd), None))
-        path = program_files + "\\VirusWise-ClamAV-" + uuid.uuid4().hex
+            sddl, 1, c.byref(sd), None))
         try:
-            attrs = self.Security(c.sizeof(self.Security), sd, False)
-            self.require(self.kernel.CreateDirectoryW(path, c.byref(attrs)))
+            yield c.byref(self.Security(c.sizeof(self.Security), sd, False))
         finally:
             self.kernel.LocalFree(sd)
+
+    @contextmanager
+    def scratch(self, program_files):
+        # Atomically install a private DACL; do not use user TEMP or inherited
+        # world-readable permissions for archive scratch / target lists.
+        path = program_files + "\\VirusWise-ClamAV-" + uuid.uuid4().hex
+        with self.security_attributes("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") as attrs:
+            self.require(self.kernel.CreateDirectoryW(path, attrs))
         try:
             yield path
         finally:
             # Python 3.8+ rmtree on Windows does not descend into junctions.
             shutil.rmtree(path)
 
-    def run(self, exe, args, cwd, deadline, cancel_event):
+    def run(self, exe, args, cwd, deadline, cancel_event, *, on_output=None):
         """Launch suspended, contain before executing, and drain a bounded pipe."""
         c, w, k = self.c, self.w, self.kernel
         D, H, P, U = w.DWORD, w.HANDLE, c.c_void_p, c.c_size_t
@@ -371,7 +450,10 @@ class _Windows:
                     chunk = c.create_string_buffer(available.value)
                     n = D()
                     self.require(k.ReadFile(read, chunk, len(chunk), c.byref(n), None))
-                    output.extend(chunk.raw[:n.value])
+                    data = chunk.raw[:n.value]
+                    output.extend(data)
+                    if on_output is not None and on_output(data):
+                        on_output = None  # no further progress parsing is needed
                     continue
                 wait = k.WaitForSingleObject(proc.process, 0)
                 if wait == 0:
@@ -411,11 +493,14 @@ def _snapshot(info):
             info.attributes, info.serial, info.id_hi, info.id_lo, _size(info))
 
 
-def _dir_chain(win, path, stack, check, trusted=False):
+def _dir_chain(win, path, stack, check, trusted=False, *, publish_parent=False):
     vol = win.volume(path[:3])
     for entry in _chain(path):
         check()
-        win.lock(entry, vol, stack, trusted=trusted, directory=True)
+        if publish_parent:
+            win.lock(entry, vol, stack, trusted=trusted, directory=True, publish_parent=True)
+        else:
+            win.lock(entry, vol, stack, trusted=trusted, directory=True)
     return vol
 
 
@@ -516,61 +601,123 @@ def _trusted_databases(win, root, folder, stack, check):
     return databases, metadata
 
 
-def _inventory(win, target, stack, check, issues, statistics):
-    parent = ntpath.dirname(target)
-    if parent == target:
-        vol = win.volume(target[:3])
-    else:
-        vol = _dir_chain(win, parent, stack, check)
-    pending = [(target, None, 0)]
-    visited = 1
-    files, snapshots = [], []
+def _eligible(info):
+    if info.attributes & 0x4000:  # EFS
+        return "encrypted"
+    if _size(info) > _MAX_FILE:
+        return "file_size_limit"
+    if _size(info) <= 5:  # cl_scandesc_callback does not scan these bytes
+        return "too_small_to_scan"
+    return None
 
-    def skip(reason):
-        issues.add(reason)
-        statistics["skipped_files"] += 1  # skipped entries; a subtree can be one entry
 
-    while pending:
+def _inventory(win, target, volume, check, skip, visit, excluded):
+    """Depth-first stream: one directory iterator/handle per active level."""
+    def walk(path, is_dir, depth):
         check()
-        path, is_dir, depth = pending.pop()
-        try:
-            # The top-level type need not be known, nor can following a link be
-            # allowed when querying it. The handle policy rejects reparse points.
-            h, info, path = win.lock(path, vol, stack, directory=is_dir)
-        except (OSError, ValueError):
-            skip("target_unreadable" if depth == 0 else "unreadable_or_unsafe_entry")
-            continue
-        if info.attributes & 0x4000:  # encrypted (EFS)
-            skip("encrypted")
-            continue
-        if info.attributes & 0x10:
-            snapshots.append((h, _snapshot(info)))
-            if depth >= _MAX_DIR_DEPTH:
-                skip("directory_limit")
-                continue
+        visit()
+        if ntpath.normcase(path) == excluded:
+            return  # our own private manifest and archive scratch, not input data
+        unreadable = "target_unreadable" if depth == 0 else "unreadable_or_unsafe_entry"
+        if is_dir is False:
+            yield path
+            return
+        with ExitStack() as holder:
             try:
-                with os.scandir(_windows_path(path)) as entries:
-                    for item in entries:
-                        check()
-                        if visited >= _MAX_ENTRIES:
-                            skip("entry_limit")
-                            break
-                        visited += 1
-                        try:
-                            pending.append((_path(ntpath.join(path, item.name)), _is_directory(item), depth + 1))
-                        except (OSError, ValueError):
-                            skip("unreadable_or_unsafe_entry")
+                h, info, canonical = win.lock(path, volume, holder, directory=is_dir)
+            except (OSError, ValueError):
+                skip(unreadable, path)
+                return
+            if not info.attributes & 0x10:
+                yield canonical
+                return
+            if info.attributes & 0x4000:
+                skip("encrypted", canonical)
+                return
+            if depth >= _MAX_DIR_DEPTH:
+                skip("directory_limit", canonical)
+                return
+            try:
+                entries = holder.enter_context(os.scandir(_windows_path(canonical)))
             except OSError:
-                skip("unreadable_or_unsafe_entry")
-        elif _size(info) > _MAX_FILE:
-            skip("file_size_limit")
-        elif _size(info) <= 5:  # cl_scandesc_callback does not scan these bytes
-            skip("too_small_to_scan")
-        else:
-            files.append(path)
-            snapshots.append((h, _snapshot(info)))
-    statistics["expected_files"] = len(files)
-    return files, snapshots
+                skip(unreadable, canonical)
+                return
+            while True:
+                check()
+                try:
+                    item = next(entries, None)
+                except OSError:
+                    skip(unreadable, canonical)
+                    break
+                if item is None:
+                    break
+                try:
+                    child = _path(ntpath.join(canonical, item.name))
+                    child_is_dir = _is_directory(item)
+                except (OSError, ValueError):
+                    visit()
+                    skip("unreadable_or_unsafe_entry", ntpath.join(canonical, item.name))
+                    continue
+                yield from walk(child, child_is_dir, depth + 1)
+            if _changed(win, h, _snapshot(info)):
+                skip("target_changed", canonical)
+
+    with ExitStack() as parents:
+        try:
+            for parent in reversed(tuple(_parents(target))):
+                check()
+                win.lock(parent, volume, parents, directory=True)
+        except (OSError, ValueError):
+            skip("target_unreadable", target)
+            return
+        yield from walk(target, None, 0)
+
+
+class _Batch:
+    """Pin all listed payloads AND ancestors until clamscan finishes."""
+
+    def __init__(self):
+        self.stack = ExitStack()
+        self.directories, self.files, self.identities = set(), {}, set()
+
+    def clear(self):
+        self.stack.close()
+        self.directories.clear()
+        self.files.clear()
+        self.identities.clear()
+
+    def fits(self, path):
+        return (len(self.files) < _BATCH_FILES and
+                len(self.directories) + sum(p not in self.directories for p in _parents(path)) <= _BATCH_DIRECTORIES)
+
+    def add(self, win, candidate, volume, check, seen):
+        """A failed or duplicate candidate doesn't take up space in the batch."""
+        with ExitStack() as holder:
+            dirs = set()
+            for parent in reversed(tuple(_parents(candidate))):
+                check()
+                if parent not in self.directories:
+                    win.lock(parent, volume, holder, directory=True)
+                    dirs.add(parent)
+            h, info, path = win.lock(candidate, volume, holder, directory=False)
+            path = _path(path)  # validate the canonical spelling yielded by Windows too
+            issue = _eligible(info)
+            if issue:
+                return issue
+            key = win.identity(h, info)
+            identity = (volume, key) if key is not None else None
+            if identity in seen:
+                seen.move_to_end(identity)
+                return "duplicate"
+            if identity in self.identities or path in self.files:
+                return "duplicate"  # same path is still pinned even without a physical ID
+            self.stack.enter_context(holder.pop_all())
+            self.directories.update(dirs)
+            self.files[path] = h, _snapshot(info), identity
+            if identity is not None:
+                self.identities.add(identity)
+            return None
+
 
 
 _SCAN_OPTIONS = (
@@ -584,10 +731,15 @@ _SCAN_OPTIONS = (
 )
 
 
-def _analyse(output, files, issues, statistics):
+_READ_ERROR = re.compile(r"(?i)\b(?:CL_)?ENOTREAD\b|can(?:not|'t) (?:read|open|access)|(?:read|open) error|permission denied|access (?:is )?denied")
+
+
+def _analyse(output, files, issues, statistics, *, skipped_paths=None, hit_paths=None):
     """Only match complete result records for independently inventoried paths."""
     expected = set(files)
     found, clean, threat_keys, threats = set(), set(), set(), []
+    skipped_paths = skipped_paths if skipped_paths is not None else {}
+    hit_paths = hit_paths if hit_paths is not None else set()
     in_summary = False
     fields = {}
     engine_version = None
@@ -622,33 +774,47 @@ def _analyse(output, files, issues, statistics):
             continue
         if sep and key in expected:
             if value == "OK":
-                if key in clean or key in found:
+                if key in clean or key in found or key in skipped_paths:
                     issues.add("invalid_output")
                 clean.add(key)
                 continue
             if value.endswith(" FOUND") and re.fullmatch(r"[A-Za-z0-9_.+@-]{1,256}", value[:-6]):
                 name = value[:-6]
-                if key in clean:
+                if key in clean or (key in skipped_paths and skipped_paths[key] == "engine_unreadable"):
                     issues.add("invalid_output")
                 found.add(key)
                 if name.startswith("Heuristics.Encrypted."):
+                    skipped_paths.setdefault(key, "encrypted")
                     issues.add("encrypted")
                 elif name.startswith("Heuristics.Limits."):
+                    skipped_paths.setdefault(key, "archive_limit")
                     issues.add("archive_limit")
                 elif name.startswith("Heuristics.Broken.") or name.startswith("Heuristics.BrokenMedia"):
+                    skipped_paths.setdefault(key, "broken_content")
                     issues.add("broken_content")
-                elif (key, name) not in threat_keys:
-                    if len(threats) == _MAX_THREATS:
-                        issues.add("threat_limit")
-                    else:
-                        threat_keys.add((key, name))
-                        threats.append({"path": key, "name": name})
+                else:
+                    hit_paths.add(key)
+                    if (key, name) not in threat_keys:
+                        if len(threats) == _MAX_THREATS:
+                            issues.add("threat_limit")
+                        else:
+                            threat_keys.add((key, name))
+                            threats.append({"path": key, "name": name})
+                continue
+            if value.endswith(" ERROR") or value == "ERROR":
+                if key in clean or key in found or key in skipped_paths:
+                    issues.add("invalid_output")
+                reason = "engine_unreadable" if _READ_ERROR.search(value) else "engine_errors"
+                skipped_paths[key] = reason
+                issues.add(reason)
                 continue
         if line.startswith(("LibClamAV Warning:", "WARNING:")) and "database is older than 7 days" in line:
             issues.add("stale_database")
         elif line.startswith(("LibClamAV Error:", "ERROR:")) and re.search(
                 r"(?i)database|(?:cli_)?cvd|(?:verify|verifying) (?:the )?(?:signature|integrity)", line):
             issues.add("database_error")
+        elif line.startswith(("LibClamAV Error:", "ERROR:", "WARNING:")) and _READ_ERROR.search(line):
+            issues.add("engine_unreadable")
         else:
             issues.add("engine_diagnostic")
     if output and not output.endswith(b"\n"):
@@ -681,62 +847,281 @@ def _status(exit_code, issues, statistics, found, clean, engine_version):
     return "completed", None
 
 
-def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None):
-    """Scan ordinary local file data streams without modifying the target.
+def _changed(win, handle, before):
+    try:
+        return _snapshot(win.info(handle)) != before
+    except OSError:
+        return True
 
-    Coverage is of the default stream, subject to the formats ClamAV supports;
-    this does not prove that every member of a container was analyzable.
 
-    deadline is a finite absolute time.monotonic() value; cancel_event is a
-    threading.Event or equivalent (None disables cancellation). Optional logger
-    is a callable or logging.Logger-like. Statistics use None for unavailable engine counters;
-    expected_files is submitted files and skipped_files counts observed skipped
-    entries (a whole skipped subtree can count as one). exit_code belongs to
-    clamscan, not the adapter. Paths in threats refer to top-level scan inputs.
-    """
-    statistics = dict.fromkeys(_SUMMARY.values())
-    statistics.update(expected_files=0, skipped_files=0)
-    issues, threats, database = set(), [], {}
-    exit_code = engine_version = None
-    stage = "unsupported_platform"
+class _Scan:
+    def __init__(self, on_progress):
+        self.on_progress = on_progress
+        self.progress_stage, self.last_progress = None, -math.inf
+        self.statistics = dict.fromkeys(_SUMMARY.values())
+        self.statistics.update(expected_files=0, skipped_files=0, confirmed_files=0,
+                               hit_files=0, duplicate_files=0, batches=0, dedup_evicted=0)
+        self.issues, self.threats, self.database = set(), [], {}
+        self.skip_counts, self.skip_examples, self.volumes = Counter(), [], {}
+        self.exit_code = self.engine_version = self.current = None
+        self.seen = OrderedDict()
+        self.batch = _Batch()
 
-    def check():
-        _check(deadline, cancel_event)
+    def progress(self, stage, *, force=False, total=None):
+        if self.on_progress is None:
+            return
+        now = time.monotonic()
+        if force or stage != self.progress_stage or now - self.last_progress >= 0.25:
+            self.last_progress, self.progress_stage = now, stage
+            self.on_progress(stage=stage, scanned=self.statistics["confirmed_files"], total=total,
+                             skipped=self.statistics["skipped_files"], hits=self.statistics["hit_files"],
+                             current=self.current)
 
-    def finish(status, note=None):
+    def counters(self):
+        return self.volumes.setdefault(self.current, dict(scanned=0, skipped=0, hits=0, duplicate_files=0))
+
+    def skip(self, reason, path, *, count=1):
+        self.issues.add(reason)
+        self.skip_counts[reason] += count
+        self.statistics["skipped_files"] += count
+        if self.current is not None:
+            self.counters()["skipped"] += count
+        if len(self.skip_examples) < _SKIP_EXAMPLES:
+            self.skip_examples.append({"path": path, "reason": reason})
+
+    def finish(self, status, note, logger):
         if note:
-            issues.add(note)
-        verdict = "malicious" if threats else "not_flagged" if status == "completed" else "unknown"
-        issue_messages = {
-            "encrypted": "encrypted content", "archive_limit": "archive or scan limits",
-            "broken_content": "damaged content", "file_size_limit": "file size limits",
-            "directory_limit": "directory depth limit", "entry_limit": "entry limit",
-            "unreadable_or_unsafe_entry": "unreadable or unsafe entries",
-            "too_small_to_scan": "files too small for ClamAV", "empty_target": "no eligible file data",
-            "target_changed": "target changed during the scan", "engine_errors": "engine errors",
-            "engine_diagnostic": "engine diagnostics", "incomplete_coverage": "unconfirmed coverage",
-            "invalid_output": "unrecognized engine output", "stale_database": "outdated signatures",
-        }
-        details = ", ".join(issue_messages[k] for k in sorted(issues) if k in issue_messages)
-        if note in _MESSAGES:
-            message = _MESSAGES[note]
-        elif status == "partial":
-            message = "ClamAV coverage was incomplete" + (": " + details if details else "") + "."
-        elif threats:
-            message = "ClamAV reported malware signatures."
-        else:
-            message = "ClamAV did not flag any scanned files."
-        if threats and status != "completed":
-            message += " Malware signatures were reported before completion."
+            self.issues.add(note)
+        verdict = "malicious" if self.threats else "not_flagged" if status == "completed" else "unknown"
+        s = self.statistics
+        counts = f"已扫描 {s['confirmed_files']:,} 项 · 命中 {s['hit_files']:,} · 跳过 {s['skipped_files']:,}"
+        label = _MESSAGES.get(note) or {"completed": "扫描完成", "partial": "扫描不完整",
+                                        "failed": "扫描失败", "unavailable": "扫描不可用"}[status]
+        message = label if status == "cancelled" else f"{label} · {counts}"
         if logger is not None:
             try:
                 log = logger if callable(logger) else logger.debug
-                log(f"ClamAV: {status} / {verdict} (exit={exit_code})")
+                log(f"ClamAV: {status} / {verdict} (exit={self.exit_code})")
             except Exception:
                 pass  # Diagnostics must not affect the scan outcome.
-        return {"status": status, "verdict": verdict, "message": message, "threats": threats,
-                "exit_code": exit_code, "statistics": statistics, "database": database,
-                "engine_version": engine_version, "issues": sorted(issues)}
+        return dict(status=status, verdict=verdict, message=message, threats=self.threats,
+                    exit_code=self.exit_code, statistics=s, database=self.database,
+                    engine_version=self.engine_version, issues=sorted(self.issues), volumes=self.volumes,
+                    skip_counts=dict(self.skip_counts), skip_examples=self.skip_examples)
+
+    def targets(self, win, path, scope, check):
+        if scope == "full":
+            try:
+                with closing(win.folder_mounts(check)) as mounts:
+                    for mount in mounts:
+                        self.skip("unsupported_volume_mount", mount)
+                        self.progress("inventory")
+            except OSError:
+                self.skip("volume_enumeration_error", None)
+            yield from win.fixed_roots(check)
+        elif scope == "custom":
+            yield from path
+        else:
+            yield path
+
+    def record_batch(self, win, code, output, stop, mapped, metadata, check):
+        batch, s = self.batch, self.statistics
+        if code is not None:
+            self.exit_code = code if self.exit_code is None else max(self.exit_code, code)
+        stats = dict.fromkeys(_SUMMARY.values())
+        stats["expected_files"] = len(batch.files)
+        issues, skips, hits = set(), {}, set()
+        threats, found, clean, version = _analyse(output, batch.files, issues, stats,
+                                                 skipped_paths=skips, hit_paths=hits)
+        if version and stats["known_viruses"]:
+            self.engine_version, self.database = version, metadata
+        for key in _SUMMARY.values():
+            value = stats[key]
+            if value is not None:
+                if key == "known_viruses":
+                    if s[key] is not None and value != s[key]:
+                        issues.add("incomplete_coverage")
+                    s[key] = value
+                else:
+                    s[key] = (s[key] or 0) + value
+        # Preserve validated, complete FOUND lines even on timeout/cancel.
+        remaining = _MAX_THREATS - len(self.threats)
+        self.threats.extend(threats[:remaining])
+        if len(threats) > remaining:
+            issues.add("threat_limit")
+        s["hit_files"] += len(hits)
+        counters = self.counters()
+        counters["hits"] += len(hits)
+        status, note = _status(code, issues, stats, found, clean, version)
+        if stop is None and note:
+            issues.add(note)
+        confirmed = (found ^ clean) - skips.keys()
+
+        def stopping():
+            nonlocal stop
+            if stop not in ("cancelled", "timeout"):
+                try:
+                    check()
+                except _Stop as exc:
+                    stop = exc.issue
+            return stop in ("cancelled", "timeout")
+
+        # Once stopped, preserve results without adding Win32 metadata I/O.
+        changed = not stopping() and not mapped()
+        if changed:
+            issues.add("target_changed")
+        # Actual enumerated directories are checked by _inventory; pinned
+        # ancestors outside the selection can change unrelated siblings.
+        fallback = "engine_unreadable" if "engine_unreadable" in issues else "incomplete_coverage"
+        for file, (h, before, identity) in batch.files.items():
+            if changed or (file in confirmed and not stopping() and _changed(win, h, before)):
+                self.skip("target_changed", file)
+            elif file not in confirmed:
+                self.skip(skips.get(file, stop or fallback), file)
+            else:
+                s["confirmed_files"] += 1
+                counters["scanned"] += 1
+                if identity is not None and not stop and version and code in (0, 1) and "invalid_output" not in issues:
+                    self.seen[identity] = None
+                    if len(self.seen) > _DEDUP_FILES:
+                        self.seen.popitem(last=False)
+                        s["dedup_evicted"] += 1
+        self.issues.update(issues)
+        batch.clear()
+        self.progress("scanning", force=True)
+        if stop:
+            raise _Stop(stop if stop in ("cancelled", "timeout") else "partial", stop)
+        if changed:
+            raise _Stop("partial", "target_changed")
+        if status in ("failed", "unavailable") and (code != 2 or "engine_unreadable" not in issues
+                                                     or status == "unavailable" or not version):
+            if s["confirmed_files"] or self.threats:
+                status = "partial"
+            raise _Stop(status, note or "engine_error")
+
+    def run(self, win, path, scope, exe, scratch, args, metadata, deadline, cancel_event):
+        batch, s = self.batch, self.statistics
+        manifest = ntpath.join(scratch, "targets.txt")
+        args = [*args, "--file-list=" + manifest]
+        excluded = ntpath.normcase(scratch)
+        volume = None
+
+        def check():
+            _check(deadline, cancel_event)
+
+        def mapped():
+            try:
+                return win.volume(self.current) == volume
+            except (OSError, ValueError):
+                return False
+
+        def flush():
+            if not batch.files:
+                return
+            check()
+            if s["batches"] >= _MAX_BATCHES:
+                raise _Stop("partial", "batch_limit")
+            self.progress("loading", force=True)
+            check()
+            if not mapped():
+                raise _Stop("partial", "target_changed")
+            with open(manifest, "wb") as stream:
+                for file in batch.files:
+                    check()
+                    stream.write(file.encode("utf-8") + b"\n")
+            s["expected_files"] += len(batch.files)
+            s["batches"] += 1
+            # The Windows pipe may deliver live lines. Change the activity
+            # label once a complete record arrives; keep counts at the last
+            # validated batch until the child summary and snapshots are checked.
+            fragment = b""
+
+            def started_scanning(data):
+                nonlocal fragment
+                *lines, fragment = (fragment + data).split(b"\n")
+                for raw in lines:
+                    try:
+                        file, sep, value = raw.rstrip(b"\r").decode("utf-8").partition(": ")
+                    except UnicodeDecodeError:
+                        continue
+                    if sep and file in batch.files and (value == "OK" or value.endswith((" FOUND", " ERROR"))):
+                        self.progress("scanning", force=True)
+                        return True
+                return False
+
+            options = {"on_output": started_scanning} if self.on_progress is not None else {}
+            code, output, stop = win.run(exe, args, scratch, deadline, cancel_event, **options)
+            self.record_batch(win, code, output, stop, mapped, metadata, check)
+            check()
+
+        self.progress("inventory")
+        try:
+            with closing(self.targets(win, path, scope, check)) as selections:
+                for target in selections:
+                    check()
+                    try:
+                        target = _path(target)
+                    except (TypeError, ValueError):
+                        self.skip("target_unreadable", None)
+                        continue
+                    drive = target[:3]
+                    if self.current != drive:
+                        flush()
+                        self.current, volume = drive, None
+                        self.counters()
+                        self.progress("inventory", force=scope == "full")
+                    try:
+                        selected_volume = win.volume(drive)
+                    except (OSError, ValueError):
+                        self.skip("target_unreadable", target)
+                        continue
+                    if volume is not None and selected_volume != volume:
+                        raise _Stop("partial", "target_changed")
+                    volume = selected_volume
+                    with closing(_inventory(win, target, volume, check, self.skip,
+                                           lambda: self.progress("inventory"), excluded)) as files:
+                        for candidate in files:
+                            if not batch.fits(candidate):
+                                flush()
+                            try:
+                                reason = batch.add(win, candidate, volume, check, self.seen)
+                            except (OSError, ValueError):
+                                reason = "target_unreadable" if candidate == target else "unreadable_or_unsafe_entry"
+                            if reason == "duplicate":
+                                s["duplicate_files"] += 1
+                                self.counters()["duplicate_files"] += 1
+                            elif reason:
+                                self.skip(reason, candidate)
+                            elif len(batch.files) >= _BATCH_FILES:
+                                flush()
+            flush()
+            check()
+        finally:
+            # Only count observed candidates; the rest of the live tree is unknown.
+            pending = len(batch.files)
+            if pending:
+                self.skip("unfinished_batch", next(iter(batch.files)), count=pending)
+            batch.clear()
+            if pending:
+                self.progress(self.progress_stage, force=True)
+
+
+def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None,
+                scope=None, on_progress=None):
+    """Offline scan of default file streams using verified clamscan batches.
+
+    Deadline covers inventory and every child. The rolling physical-ID cache
+    permits rescans when entries are evicted or an identity is unavailable.
+    A skipped subtree counts as one entry; unknown descendants are not counted.
+    """
+    scan = _Scan(on_progress)
+    stage = "unsupported_platform"
+
+    def finish(status, note=None):
+        return scan.finish(status, note, logger)
+
+    def check():
+        _check(deadline, cancel_event)
 
     if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
         return finish("failed", "bad_deadline")
@@ -753,52 +1138,36 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
         if not win.x64():
             return finish("unavailable", "unsupported_platform")
         stage = "untrusted_installation"
-        with ExitStack() as trusted, ExitStack() as targets:
+        scan.progress("loading")
+        with ExitStack() as trusted:
             root = win.program_files()
             exe, certs = _trusted_engine(win, root, _path(engine_dir), trusted, check)
             databases, metadata = _trusted_databases(win, root, _path(database_dir), trusted, check)
-            stage = "target_unreadable"
-            files, snapshots = _inventory(win, _path(path), targets, check, issues, statistics)
-            check()
-            if not files:
-                return (finish("failed", "target_unreadable") if "target_unreadable" in issues
-                        else finish("partial", "empty_target"))
             stage = "setup_error"
             with win.scratch(root) as scratch:
-                # Use the UTF-8 list interface for target file paths.
                 with open(ntpath.join(scratch, "openssl.cnf"), "xb"):
                     pass  # no environment- or installation-wide OpenSSL config
                 code, version_output, stop = win.run(exe, ["--version", "--database=" + scratch],
                                                      scratch, deadline, cancel_event)
-                if stop in ("cancelled", "timeout"):
-                    return finish(stop, stop)
+                if stop:
+                    return finish(stop if stop in ("cancelled", "timeout") else "unavailable", stop)
                 version = re.fullmatch(rb"ClamAV ([0-9.]+)(?:/[^\r\n]*)?", version_output.strip())
                 if code != 0 or not version or version[1].decode("ascii") != _ENGINE_VERSION:
                     return finish("unavailable", "incompatible_engine")
-                manifest = ntpath.join(scratch, "targets.txt")
-                with open(manifest, "xb") as stream:
-                    for file in files:
-                        check()
-                        stream.write(file.encode("utf-8") + b"\n")
-                args = [*_SCAN_OPTIONS, "--cvdcertsdir=" + certs, "--tempdir=" + scratch, "--file-list=" + manifest,
+                args = [*_SCAN_OPTIONS, "--cvdcertsdir=" + certs, "--tempdir=" + scratch,
                         *("--database=" + db for db in databases)]
-                exit_code, output, stop = win.run(exe, args, scratch, deadline, cancel_event)
-                threats, found, clean, engine_version = _analyse(output, files, issues, statistics)
-                if engine_version and engine_version.encode("ascii") == version[1] and statistics["known_viruses"]:
-                    database = metadata
-                else:
-                    engine_version = None
-                if stop is not None:
-                    return finish(stop if stop in ("cancelled", "timeout") else "partial", stop)
-            stage = "engine_error"
-            for h, info in snapshots:
-                check()
-                if _snapshot(win.info(h)) != info:
-                    issues.add("target_changed")
-                    break
-            check()
-            status, note = _status(exit_code, issues, statistics, found, clean, engine_version)
-            return finish(status, note)
+                stage = "engine_error"
+                scan.run(win, path, scope, exe, scratch, args, metadata, deadline, cancel_event)
+        check()
+        if not scan.statistics["expected_files"]:
+            if scope is None and "target_unreadable" in scan.issues:
+                return finish("failed", "target_unreadable")
+            if not scan.issues:
+                return finish("partial", "empty_target")
+        if not scan.issues and scan.statistics["confirmed_files"]:
+            scan.progress("scanning", force=True, total=scan.statistics["confirmed_files"])
+            return finish("completed")
+        return finish("partial")
     except _Stop as exc:
         return finish(exc.status, exc.issue)
     except (OSError, ValueError, TypeError, AttributeError, ImportError, OverflowError):
@@ -806,5 +1175,7 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
             check()
         except _Stop as exc:
             return finish(exc.status, exc.issue)
+        if scan.statistics["confirmed_files"] or scan.threats:
+            return finish("partial", stage)
         return finish("unavailable" if stage in ("unsupported_platform", "untrusted_installation", "setup_error")
                       else "failed", stage)

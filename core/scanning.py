@@ -276,11 +276,13 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
               allow_system_effects=False, api_key='', timeout=120,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
               sensitive=False, poll_attempts=None, logger=None,
-              clamav_engine_dir=None, clamav_database_dir=None):
+              clamav_engine_dir=None, clamav_database_dir=None, clamav_scope=None):
     """Scan a file/directory with the explicit engine; never fall back.
 
     ClamAV requires explicit engine and database directories and no network,
     upload, or system-effects authorization. It does not use the VT whitelist.
+    With clamav_scope=None, path is one target; "full" requires path=None and
+    "custom" requires a nonempty tuple of absolute Windows drive paths.
 
     Returns {scan_id, engine, path, status, verdict, results, counts, message}.
     status describes execution, NOT cleanliness; verdict is malicious, not_flagged
@@ -290,8 +292,9 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     timeout/cancelled/unavailable. No exit-code equivalence to clean is implied.
 
     on_event receives dictionaries with type=start/result/complete and scan_id;
-    result events include result, complete events include status. Callbacks run
-    synchronously and should not block or raise. Deadline is shared by traversal,
+    result events include result, complete events include status. ClamAV also
+    emits progress with stage, scanned, total (or None), skipped, hits, current.
+    Callbacks run synchronously and should not block or raise. Deadline is shared by traversal,
     hashing, lookup, upload and polls; in-flight blocking I/O is cooperative only.
     """
     if not isinstance(engine, str) or engine.lower() not in ('vt', 'virustotal', 'defender', 'clamav'):
@@ -301,21 +304,31 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     if engine == 'clamav':
         if not clamav_engine_dir or not clamav_database_dir:
             raise ScanError("ClamAV requires both engine and database directories")
-    elif clamav_engine_dir is not None or clamav_database_dir is not None:
-        raise ScanError("ClamAV directories require the ClamAV engine")
+        if clamav_scope not in (None, 'full', 'custom'):
+            raise ScanError("clamav_scope must be None, full, or custom")
+    elif clamav_engine_dir is not None or clamav_database_dir is not None or clamav_scope is not None:
+        raise ScanError("ClamAV directories and scope require the ClamAV engine")
     timeout = _duration(timeout)
     if engine == 'vt' and (not isinstance(api_key, str) or not api_key.strip()):
         raise ScanError("VirusTotal requires an explicitly supplied API key")
     if poll_attempts is not None and (type(poll_attempts) is not int or poll_attempts < 0):
         raise ScanError("poll_attempts must be a nonnegative integer")
-    try:
-        path = os.fspath(path)
-    except TypeError as exc:
-        raise ScanError("path must be a file or directory path") from exc
-    if not isinstance(path, str) or not path.strip() or '\x00' in path:
-        raise ScanError("path must be a nonempty text path")
     cancel = cancel_event if cancel_event is not None else threading.Event()
     deadline = time.monotonic() + timeout
+    if clamav_scope == 'full':
+        if path is not None:
+            raise ScanError("ClamAV full scope requires path=None")
+    elif clamav_scope == 'custom':
+        if not isinstance(path, tuple) or not path:
+            raise ScanError("ClamAV custom scope requires a nonempty tuple of absolute paths")
+        # Validate each entry in the backend under the shared deadline.
+    else:
+        try:
+            path = os.fspath(path)
+        except TypeError as exc:
+            raise ScanError("path must be a file or directory path") from exc
+        if not isinstance(path, str) or not path.strip() or '\x00' in path:
+            raise ScanError("path must be a nonempty text path")
     task = dict(scan_id=uuid4().hex, cancel=cancel, deadline=deadline,
                 allow_network=allow_network, allow_upload=allow_upload,
                 config={'apikey': api_key, 'sensitive': sensitive})
@@ -331,6 +344,17 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     try:
         _checkpoint(cancel, deadline)
         is_file = False
+        if clamav_scope == 'custom':
+            for target in path:
+                _checkpoint(cancel, deadline)
+                try:
+                    name = os.fspath(target)
+                except TypeError as exc:
+                    raise ScanError("ClamAV custom targets must be absolute Windows drive paths") from exc
+                if (not isinstance(name, str) or len(name) < 3 or name[0] not in
+                        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' or name[1] != ':'
+                        or name[2] not in '/\\' or '\x00' in name):
+                    raise ScanError("ClamAV custom targets must be absolute Windows drive paths")
         if engine != 'clamav':
             is_file = os.path.isfile(path)
             is_directory = False if is_file else os.path.isdir(path)
@@ -361,11 +385,13 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
             from core.clamav import scan_clamav
             report = scan_clamav(path, engine_dir=clamav_engine_dir,
                                  database_dir=clamav_database_dir, deadline=deadline,
-                                 cancel_event=cancel, logger=logger)
+                                 cancel_event=cancel, logger=logger, scope=clamav_scope,
+                                 on_progress=(lambda **data: emit('progress', **data)) if on_event else None)
             status = report['status']
             message = report.get('message') or 'ClamAV 未返回可用说明'
             clamav_details = {key: report[key] for key in (
-                'engine_version', 'database', 'statistics', 'issues', 'exit_code') if key in report}
+                'engine_version', 'database', 'statistics', 'issues', 'exit_code',
+                'volumes', 'skip_counts', 'skip_examples') if key in report}
             daily = clamav_details.get('database', {}).get('daily.cvd')
             if daily:
                 message += f" 日库版本：{daily['version']}（{daily['build_time'][:10]} UTC）。"
@@ -379,7 +405,9 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
             if not results or status != 'completed':
                 # A match is still valid if other portions could not be scanned.
                 verdict = 'not_flagged' if status == 'completed' and report['verdict'] == 'not_flagged' else 'unknown'
-                item = _result(task, path, status, verdict, 'ClamAV')
+                display_path = ('全盘' if clamav_scope == 'full' else
+                                '自定义范围' if clamav_scope == 'custom' else path)
+                item = _result(task, display_path, status, verdict, 'ClamAV')
                 item['type'] = message
                 results.append(item)
                 emit('result', result=item)

@@ -14,7 +14,7 @@ import customtkinter as ctk
 import psutil
 import requests
 from utils.paths import BASE_DIR, DATA_DIR, QUARANTINE_DIR, WHITELIST_FILE, THEME_WARM_YELLOW
-from utils.config import load_config, save_config
+from utils.config import clamav_paths, load_config, save_clamav_paths, save_config
 from updater import can_auto_update, prepare_update
 from utils.update_checker import (REPOSITORY, UPDATE_CHECK_INTERVAL,
                                   UpdateCheckResult, check_for_updates,
@@ -89,7 +89,7 @@ def record_processes_for_30_seconds():
             if result['ok']:
                 main_log(f"白名单记录成功，新增 {result['added']} 项，已更新成功时间")
                 if result.get('error_count'):
-                    main_log(f"其中 {result['error_count']} 项无法记录，不代表这些进程安全")
+                    main_log(f"未记录：{result['error_count']} 个进程")
                 if hasattr(app, 'refresh_whitelist_display'):
                     app.refresh_whitelist_display()
                 if (ad_was_running and not getattr(app, '_closing', False)
@@ -168,6 +168,10 @@ class VirusWiseApp(ctk.CTk):
         self._scan_cancel = threading.Event()
         self._signature_cancel = threading.Event()
         self._scan_workers = set()
+        self._clamav_events = queue.SimpleQueue()
+        self._clamav_job = None
+        self._clamav_info = None
+        self._clamav_message = "等待检查 ClamAV"
         self._closing = False
         self.ad = None
         self.scanning = False
@@ -182,6 +186,7 @@ class VirusWiseApp(ctk.CTk):
         self._build_ui()
         self._init_defender_check()
         self._start_timers()
+        self._start_clamav_setup("discover")
         self._update_timer = self.after(1500, self._auto_check_updates)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         if on_ready is not None:
@@ -566,26 +571,42 @@ class VirusWiseApp(ctk.CTk):
 
         mode_frame = ctk.CTkFrame(frame)
         mode_frame.pack(fill="x", padx=10, pady=5)
+        self.scan_engine = ctk.CTkComboBox(
+            mode_frame, width=170, state="readonly",
+            values=["ClamAV", "VirusTotal", "Defender"], command=self._on_scan_engine_changed)
+        self.scan_engine.pack(side="left", padx=5)
+        self.scan_engine.set("ClamAV")
         self.scan_mode = ctk.CTkComboBox(
-            mode_frame, width=210, state="readonly",
-            values=["单文件查杀", "文件夹查杀", "全盘查杀 (Defender)",
-                    "单文件离线扫描 (ClamAV)", "文件夹离线扫描 (ClamAV)"],
+            mode_frame, width=145, state="readonly", values=list(self._scan_modes("ClamAV")),
             command=self._on_scan_mode_changed)
         self.scan_mode.pack(side="left", padx=5)
-        self.scan_mode.set("单文件查杀")
+        self.scan_mode.set("单文件")
         self.sig_var = ctk.CTkCheckBox(mode_frame, text="数字签名验证")
         self.sig_var.pack(side="left", padx=10)
-        self._clamav_paths = None
-        self._clamav_setup_btn = ctk.CTkButton(
-            mode_frame, text="ClamAV 位置", width=110, command=self._select_clamav_paths)
+        self._clamav_panel = ctk.CTkFrame(frame)
+        self._clamav_status = ctk.CTkLabel(self._clamav_panel, text="", wraplength=480, justify="left")
+        self._clamav_status.pack(anchor="w", padx=8, pady=(5, 1))
+        clamav_actions = ctk.CTkFrame(self._clamav_panel, fg_color="transparent")
+        clamav_actions.pack(fill="x", padx=8, pady=(0, 5))
+        self._clamav_deploy_btn = ctk.CTkButton(
+            clamav_actions, text="一键部署 ClamAV", width=125, command=self._deploy_clamav)
+        self._clamav_custom_btn = ctk.CTkButton(
+            clamav_actions, text="自定义 ClamAV 位置", width=150,
+            fg_color="transparent", text_color=("#1e5982", "#8bcfff"), command=self._select_clamav_paths)
+        self._clamav_custom_btn.pack(side="right")
+        self._clamav_cancel_btn = ctk.CTkButton(
+            clamav_actions, text="取消准备", width=75, command=self._cancel_clamav_setup)
 
         prog_frame = ctk.CTkFrame(frame)
         prog_frame.pack(fill="x", padx=10, pady=5)
-        self.prog_label = ctk.CTkLabel(prog_frame, text="准备就绪")
-        self.prog_label.pack(side="left", padx=5)
-        self.prog_bar = ctk.CTkProgressBar(prog_frame, width=300)
-        self.prog_bar.pack(side="left", padx=10)
+        self.prog_label = ctk.CTkLabel(prog_frame, text="")
+        self.prog_bar = ctk.CTkProgressBar(prog_frame)
+        self.prog_bar.pack(fill="x", padx=10, pady=(5, 3))
         self.prog_bar.set(0)
+        self._progress_active = False
+        self._progress_value = 0
+        self._clamav_rate_sample = None
+        self._clamav_rate = None
 
         self.scan_log_box = ctk.CTkTextbox(frame, height=100)
         self.scan_log_box.pack(fill="x", padx=10, pady=5)
@@ -604,6 +625,9 @@ class VirusWiseApp(ctk.CTk):
         self.proc_btn = ctk.CTkButton(btn_frame, text="一键处理", width=100, command=self.process_selected)
         self.proc_btn.pack(side="left", padx=5)
         self.proc_btn.configure(state="disabled")
+        self._clamav_details = None
+        self._scan_details_btn = ctk.CTkButton(btn_frame, text="扫描详情", width=85,
+                                               command=self._show_scan_details)
         return frame
     # 说明：下面名为 build settings page 的函数负责实现本模块中的一项具体功能。
     def _build_settings_page(self):
@@ -623,10 +647,7 @@ class VirusWiseApp(ctk.CTk):
 
         engine_frame = ctk.CTkFrame(frame)
         engine_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(engine_frame, text="扫描引擎", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
-        self.vt_var = ctk.CTkCheckBox(engine_frame, text="VirusTotal云查杀")
-        self.vt_var.pack(anchor="w", pady=2)
-        if self.config.get('virustotal'): self.vt_var.select()
+        ctk.CTkLabel(engine_frame, text="扫描引擎设置", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
 
         api_frame = ctk.CTkFrame(engine_frame)
         api_frame.pack(fill="x", pady=5)
@@ -697,7 +718,7 @@ class VirusWiseApp(ctk.CTk):
         service_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(service_frame, text="Windows 防御服务", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
         self.service_status = ctk.CTkLabel(
-            service_frame, text="安装仅注册服务，不自动启动，也不代表防御已就绪；卸载要求服务已停止。",
+            service_frame, text="安装后需手动启动；卸载前请先停止服务。",
             wraplength=660, justify="left")
         self.service_status.pack(anchor="w", padx=5, pady=5)
         service_buttons = ctk.CTkFrame(service_frame)
@@ -811,7 +832,7 @@ class VirusWiseApp(ctk.CTk):
         label = "安装" if action == "install" else "卸载"
         code = str(result.get("code", "unknown"))
         successes = {
-            "install": {"installed": "服务已安装，未自动启动；这不代表防御已就绪。",
+            "install": {"installed": "服务已安装 · 未启动",
                         "already_installed": "当前程序的服务已经安装，本次未修改或启动服务。"},
             "uninstall": {"uninstalled": "服务已卸载；本次没有自动停止任何服务。"},
         }
@@ -833,7 +854,7 @@ class VirusWiseApp(ctk.CTk):
         if not confirmed:
             message = failures.get(code, f"未能确认{label}完成（代码：{code}）。请检查服务状态，不要把它视为成功。")
             if result.get("install_requested") or result.get("uninstall_requested"):
-                message += "\n请求可能已经提交；失败提示不代表系统完全没有变化。"
+                message += "\n请先刷新服务状态再重试。"
         self.service_status.configure(text=message)
         main_log(f"服务{label}结果 [{code}]: {message}; {result.get('error', '')}")
         dialog = messagebox.showinfo if confirmed else messagebox.showwarning
@@ -929,7 +950,6 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 save engine 的函数负责实现本模块中的一项具体功能。
     def save_engine(self):
-        self.config['virustotal'] = self.vt_var.get()
         self.config['windows_defender'] = self.wd_var.get()
         self.config['windows_defender_offline_only'] = self.wd_offline_var.get()
         self.config['windows_defender_force'] = self.wd_force_var.get()
@@ -1388,8 +1408,55 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 set progress 的函数负责实现本模块中的一项具体功能。
     def _set_progress(self, value, text):
-        self.prog_bar.set(value / 100.0)
-        self.prog_label.configure(text=text)
+        if value is None:
+            if not self._progress_active:
+                self.prog_bar.configure(mode="indeterminate")
+                self.prog_bar.start()
+                self._progress_active = True
+        else:
+            if self._progress_active:
+                self.prog_bar.stop()
+                self.prog_bar.configure(mode="determinate")
+                self._progress_active = False
+            self._progress_value = max(0, min(100, value))
+            self.prog_bar.set(self._progress_value / 100.0)
+        if text:
+            self.prog_label.configure(text=text)
+            self.prog_label.pack(anchor="w", padx=10, pady=(0, 4))
+        else:
+            self.prog_label.pack_forget()
+
+    def _show_clamav_progress(self, event):
+        scanned = event.get('scanned', 0)
+        skipped = event.get('skipped', 0)
+        hits = event.get('hits', 0)
+        total = event.get('total')
+        drive = os.path.splitdrive(event.get('current') or '')[0]
+        stage = event.get('stage')
+        if stage == 'inventory':
+            text = '正在统计文件' if not scanned else '正在寻找下一批文件'
+        elif stage == 'loading':
+            text = '正在加载病毒库'
+        else:
+            text = '正在扫描'
+        label = f"{text}{f' {drive}' if drive else ''} · 已扫 {scanned:,} · 命中 {hits:,} · 跳过 {skipped:,}"
+        pct = None
+        now = time.monotonic()
+        sample = self._clamav_rate_sample
+        if sample is None:
+            self._clamav_rate_sample = (scanned, now)
+        elif scanned > sample[0] and now - sample[1] >= 1:
+            rate = (scanned - sample[0]) / (now - sample[1])
+            self._clamav_rate = rate if self._clamav_rate is None else 0.6 * self._clamav_rate + 0.4 * rate
+            self._clamav_rate_sample = (scanned, now)
+        if total and scanned <= total:
+            pct = min(99, scanned * 100 / total)
+            label += f" · 共 {total:,} 项"
+            if scanned >= 10 and total > scanned and self._clamav_rate:
+                remaining = min(24 * 3600, math.ceil((total - scanned) / self._clamav_rate))
+                duration = f"{math.ceil(remaining / 60)} 分钟" if remaining >= 60 else f"{remaining} 秒"
+                label += f" · 预计剩余 {duration}"
+        self._set_progress(pct, label)
 
     # 说明：下面名为 init defender check 的函数负责实现本模块中的一项具体功能。
     def _init_defender_check(self):
@@ -1462,6 +1529,7 @@ class VirusWiseApp(ctk.CTk):
     def _drain_scan_events(self):
         if self._closing:
             return
+        self._drain_clamav_events()
         for _ in range(100):
             try:
                 scan_id, kind, payload = self._scan_events.get_nowait()
@@ -1472,7 +1540,11 @@ class VirusWiseApp(ctk.CTk):
             if kind == "log":
                 self.scan_log_box.insert("end", str(payload) + "\n")
             elif kind == "progress":
-                self._set_progress(*payload)
+                if not self._scan_cancel.is_set():
+                    self._set_progress(*payload)
+            elif kind == "clamav_progress":
+                if not self._scan_cancel.is_set():
+                    self._show_clamav_progress(payload)
             elif kind == "done":
                 self._finish_scan(payload)
             elif kind == "signatures":
@@ -1515,7 +1587,10 @@ class VirusWiseApp(ctk.CTk):
         self.scan_results.clear()
         self.proc_btn.configure(state="disabled")
         self.scan_log_box.delete("1.0", "end")
-        self._set_progress(0, "准备就绪")
+        self._clamav_details = None
+        self._scan_details_btn.pack_forget()
+        self._clamav_rate_sample = self._clamav_rate = None
+        self._set_progress(0, "")
 
     # 说明：下面名为 prepare scan ui 的函数负责实现本模块中的一项具体功能。
     def prepare_scan_ui(self):
@@ -1647,48 +1722,215 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 start scan thread 的函数负责实现本模块中的一项具体功能。
     @staticmethod
-    def _is_clamav_mode(mode):
-        return mode in ("单文件离线扫描 (ClamAV)", "文件夹离线扫描 (ClamAV)")
+    def _scan_modes(engine):
+        return {"ClamAV": ("单文件", "文件夹", "自定义", "全盘"),
+                "VirusTotal": ("单文件", "文件夹"),
+                "Defender": ("全盘",)}.get(engine, ())
 
-    def _on_scan_mode_changed(self, mode):
-        if self._is_clamav_mode(mode):
-            self._clamav_setup_btn.pack(side="left", padx=5)
-        else:
-            self._clamav_setup_btn.pack_forget()
+    def _on_scan_engine_changed(self, engine):
+        choices = self._scan_modes(engine)
+        if not choices:
+            return
+        self.scan_mode.configure(values=list(choices))
+        if self.scan_mode.get() not in choices:
+            self.scan_mode.set(choices[0])
+        self._refresh_clamav_panel()
+
+    def _on_scan_mode_changed(self, _mode):
+        self._refresh_clamav_panel()
+
+    def _refresh_clamav_panel(self):
+        clamav = self.scan_engine.get() == "ClamAV"
+        state = "disabled" if self.scanning else "readonly"
+        self.scan_engine.configure(state=state)
+        self.scan_mode.configure(state=state)
+        busy = self._clamav_job is not None
+        status = (self._clamav_info or {}).get('status')
+        ready = status == 'ready'
+        self.exec_btn.configure(state="normal" if not self.scanning and (not clamav or ready and not busy)
+                                else "disabled")
+        if not clamav:
+            self._clamav_panel.pack_forget()
+            return
+        self._clamav_panel.pack(fill="x", padx=10, pady=(0, 4), after=self.scan_mode.master)
+        self._clamav_status.configure(text=self._clamav_message)
+        self._clamav_custom_btn.configure(state="disabled" if busy or self.scanning else "normal")
+        self._clamav_deploy_btn.pack_forget()
+        self._clamav_cancel_btn.pack_forget()
+        if busy and self._clamav_job[1] != 'discover':
+            self._clamav_cancel_btn.configure(state="disabled" if self._clamav_job[0].is_set() else "normal")
+            self._clamav_cancel_btn.pack(side="left")
+        if not ready and not busy:
+            text = "准备病毒库" if status == 'database_missing' else "一键部署 ClamAV"
+            self._clamav_deploy_btn.configure(text=text, state="disabled" if self.scanning else "normal")
+            self._clamav_deploy_btn.pack(side="left")
 
     def _select_clamav_paths(self):
-        if self.scanning or self._closing:
-            return None
-        previous = self._clamav_paths or (None, None)
+        if self.scanning or self._closing or self._clamav_job is not None:
+            return
+        current = self._clamav_info or clamav_paths(self.config)
         engine_dir = filedialog.askdirectory(
-            parent=self, title="选择 ClamAV 程序文件夹（包含 clamscan.exe）",
-            initialdir=previous[0], mustexist=True)
-        if not engine_dir:
-            return None
+            parent=self, title="选择自定义 ClamAV 程序目录（包含 clamscan.exe）",
+            initialdir=current.get('engine_dir') or None, mustexist=True)
+        if not engine_dir or self._closing:
+            return
         database_dir = filedialog.askdirectory(
-            parent=self, title="选择官方 ClamAV 病毒库文件夹（main 与 daily）",
-            initialdir=previous[1] or engine_dir, mustexist=True)
-        if not database_dir:
-            return None
-        self._clamav_paths = (engine_dir, database_dir)
-        return self._clamav_paths
+            parent=self, title="选择官方 ClamAV 病毒库目录（包含 CVD 与签名）",
+            initialdir=current.get('database_dir') or engine_dir, mustexist=True)
+        if database_dir and not self._closing:
+            self._start_clamav_setup('custom', (engine_dir, database_dir))
+
+    def _deploy_clamav(self):
+        if self.scanning or self._closing or self._clamav_job is not None:
+            return
+        if (self._clamav_info or {}).get('status') != 'ready':
+            self._start_clamav_setup('deploy')
+
+    def _cancel_clamav_setup(self):
+        if self._clamav_job is not None:
+            self._clamav_job[0].set()
+            self._clamav_message = "正在取消 ClamAV 准备…"
+            self._refresh_clamav_panel()
+
+    def _start_clamav_setup(self, operation, paths=None):
+        if self._closing or self.scanning or self._clamav_job is not None:
+            return
+        cancel = threading.Event()
+        self._clamav_job = (cancel, operation)
+        self._clamav_message = "正在准备 ClamAV…" if operation == 'deploy' else "正在验证 ClamAV 和病毒库…"
+        self._refresh_clamav_panel()
+        try:
+            self._start_scan_worker(self._clamav_setup_worker, cancel, operation, paths, self._clamav_info)
+        except (RuntimeError, OSError) as exc:
+            self._clamav_job = None
+            self._clamav_message = f"无法开始准备 ClamAV：{exc}"
+            self._refresh_clamav_panel()
+
+    def _clamav_setup_worker(self, cancel, operation, paths, existing):
+        try:
+            from core.clamav_deploy import deploy_clamav, discover_clamav, validate_clamav
+
+            saved = clamav_paths(load_config(strict=True))
+            if operation == 'custom':
+                result = dict(validate_clamav(*paths, cancel_event=cancel), custom=True)
+            elif operation == 'deploy':
+                # Source runs keep previous offline test assets under the repository's data/.
+                # Packaged apps use their own data directory; either source is verified by the deployer.
+                cache_root = DATA_DIR if getattr(sys, 'frozen', False) else os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
+                result = deploy_clamav(cache_root=cache_root, existing=existing, cancel_event=cancel,
+                                      progress=lambda msg: self._clamav_events.put((cancel, 'progress', msg)))
+            else:
+                result = discover_clamav(saved, cancel_event=cancel)
+            if result['status'] == 'ready' and not cancel.is_set():
+                try:
+                    written = save_clamav_paths(result['engine_dir'], result['database_dir'],
+                                                 custom=result.get('custom', False), expected=saved,
+                                                 cancel_event=cancel)
+                    if not written:
+                        result = dict(result, message="ClamAV 已就绪；另一窗口修改了保存位置，本次可直接扫描。")
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    result = dict(result, message=f"ClamAV 已就绪，但未保存位置：{exc}")
+            elif cancel.is_set() and result['status'] == 'ready':
+                result = dict(status='cancelled', message="已取消保存 ClamAV 位置，重启后可重新识别。")
+        except InterruptedError:
+            result = dict(status='cancelled', message="已取消准备 ClamAV。")
+        except Exception as exc:
+            result = dict(status='failed', message=f"ClamAV 准备失败：{exc}")
+        self._clamav_events.put((cancel, 'done', result))
+
+    def _drain_clamav_events(self):
+        # Worker events are independent of the selected scan and never call Tk.
+        for _ in range(30):
+            try:
+                cancel, kind, data = self._clamav_events.get_nowait()
+            except queue.Empty:
+                break
+            if self._clamav_job is None or self._clamav_job[0] is not cancel:
+                continue
+            if kind == 'progress':
+                if not cancel.is_set():
+                    self._clamav_message = str(data)
+            else:
+                operation = self._clamav_job[1]
+                self._clamav_job = None
+                if (data['status'] == 'ready' or operation == 'discover' or
+                        (data['status'] == 'database_missing' and (self._clamav_info or {}).get('status') != 'ready')):
+                    self._clamav_info = data
+                self._clamav_message = data.get('message', '')
+                if data['status'] != 'ready' and (self._clamav_info or {}).get('status') == 'ready':
+                    self._clamav_message += " 原 ClamAV 位置仍可用。"
+            self._refresh_clamav_panel()
+
+    def _choose_clamav_targets(self):
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("选择自定义扫描范围")
+        dialog.geometry("580x340")
+        dialog.transient(self)
+        ctk.CTkLabel(dialog, text="可以添加多个文件、文件夹或本机盘符。").pack(anchor="w", padx=12, pady=8)
+        entries = tk.Listbox(dialog, selectmode=tk.EXTENDED, exportselection=False)
+        entries.pack(fill="both", expand=True, padx=12)
+        controls = ctk.CTkFrame(dialog)
+        controls.pack(fill="x", padx=10, pady=10)
+        paths = []
+        chosen = []
+
+        def add(items):
+            for item in items:
+                key = os.path.normcase(os.path.normpath(item))
+                if key not in (os.path.normcase(os.path.normpath(path)) for path in paths):
+                    paths.append(item)
+                    entries.insert(tk.END, item)
+            confirm.configure(state="normal" if paths else "disabled")
+
+        def choose_folder():
+            directory = filedialog.askdirectory(parent=dialog, mustexist=True)
+            if directory:
+                add((directory,))
+
+        def remove():
+            for index in reversed(entries.curselection()):
+                paths.pop(index)
+                entries.delete(index)
+            confirm.configure(state="normal" if paths else "disabled")
+
+        def finish():
+            if paths:
+                chosen.extend(paths)
+                dialog.destroy()
+
+        ctk.CTkButton(controls, text="添加文件", width=90,
+                      command=lambda: add(filedialog.askopenfilenames(parent=dialog))).pack(side="left", padx=3)
+        ctk.CTkButton(controls, text="添加文件夹 / 盘", width=130, command=choose_folder).pack(side="left", padx=3)
+        ctk.CTkButton(controls, text="移除选中", width=90, command=remove).pack(side="left", padx=3)
+        ctk.CTkButton(controls, text="取消", width=65, command=dialog.destroy).pack(side="right", padx=3)
+        confirm = ctk.CTkButton(controls, text="开始扫描", width=85, state="disabled", command=finish)
+        confirm.pack(side="right", padx=3)
+        dialog.wait_visibility()
+        dialog.grab_set()
+        self.wait_window(dialog)
+        return tuple(chosen)
 
     def start_scan_thread(self):
         if self.scanning or self._closing:
             messagebox.showinfo("提示", "已有扫描任务正在运行或程序正在关闭")
             return
-        mode = self.scan_mode.get()
+        engine, mode = self.scan_engine.get(), self.scan_mode.get()
+        if mode not in self._scan_modes(engine):
+            messagebox.showinfo("提示", "请选择有效的扫描范围")
+            return
         target = None
         allow_upload = False
         clamav_paths = None
-        if mode in ("单文件查杀", "文件夹查杀"):
-            if not self.config.get('virustotal'):
-                messagebox.showinfo("提示", "请开启virustotal云查杀引擎")
-                return
+        clamav_scope = None
+        if engine == "VirusTotal":
             if not self.config.get('apikey', '').strip():
                 messagebox.showerror("提示", "API Key为空")
                 return
-            target = filedialog.askopenfilename() if mode == "单文件查杀" else filedialog.askdirectory()
+            target = (filedialog.askopenfilename(parent=self) if mode == "单文件"
+                      else filedialog.askdirectory(parent=self, mustexist=True))
             if not target:
                 return
             allow_upload = messagebox.askyesno(
@@ -1698,32 +1940,43 @@ class VirusWiseApp(ctk.CTk):
                 "文件夹模式包含其子目录。文件内容可能与第三方安全研究人员共享，"
                 "请勿上传敏感文件。选择‘否’仍会进行哈希查询。",
                 default="no")
-            scan_func = self.single_file_scan if mode == "单文件查杀" else self.folder_scan
-        elif self._is_clamav_mode(mode):
-            clamav_paths = self._clamav_paths or self._select_clamav_paths()
-            if clamav_paths is None:
+            scan_func = self.single_file_scan if mode == "单文件" else self.folder_scan
+        elif engine == "ClamAV":
+            info = self._clamav_info or {}
+            if info.get('status') != 'ready' or self._clamav_job is not None:
                 return
-            target = (filedialog.askopenfilename(parent=self) if mode == "单文件离线扫描 (ClamAV)"
-                      else filedialog.askdirectory(parent=self, mustexist=True))
-            if not target:
+            clamav_paths = (info['engine_dir'], info['database_dir'])
+            if mode == "全盘":
+                clamav_scope = 'full'
+            elif mode == "自定义":
+                clamav_scope = 'custom'
+                target = self._choose_clamav_targets()
+            else:
+                target = (filedialog.askopenfilename(parent=self) if mode == "单文件"
+                          else filedialog.askdirectory(parent=self, mustexist=True))
+            if clamav_scope != 'full' and not target:
                 return
             scan_func = self._scan_clamav_path
-        elif mode == "全盘查杀 (Defender)":
+        elif engine == "Defender":
             scan_func = self.full_scan
         else:
             messagebox.showinfo("提示", "请选择有效的扫描模式")
+            return
+        if self._closing:
             return
         self._scan_cancel.set()
         self._scan_id += 1
         self._scan_cancel = threading.Event()
         task = MappingProxyType({'scan_id': self._scan_id, 'cancel': self._scan_cancel,
-                                 'allow_network': mode in ('单文件查杀', '文件夹查杀'),
+                                 'allow_network': engine == "VirusTotal",
                                  'allow_upload': bool(allow_upload),
                                  'clamav_paths': clamav_paths,
+                                 'clamav_scope': clamav_scope,
                                  'config': MappingProxyType(dict(self.config))})
         self.prepare_scan_ui()
         self.scanning = True
-        self.exec_btn.configure(state="disabled")
+        self._refresh_clamav_panel()
+        self._set_progress(None, "正在准备扫描")
         self.cancel_btn.configure(state="normal")
         try:
             self._start_scan_worker(self._safe_scan, scan_func, target, task)
@@ -1735,7 +1988,7 @@ class VirusWiseApp(ctk.CTk):
         if self.scanning:
             self._scan_cancel.set()
             self.cancel_btn.configure(state="disabled")
-            self._set_progress(0, "正在取消；等待当前扫描操作停止")
+            self._set_progress(self._progress_value, "正在取消…")
 
     # 说明：下面名为 safe scan 的函数负责实现本模块中的一项具体功能。
     def _safe_scan(self, scan_func, target, task):
@@ -1743,25 +1996,68 @@ class VirusWiseApp(ctk.CTk):
             outcome = scan_func(target, task)
         except Exception as exc:
             outcome = {'results': [], 'status': 'failed', 'message': f"扫描失败: {exc}"}
-        if task['cancel'].is_set():
-            message = outcome.get('message', '')
-            outcome = dict(outcome, status='cancelled', message=(message + " 扫描已取消；保留已取得结果，未检查部分不代表安全").strip())
+        if task['cancel'].is_set() and outcome['status'] != 'cancelled':
+            outcome = dict(outcome, status='cancelled', message="已取消 · 保留已扫描结果")
         self._post_scan_event(task['scan_id'], "done", outcome)
 
     # 说明：下面名为 finish scan 的函数负责实现本模块中的一项具体功能。
     def _finish_scan(self, outcome):
         self.scanning = False
-        self.exec_btn.configure(state="normal")
+        if outcome.get('engine') == 'clamav' and outcome['status'] == 'unavailable':
+            self._clamav_info = None
+            self._start_clamav_setup('discover')
+        self._refresh_clamav_panel()
         self.cancel_btn.configure(state="disabled")
         self.scan_results = outcome['results']
         self.danger_files = [f for f in self.scan_results
-                             if f['verdict'] not in ('not_flagged', 'whitelisted')]
+                             if f['verdict'] not in ('not_flagged', 'whitelisted')
+                             and (f.get('engine') != 'ClamAV' or f['verdict'] == 'malicious')]
+        self._clamav_details = outcome.get('clamav') if outcome.get('engine') == 'clamav' else None
+        if self._clamav_details:
+            self._scan_details_btn.pack(side="left", padx=5)
         unresolved = sum(f['status'] != 'completed' for f in self.scan_results)
         malicious = sum(f['verdict'] == 'malicious' for f in self.scan_results)
-        message = outcome.get('message') or f"任务结束：危险 {malicious} 项，未判定/失败 {unresolved} 项（不代表其余文件绝对安全）"
+        message = outcome.get('message') or f"命中 {malicious} 项 · 未判定或失败 {unresolved} 项"
         self.scan_log_box.insert("end", message + "\n")
-        self._set_progress(100 if outcome['status'] == 'completed' else 0, message)
+        self._set_progress(100 if outcome['status'] == 'completed' else self._progress_value, "")
         self.refresh_list()
+
+    def _show_scan_details(self):
+        details = self._clamav_details
+        if not details or self._closing:
+            return
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("ClamAV 扫描详情")
+        dialog.geometry("610x380")
+        dialog.transient(self)
+        box = ctk.CTkTextbox(dialog, wrap="word")
+        box.pack(fill="both", expand=True, padx=10, pady=10)
+        box.insert("end", self._format_clamav_details(details))
+        box.configure(state="disabled")
+
+    @staticmethod
+    def _format_clamav_details(details):
+        reasons = {"not_fixed_volume": "不是本机固定盘", "unsupported_volume_mount": "没有独立盘符",
+                   "volume_enumeration_error": "无法枚举卷", "engine_unreadable": "引擎无法读取",
+                   "unfinished_batch": "批次未完成", "not_accessible": "无法读取", "target_unreadable": "无法读取目标",
+                   "unsafe_path": "路径不受支持", "unreadable_or_unsafe_entry": "无法读取或链接路径",
+                   "encrypted": "加密内容", "archive_limit": "归档超限", "broken_content": "文件损坏",
+                   "file_size_limit": "文件超限", "too_small_to_scan": "文件太小",
+                   "directory_limit": "目录层级超限", "target_changed": "扫描期间文件变化",
+                   "incomplete_coverage": "该批扫描未完成"}
+        def counts(stats):
+            scanned = stats.get('confirmed_files', stats.get('scanned', stats.get('scanned_files'))) or 0
+            hits = stats.get('hit_files', stats.get('hits', stats.get('infected_files'))) or 0
+            skipped = stats.get('skipped_files', stats.get('skipped')) or 0
+            return f"已扫 {scanned:,} · 命中 {hits:,} · 跳过 {skipped:,}"
+        lines = [counts(details.get('statistics') or {})]
+        for name, stats in (details.get('volumes') or {}).items():
+            lines.append(f"{name}  {counts(stats)}")
+        skipped = details.get('skip_counts') or {}
+        if skipped:
+            lines.append("\n跳过原因")
+            lines.extend(f"{reasons.get(reason, reason)}：{count:,}" for reason, count in skipped.items())
+        return "\n".join(lines)
 
     # 说明：下面名为 scan result 的函数负责实现本模块中的一项具体功能。
     @staticmethod
@@ -1807,11 +2103,17 @@ class VirusWiseApp(ctk.CTk):
 
         scan_id = task['scan_id']
         engine_dir, database_dir = task['clamav_paths']
-        self._post_scan_event(scan_id, "progress", (0, "ClamAV 离线扫描中，正在读取病毒库及目标"))
+        scope = task.get('clamav_scope')
+        self._post_scan_event(scan_id, "progress", (None, "正在准备 ClamAV 扫描"), task['cancel'])
+
+        def on_event(event):
+            if event.get('type') == 'progress':
+                self._post_scan_event(scan_id, "clamav_progress", event, task['cancel'])
+
         outcome = scan_path(
             target, 'clamav', clamav_engine_dir=engine_dir, clamav_database_dir=database_dir,
-            cancel_event=task['cancel'], timeout=task.get('timeout', 7200),
-            logger=lambda msg: self._post_scan_event(scan_id, "log", msg, task['cancel']))
+            clamav_scope=scope, cancel_event=task['cancel'],
+            timeout=task.get('timeout', 43200 if scope in ('full', 'custom') else 7200), on_event=on_event)
         outcome['scan_id'] = scan_id
         for item in outcome['results']:
             item['scan_id'] = scan_id
@@ -1894,9 +2196,12 @@ class VirusWiseApp(ctk.CTk):
         if recording_cancel is not None:
             recording_cancel.set()
         self._shutdown_during_scan = self.scanning
+        if self._clamav_job is not None:
+            self._clamav_job[0].set()
         self._scan_cancel.set()
         self._signature_cancel.set()
         self._cancel_render()
+        self._set_progress(self._progress_value, "")
         self.exec_btn.configure(state="disabled")
         self.cancel_btn.configure(state="disabled")
         self.proc_btn.configure(state="disabled")
@@ -1919,17 +2224,17 @@ class VirusWiseApp(ctk.CTk):
     def _wait_for_scan_workers(self, deadline):
         alive = [worker for worker in self._scan_workers if worker.is_alive()]
         if alive and time.monotonic() < deadline:
-            self._set_progress(0, "正在关闭，等待扫描工作线程退出...")
+            self._set_progress(self._progress_value, "正在取消后台扫描…")
             self.after(50, lambda: self._wait_for_scan_workers(deadline))
             return
 
         if alive or self._shutdown_during_scan:
             messagebox.showwarning(
                 "关闭时的扫描状态",
-                "已请求取消扫描，但关闭窗口不代表所有请求或处置都已完成。"
-                "若使用了Defender，结束MpCmdRun客户端也不代表服务扫描停止，"
-                "请到Windows安全中心确认检测与处置状态。"
-                + (" 仍有后台请求尚未返回。" if alive else ""))
+                "已请求取消扫描。"
+                + (" 后台任务尚未退出。" if alive else "")
+                + (" Defender 扫描状态请在 Windows 安全中心查看。"
+                   if self.scan_engine.get() == "Defender" else ""))
         if getattr(sys, 'app', None) is self:
             sys.app = None
         super().destroy()

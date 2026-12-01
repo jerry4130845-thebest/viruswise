@@ -1,6 +1,8 @@
 # 文件作用：config：属于工具模块，提供本文件相关的功能。
 import math
+import ntpath
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -10,7 +12,8 @@ from contextlib import contextmanager
 _config_lock = threading.RLock()
 _RECORDING_KEYS = ('last_whitelist_recorded_at', 'last_whitelist_snapshot_id')
 UPDATE_CHECK_INTERVAL = 24 * 60 * 60
-_PROTECTED_METADATA_KEYS = _RECORDING_KEYS + ('last_update_check_at',)
+_CLAMAV_PATH_KEYS = ('clamav_engine_dir', 'clamav_database_dir', 'clamav_custom_paths')
+_PROTECTED_METADATA_KEYS = _RECORDING_KEYS + ('last_update_check_at',) + _CLAMAV_PATH_KEYS
 _DEFAULTS = {
     'apikey': '', 'sensitive': False, 'auto_process': False, 'virustotal': True,
     'windows_defender': False, 'windows_defender_offline_only': True,
@@ -21,6 +24,7 @@ _DEFAULTS = {
     'autoruns_prompted': False, 'theme': 'default',
     'last_whitelist_recorded_at': None, 'last_whitelist_snapshot_id': '',
     'last_update_check_at': None,
+    'clamav_engine_dir': '', 'clamav_database_dir': '', 'clamav_custom_paths': False,
 }
 
 
@@ -173,6 +177,41 @@ def save_config(config, *, path=None, strict=False):
             raise
         print(f'Configuration save failed: {exc}')
         return False
+
+
+def clamav_paths(config):
+    """Extract the scanner selection without copying any other settings."""
+    return dict(engine_dir=config.get('clamav_engine_dir', ''),
+                database_dir=config.get('clamav_database_dir', ''),
+                custom=config.get('clamav_custom_paths', False) is True)
+
+
+def save_clamav_paths(engine_dir, database_dir, *, custom=False, expected=None,
+                      path=None, cancel_event=None):
+    """Commit a validated result only if no other instance changed the selection."""
+    values = (engine_dir, database_dir)
+    if type(custom) is not bool or any(
+        not isinstance(value, str) or not re.fullmatch(r'[A-Za-z]:', ntpath.splitdrive(value)[0])
+        or not value[2:3] in ('\\', '/') or any(ord(ch) < 32 for ch in value) for value in values
+    ):
+        raise ValueError('ClamAV locations must be absolute local Windows paths')
+    path = path or config_path()
+
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError('ClamAV configuration cancelled')
+
+    with _write_lock(path):
+        check_cancel()
+        config = _read_config(path, True)
+        current = clamav_paths(config)
+        if current == dict(engine_dir=engine_dir, database_dir=database_dir, custom=custom):
+            return True
+        if expected is not None and expected != current:
+            return False
+        config.update(zip(_CLAMAV_PATH_KEYS, (*values, custom)))
+        _atomic_save(config, path, before_replace=check_cancel)
+        return True
 
 
 # 说明：下面名为 commit whitelist recording 的函数负责实现本模块中的一项具体功能。
