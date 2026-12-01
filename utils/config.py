@@ -16,8 +16,7 @@ _CLAMAV_PATH_KEYS = ('clamav_engine_dir', 'clamav_database_dir', 'clamav_custom_
 _PROTECTED_METADATA_KEYS = _RECORDING_KEYS + ('last_update_check_at',) + _CLAMAV_PATH_KEYS
 _DEFAULTS = {
     'apikey': '', 'sensitive': False, 'auto_process': False, 'virustotal': True,
-    'windows_defender': False, 'windows_defender_offline_only': True,
-    'windows_defender_force': False, 'ad_enabled': False,
+    'ad_enabled': False,
     'delete_protection': True, 'batch_delete_threshold': 5,
     'modify_protection': True, 'monitor_dirs': [], 'wl_by_name': False,
     'wl_by_hash': True, 'ad_warned_on_enable': False,

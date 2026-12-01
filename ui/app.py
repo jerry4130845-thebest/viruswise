@@ -1,5 +1,5 @@
 # 文件作用：app：属于界面模块，提供本文件相关的功能。
-import os, sys, time, threading, queue, hashlib, random, ctypes, subprocess, zipfile
+import os, sys, time, threading, queue, hashlib, random, ctypes, zipfile
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -25,11 +25,9 @@ from utils.hash import get_file_hash
 from utils.quarantine import quarantine
 from utils.risk import get_risk_level, SYSTEM_PROCESSES
 from utils.signature import check_digital_signature
-from utils.network import is_offline
 from utils.fake_log import is_fake_log
 from utils.logging import main_log, scan_log, update_progress
 from core.notifier import notifier
-from core.defender import DefenderScanner
 from core.scoring import ProcessAnalyzer, ProcessScoreTracker
 from core.active_defense import ActiveDefense
 from ui.theme import THEME_PRESETS, apply_startup_theme
@@ -179,12 +177,10 @@ class VirusWiseApp(ctk.CTk):
         self.alert_cooldown = {}
         self._rick_cleanup_done = False
         self._rick_popups = []
-        self.defender = None
         admod.ACTIVE_DEFENSE_ENABLED = self.config['ad_enabled']
         admod.MONITOR_DIRS = self.config['monitor_dirs'].copy()
 
         self._build_ui()
-        self._init_defender_check()
         self._start_timers()
         self._start_clamav_setup("discover")
         self._update_timer = self.after(1500, self._auto_check_updates)
@@ -573,7 +569,7 @@ class VirusWiseApp(ctk.CTk):
         mode_frame.pack(fill="x", padx=10, pady=5)
         self.scan_engine = ctk.CTkComboBox(
             mode_frame, width=170, state="readonly",
-            values=["ClamAV", "VirusTotal", "Defender"], command=self._on_scan_engine_changed)
+            values=["ClamAV", "VirusTotal"], command=self._on_scan_engine_changed)
         self.scan_engine.pack(side="left", padx=5)
         self.scan_engine.set("ClamAV")
         self.scan_mode = ctk.CTkComboBox(
@@ -658,23 +654,6 @@ class VirusWiseApp(ctk.CTk):
         self.api_show_hide_btn = ctk.CTkButton(api_frame, text="显示", width=60, command=self.toggle_api_visibility)
         self.api_show_hide_btn.pack(side="left", padx=5)
         ctk.CTkButton(api_frame, text="保存API", width=60, command=self.save_api_key).pack(side="left", padx=5)
-
-        wd_frame = ctk.CTkFrame(engine_frame)
-        wd_frame.pack(fill="x", pady=5)
-        self.wd_var = ctk.CTkCheckBox(wd_frame, text="Windows Defender本地全盘查杀")
-        self.wd_var.pack(side="left", padx=5)
-        if self.config.get('windows_defender'): self.wd_var.select()
-        self.wd_offline_var = ctk.CTkCheckBox(wd_frame, text="只在离线时使用")
-        self.wd_force_var = ctk.CTkCheckBox(wd_frame, text="强制使用(即使有第三方杀软)")
-        self.wd_force_var.pack(side="left", padx=5)
-        if self.config.get('windows_defender_force'): 
-            self.wd_force_var.select()
-        if self.config.get('windows_defender_offline_only'): self.wd_offline_var.select()
-        self.wd_status = ctk.CTkLabel(wd_frame, text="检查中...")
-        self.wd_status.pack(side="left", padx=10)
-        self.after(500, self.check_defender)
-
-        ctk.CTkButton(engine_frame, text="保存引擎设置", command=self.save_engine).pack(pady=10)
 
         ad_frame = ctk.CTkFrame(frame)
         ad_frame.pack(fill="x", padx=10, pady=5)
@@ -947,15 +926,6 @@ class VirusWiseApp(ctk.CTk):
         else:
             self.api_key_var.configure(show="*")
             self.api_show_hide_btn.configure(text="显示")
-
-    # 说明：下面名为 save engine 的函数负责实现本模块中的一项具体功能。
-    def save_engine(self):
-        self.config['windows_defender'] = self.wd_var.get()
-        self.config['windows_defender_offline_only'] = self.wd_offline_var.get()
-        self.config['windows_defender_force'] = self.wd_force_var.get()
-        save_config(self.config)
-        main_log("引擎设置已保存")
-        messagebox.showinfo("成功", "引擎设置已保存")
 
     # 说明：下面名为 add dir 的函数负责实现本模块中的一项具体功能。
     def add_dir(self):
@@ -1433,7 +1403,9 @@ class VirusWiseApp(ctk.CTk):
         total = event.get('total')
         drive = os.path.splitdrive(event.get('current') or '')[0]
         stage = event.get('stage')
-        if stage == 'inventory':
+        if stage == 'preflight':
+            text = '正在检查扫描范围内的压缩包'
+        elif stage == 'inventory':
             text = '正在统计文件' if not scanned else '正在寻找下一批文件'
         elif stage == 'loading':
             text = '正在加载病毒库'
@@ -1457,37 +1429,6 @@ class VirusWiseApp(ctk.CTk):
                 duration = f"{math.ceil(remaining / 60)} 分钟" if remaining >= 60 else f"{remaining} 秒"
                 label += f" · 预计剩余 {duration}"
         self._set_progress(pct, label)
-
-    # 说明：下面名为 init defender check 的函数负责实现本模块中的一项具体功能。
-    def _init_defender_check(self):
-        # 说明：下面名为 init check 的函数负责实现本模块中的一项具体功能。
-        def init_check():
-            try:
-                offline_only = self.config.get('windows_defender_offline_only', True)
-                self.defender = DefenderScanner(offline_only=offline_only)
-                if self.defender.available:
-                    main_log("✅ Windows Defender已初始化并可用")
-                else:
-                    main_log("⚠️ Windows Defender不可用或未启用")
-            except Exception as e:
-                main_log(f"初始化Defender检测失败: {e}")
-        threading.Thread(target=init_check, daemon=True).start()
-
-    # 说明：下面名为 check defender 的函数负责实现本模块中的一项具体功能。
-    def check_defender(self):
-        # 说明：下面名为 check 的函数负责实现本模块中的一项具体功能。
-        def check():
-            try:
-                r = subprocess.run(['powershell', 'Get-MpComputerStatus | Select AntivirusEnabled'],
-                                capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-                status = "✔️可用" if "True" in r.stdout else "❌不可用"
-            except: 
-                status = "❌不可用"
-            try:
-                self.after(0, lambda: self.wd_status.configure(text=status))
-            except RuntimeError:
-                pass
-        threading.Thread(target=check, daemon=True).start()
 
     # 说明：下面名为 delayed start active defense 的函数负责实现本模块中的一项具体功能。
     def _delayed_start_active_defense(self):
@@ -1545,6 +1486,10 @@ class VirusWiseApp(ctk.CTk):
             elif kind == "clamav_progress":
                 if not self._scan_cancel.is_set():
                     self._show_clamav_progress(payload)
+            elif kind == "clamav_archive_confirm":
+                self._confirm_clamav_archives(payload)
+                if self._closing:
+                    return
             elif kind == "done":
                 self._finish_scan(payload)
             elif kind == "signatures":
@@ -1724,8 +1669,7 @@ class VirusWiseApp(ctk.CTk):
     @staticmethod
     def _scan_modes(engine):
         return {"ClamAV": ("单文件", "文件夹", "自定义", "全盘"),
-                "VirusTotal": ("单文件", "文件夹"),
-                "Defender": ("全盘",)}.get(engine, ())
+                "VirusTotal": ("单文件", "文件夹")}.get(engine, ())
 
     def _on_scan_engine_changed(self, engine):
         choices = self._scan_modes(engine)
@@ -1957,8 +1901,6 @@ class VirusWiseApp(ctk.CTk):
             if clamav_scope != 'full' and not target:
                 return
             scan_func = self._scan_clamav_path
-        elif engine == "Defender":
-            scan_func = self.full_scan
         else:
             messagebox.showinfo("提示", "请选择有效的扫描模式")
             return
@@ -2042,7 +1984,9 @@ class VirusWiseApp(ctk.CTk):
                    "unfinished_batch": "批次未完成", "not_accessible": "无法读取", "target_unreadable": "无法读取目标",
                    "unsafe_path": "路径不受支持", "unreadable_or_unsafe_entry": "无法读取或链接路径",
                    "encrypted": "加密内容", "archive_limit": "归档超限", "broken_content": "文件损坏",
-                   "file_size_limit": "文件超限", "too_small_to_scan": "文件太小",
+                   "archive_declined": "未授权扫描压缩包", "archive_setup_error": "无法创建压缩包临时目录",
+                   "archive_authorization_error": "压缩包确认失败", "archive_cleanup_error": "解包临时目录未能清理",
+                   "file_size_limit": "超过 1 GiB", "too_small_to_scan": "文件太小",
                    "directory_limit": "目录层级超限", "target_changed": "扫描期间文件变化",
                    "incomplete_coverage": "该批扫描未完成"}
         def counts(stats):
@@ -2057,6 +2001,9 @@ class VirusWiseApp(ctk.CTk):
         if skipped:
             lines.append("\n跳过原因")
             lines.extend(f"{reasons.get(reason, reason)}：{count:,}" for reason, count in skipped.items())
+        for issue in ('archive_setup_error', 'archive_authorization_error', 'archive_cleanup_error'):
+            if issue in (details.get('issues') or ()) and issue not in skipped:
+                lines.append(reasons[issue])
         return "\n".join(lines)
 
     # 说明：下面名为 scan result 的函数负责实现本模块中的一项具体功能。
@@ -2098,6 +2045,25 @@ class VirusWiseApp(ctk.CTk):
             item['scan_id'] = task['scan_id']
         return outcome
 
+    def _confirm_clamav_archives(self, request):
+        try:
+            if not self._closing and not request['cancel'].is_set():
+                request['allowed'] = messagebox.askyesno(
+                    "确认压缩包扫描",
+                    "有压缩包，扫描可能较慢。\n\n是否检查压缩包内容？选择「否」会跳过压缩包，继续扫描其他文件。",
+                    parent=self, default="no") is True
+        finally:
+            request['answered'].set()
+
+    def _request_clamav_archive_consent(self, scan_id, cancel):
+        # The scanner runs on a worker; only the Tk thread may show a dialog.
+        request = {'answered': threading.Event(), 'allowed': False, 'cancel': cancel}
+        self._post_scan_event(scan_id, "clamav_archive_confirm", request, cancel)
+        while not self._closing and not cancel.is_set() and scan_id == self._scan_id:
+            if request['answered'].wait(0.1):
+                return request['allowed'] and not cancel.is_set() and not self._closing
+        return False
+
     def _scan_clamav_path(self, target, task):
         from core.scanning import scan_path
 
@@ -2112,8 +2078,9 @@ class VirusWiseApp(ctk.CTk):
 
         outcome = scan_path(
             target, 'clamav', clamav_engine_dir=engine_dir, clamav_database_dir=database_dir,
-            clamav_scope=scope, cancel_event=task['cancel'],
-            timeout=task.get('timeout', 43200 if scope in ('full', 'custom') else 7200), on_event=on_event)
+            clamav_scope=scope, cancel_event=task['cancel'], on_event=on_event,
+            timeout=task.get('timeout', 43200 if scope in ('full', 'custom') else 7200),
+            authorize_archives=lambda: self._request_clamav_archive_consent(scan_id, task['cancel']))
         outcome['scan_id'] = scan_id
         for item in outcome['results']:
             item['scan_id'] = scan_id
@@ -2124,29 +2091,6 @@ class VirusWiseApp(ctk.CTk):
         if not os.path.isfile(target):
             return {'results': [], 'status': 'failed', 'message': '目标不是有效文件'}
         return self._scan_vt_path(target, task, 20)
-
-    # 说明：下面名为 full scan 的函数负责实现本模块中的一项具体功能。
-    def full_scan(self, target, task):
-        scan_id = task['scan_id']
-        self._post_scan_event(scan_id, "progress", (10, "Defender全盘扫描中，请耐心等待"))
-        defender = DefenderScanner(
-            offline_only=task['config'].get('windows_defender_offline_only', True),
-            force_use=task['config'].get('windows_defender_force', False),
-            logger=lambda msg: self._post_scan_event(scan_id, "log", msg))
-        report = defender.full_scan(cancel_event=task['cancel'])
-        items = []
-        for threat in report['threats']:
-            item = self._scan_result(task, threat.get('path'), report['status'], 'unknown', 'Defender')
-            item.update(type=threat.get('name', 'Defender记录'), can_quarantine=False,
-                        remediation_state=threat.get('remediation_state', report['remediation_state']))
-            items.append(item)
-        message = report.get('message') or report.get('error') or '请到Windows安全中心确认扫描及处置结果'
-        if not items:
-            item = self._scan_result(task, None, report['status'], 'unknown', 'Defender')
-            item.update(type=message, error=report.get('error') or '',
-                        remediation_state=report['remediation_state'])
-            items.append(item)
-        return {'results': items, 'status': report['status'], 'message': message}
 
     # 说明：下面名为 folder scan 的函数负责实现本模块中的一项具体功能。
     def folder_scan(self, target, task):
@@ -2232,9 +2176,7 @@ class VirusWiseApp(ctk.CTk):
             messagebox.showwarning(
                 "关闭时的扫描状态",
                 "已请求取消扫描。"
-                + (" 后台任务尚未退出。" if alive else "")
-                + (" Defender 扫描状态请在 Windows 安全中心查看。"
-                   if self.scan_engine.get() == "Defender" else ""))
+                + (" 后台任务尚未退出。" if alive else ""))
         if getattr(sys, 'app', None) is self:
             sys.app = None
         super().destroy()

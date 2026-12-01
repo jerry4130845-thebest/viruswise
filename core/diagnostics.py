@@ -26,7 +26,7 @@ def capabilities():
         "implementation_phase": 2,
         "commands": ["capabilities", "doctor", "scan", "defense"],
         "output_formats": ["json", "jsonl"], "jsonl_events": ["result"],
-        "scan_engines": ["defender", "virustotal"], "test_modes": [],
+        "scan_engines": ["virustotal"], "test_modes": [],
         "defense_actions": ["status", "start", "stop"],
         "defense_readiness_acknowledgement": False,
         "service_start_requires_snapshot": True, "directory_monitoring_supported": False,
@@ -34,7 +34,6 @@ def capabilities():
         "side_effects": {
             "capabilities": "none", "doctor": "none", "defense status": "read-only local service query",
             "scan virustotal": "explicit --allow-network; full-file upload separately requires --allow-upload",
-            "scan defender": "explicit --allow-system-effects; Defender may remediate and use its own network policy",
             "defense start/stop": "explicit --allow-system-effects; start may record/save whitelist and timestamp",
         },
         "invocation": "python cli.py (independent process)",
@@ -52,12 +51,10 @@ def capabilities():
         "limitations": [
             "No test execution, cleanup, service installation, elevation, or running-GUI communication.",
             "Operation budgets are not hard deadlines for blocked filesystem, hashing, SCM, or HTTP I/O.",
-            "Stopping a Defender client does not prove the system service stopped scanning or remediation.",
             "SCM RUNNING alone does not confirm the whitelist loaded or protection effectiveness.",
             "Dependency discovery does not prove importability or runtime health.",
             "Doctor inspects verified-local Windows search directories only; archives and custom loaders are skipped.",
             "Doctor does not read configuration/credentials, access network, or verify protection state.",
-            "Defender executable presence does not prove service readiness.",
         ],
         "exit_codes": {
             "0": "command completed; inspect evidence, not a safety or protection certificate",
@@ -159,28 +156,6 @@ def _permissions():
     }
 
 
-# 说明：下面名为 defender 的函数负责实现本模块中的一项具体功能。
-def _defender():
-    if os.name != "nt":
-        return {"status": "unsupported", "reason_code": "WINDOWS_ONLY"}
-
-    program_files = os.environ.get("ProgramFiles", "C:/Program Files")
-    if not os.path.isabs(program_files):
-        return {"status": "unchecked", "reason_code": "INVALID_PROGRAM_FILES"}
-    path = os.path.join(program_files, "Windows Defender", "MpCmdRun.exe")
-    kind = _local_kind(path)
-    if kind == "unchecked":
-        return {"status": "unchecked", "reason_code": "LOCAL_PATH_NOT_VERIFIED"}
-    present = kind == "file"
-    return {
-        "status": "present" if present else "unavailable",
-        "location_scope": "existing_scanner_path_only",
-        "runtime_status": "unchecked",
-        "service_status": "unchecked",
-        "scan_started": False,
-    }
-
-
 # 说明：下面名为 doctor 的函数负责实现本模块中的一项具体功能。
 def doctor():
     """Perform local observations only; missing optional modules are findings."""
@@ -201,7 +176,6 @@ def doctor():
         "permissions": _permissions(),
         "dependencies": dependencies,
         "engines": {
-            "defender": _defender(),
             "virustotal": {
                 "status": "unchecked", "reason_code": "NETWORK_AND_CONFIG_NOT_READ",
             },

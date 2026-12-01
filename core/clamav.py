@@ -26,7 +26,13 @@ _MAX_BATCHES = 65536
 _DEDUP_FILES = 65536
 _SKIP_EXAMPLES = 32
 _MAX_DIR_DEPTH = 128
-_MAX_FILE = 64 * 1024 * 1024
+_MIB = 1024 * 1024
+_MAX_FILE = 1024 * _MIB
+_NORMAL_SCAN_MIB = 1024
+_ARCHIVE_SCAN_MIB = 1536  # initial ClamAV aggregate scan limit per archive, not a disk quota
+_MAX_BATCH_BYTES = 4 * _MAX_FILE
+_BATCH_BYTES_FLOOR = 64 * _MIB
+_BATCH_FILES_FLOOR = 128
 _MAX_OUTPUT = 2 * 1024 * 1024
 _MAX_PROCESS_MEMORY = 2 * 1024 * 1024 * 1024
 _MAX_THREATS = 256
@@ -53,6 +59,8 @@ _MESSAGES = {
     "empty_target": "没有可扫描的文件",
     "batch_limit": "扫描批次超限",
     "target_changed": "扫描目标发生变化",
+    "archive_cleanup_error": "无法清理本次扫描的临时解包目录",
+    "archive_setup_error": "无法安全建立临时解包目录",
 }
 
 
@@ -116,6 +124,7 @@ class _Windows:
             c.WinDLL(name, use_last_error=True, winmode=0x800)
             for name in ("kernel32.dll", "advapi32.dll", "shell32.dll", "ole32.dll")
         )
+        self.nt = c.WinDLL("ntdll.dll", winmode=0x800)
         H, D, B, P, S, U = w.HANDLE, w.DWORD, w.BOOL, c.c_void_p, w.LPCWSTR, c.c_size_t
         # GetFileInformationByHandle and CreateProcessW use structures below.
         for dll, entries in (
@@ -135,6 +144,8 @@ class _Windows:
                 ("GetSystemWindowsDirectoryW", D, (w.LPWSTR, D)),
                 ("GetNativeSystemInfo", None, (P,)), ("LocalFree", P, (P,)),
                 ("CreateDirectoryW", B, (S, P)),
+                ("GlobalMemoryStatusEx", B, (P,)),
+                ("SetFileInformationByHandle", B, (H, c.c_int, P, D)),
                 ("CreateJobObjectW", H, (P, S)), ("SetInformationJobObject", B, (H, D, P, D)),
                 ("AssignProcessToJobObject", B, (H, H)), ("TerminateProcess", B, (H, D)),
                 ("ResumeThread", D, (H,)), ("WaitForSingleObject", D, (H, D)),
@@ -150,6 +161,10 @@ class _Windows:
                 ("GetSecurityInfo", D, (H, D, D, P, P, P, P, P)),
                 ("ConvertSidToStringSidW", B, (P, P)), ("GetAce", B, (P, D, P)),
                 ("ConvertStringSecurityDescriptorToSecurityDescriptorW", B, (S, D, P, P)),
+            )),
+            (self.nt, (
+                ("NtCreateFile", c.c_long, (P, D, P, P, P, D, D, D, D, P, D)),
+                ("RtlNtStatusToDosError", D, (c.c_long,)),
             )),
             (self.shell, (("SHGetKnownFolderPath", c.c_long, (P, D, H, P)),)),
             (self.ole, (("CoTaskMemFree", None, (P,)),)),
@@ -178,12 +193,29 @@ class _Windows:
         self.kernel.GetNativeSystemInfo(info)
         return struct.calcsize("P") == 8 and struct.unpack_from("<H", info)[0] == 9
 
+    def available_memory(self):
+        c = self.c
+        class MemoryStatus(c.Structure):
+            _fields_ = [("length", self.w.DWORD), ("load", self.w.DWORD),
+                        ("total_phys", c.c_ulonglong), ("avail_phys", c.c_ulonglong),
+                        ("total_page", c.c_ulonglong), ("avail_page", c.c_ulonglong),
+                        ("total_virtual", c.c_ulonglong), ("avail_virtual", c.c_ulonglong),
+                        ("avail_extended", c.c_ulonglong)]
+        status = MemoryStatus()
+        status.length = c.sizeof(status)
+        if self.kernel.GlobalMemoryStatusEx(c.byref(status)):
+            return min(status.avail_phys, status.avail_page)
+        return 0  # use conservative batches, not reduced file coverage
+
     def program_files(self):
+        return self.known_folder("6d809377-6af0-444b-8957-a3773f02200e")
+
+    def known_folder(self, folder_id):
         p = self.c.c_void_p()
-        folder = self.c.create_string_buffer(uuid.UUID("6d809377-6af0-444b-8957-a3773f02200e").bytes_le)
+        folder = self.c.create_string_buffer(uuid.UUID(folder_id).bytes_le)
         try:
             if self.shell.SHGetKnownFolderPath(folder, 0x4000, None, self.c.byref(p)) != 0 or not p:
-                raise OSError("Cannot locate native Program Files")
+                raise OSError("Cannot resolve Windows known folder")
             return _path(self.c.wstring_at(p))
         finally:
             self.ole.CoTaskMemFree(p)
@@ -262,6 +294,14 @@ class _Windows:
         info = self.FileInfo()
         self.require(self.kernel.GetFileInformationByHandle(handle, self.c.byref(info)))
         return info
+
+    def read_prefix(self, handle):
+        # Fresh synchronous handles have offset zero; no path reopen or decoder.
+        c = self.c
+        buf = c.create_string_buffer(512)
+        n = self.w.DWORD()
+        self.require(self.kernel.ReadFile(handle, buf, len(buf), c.byref(n), None))
+        return buf.raw[:n.value]
 
     def lock(self, path, volume, stack, *, trusted=False, directory=None, data=True,
              publish_parent=False):
@@ -366,7 +406,106 @@ class _Windows:
             # Python 3.8+ rmtree on Windows does not descend into junctions.
             shutil.rmtree(path)
 
-    def run(self, exe, args, cwd, deadline, cancel_event, *, on_output=None):
+    @contextmanager
+    def _scratch_entry(self, parent, name, *, descriptor=None):
+        """Atomically create the root or pin one child relative to its parent."""
+        c, w = self.c, self.w
+
+        class UnicodeName(c.Structure):
+            _fields_ = [("length", w.USHORT), ("capacity", w.USHORT), ("buffer", c.c_void_p)]
+
+        class Attributes(c.Structure):
+            _fields_ = [("length", w.ULONG), ("root", w.HANDLE), ("name", c.c_void_p),
+                        ("attributes", w.ULONG), ("descriptor", c.c_void_p), ("qos", c.c_void_p)]
+
+        # Never pass a path, only a single component from our UUID or NTFS.
+        if not name or name in (".", "..") or any(i in name for i in ("\\", "/", ":", "\0")):
+            raise ValueError("invalid scratch entry")
+        encoded = name.encode("utf-16-le", "surrogatepass")
+        raw = c.create_string_buffer(encoded + b"\0\0")
+        un = UnicodeName(len(encoded), len(encoded) + 2, c.addressof(raw))
+        obj = Attributes(c.sizeof(Attributes), parent, c.addressof(un), 0, descriptor, None)
+        io = (c.c_void_p * 2)()
+        handle = w.HANDLE()
+        create = descriptor is not None
+        # LIST_DIRECTORY on the created root, READ_ATTRIBUTES, READ_CONTROL,
+        # SYNCHRONIZE, DELETE; no FILE_SHARE_DELETE or FILE_SHARE_WRITE.
+        # FILE_OPEN_REPARSE_POINT + FILE_SYNCHRONOUS_IO_NONALERT.
+        status = self.nt.NtCreateFile(c.byref(handle), 0x130080 | int(create), c.byref(obj),
+                                      io, None, 0, 1, 2 if create else 1,
+                                      0x200020 | int(create), None, 0)
+        if status < 0:
+            raise c.WinError(self.nt.RtlNtStatusToDosError(status))
+        try:
+            yield handle.value
+        finally:
+            self.kernel.CloseHandle(handle)
+
+    def _erase_scratch(self, handle, guid_path):
+        # Read attributes from the pinned object. Never descend through any
+        # reparse tag, chmod extracted files, or reopen objects to delete them.
+        attrs = self.info(handle).attributes
+        if attrs & 0x410 == 0x10:
+            # Close the enumeration before removing its directory. Use the
+            # volume GUID path (not a potentially rebound DOS drive letter).
+            with os.scandir(guid_path) as entries:
+                for entry in entries:
+                    with self._scratch_entry(handle, entry.name) as child:
+                        self._erase_scratch(child, ntpath.join(guid_path, entry.name))
+        flags = self.w.DWORD(0x13)  # DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+        self.require(self.kernel.SetFileInformationByHandle(handle, 21, self.c.byref(flags),
+                                                           self.c.sizeof(flags)))
+
+    @contextmanager
+    def extraction_scratch(self, check, issues):
+        local = self.known_folder("f1b32785-6fba-4fcf-9d55-7b8e7f157091")  # FOLDERID_LocalAppData
+        parent = _path(ntpath.join(local, "Temp"))
+        name = "VirusWise-ClamAV-" + uuid.uuid4().hex
+        path = _path(ntpath.join(parent, name))
+        with ExitStack() as dirs:
+            volume = self.volume(parent[:3])
+            # A user-owned parent may grant DELETE_CHILD even when the target
+            # has a protected DACL. Pin every ancestor without DELETE sharing.
+            for part in _chain(parent):
+                check()
+                h, _, _ = self.lock(part, volume, dirs, directory=True)
+            c, k = self.c, self.kernel
+            fs = c.create_unicode_buffer(32)
+            self.require(k.GetVolumeInformationByHandleW(h, None, 0, None, None, None, fs, len(fs)))
+            if fs.value != "NTFS":
+                raise ValueError("extraction scratch must be on NTFS")
+            with self.security_attributes("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") as attrs:
+                sd = c.cast(attrs, c.POINTER(self.Security)).contents.descriptor
+                root = dirs.enter_context(self._scratch_entry(h, name, descriptor=sd))
+            guid = c.create_unicode_buffer(1024)
+            # Capture the path from the handle. Even if this lookup fails,
+            # deletion of the still-empty root uses the root handle alone.
+            guid_path = None
+            try:
+                self.check_acl(root)
+                actual = c.create_unicode_buffer(1024)
+                n = k.GetFinalPathNameByHandleW(root, actual, len(actual), 2)
+                self.require(0 < n < len(actual))
+                if ntpath.normcase(actual.value) != ntpath.normcase(volume + path[2:]):
+                    raise ValueError("unexpected extraction scratch identity")
+                n = k.GetFinalPathNameByHandleW(root, guid, len(guid), 1)
+                self.require(0 < n < len(guid))
+                guid_path = guid.value
+                check()
+                yield path
+            finally:
+                try:
+                    if guid_path is None:
+                        flags = self.w.DWORD(0x13)
+                        self.require(k.SetFileInformationByHandle(root, 21, c.byref(flags), c.sizeof(flags)))
+                    else:
+                        self._erase_scratch(root, guid_path)
+                except (OSError, ValueError, RecursionError):
+                    # Never fall back to path-based deletion after an unsafe or
+                    # failed cleanup, and don't hide scan/cancel progress.
+                    issues.add("archive_cleanup_error")
+
+    def run(self, exe, args, cwd, deadline, cancel_event, *, on_output=None, extraction=False):
         """Launch suspended, contain before executing, and drain a bounded pipe."""
         c, w, k = self.c, self.w, self.kernel
         D, H, P, U = w.DWORD, w.HANDLE, c.c_void_p, c.c_size_t
@@ -476,7 +615,9 @@ class _Windows:
             if job:
                 k.CloseHandle(job)
             if proc.process:
-                k.WaitForSingleObject(proc.process, 1000)
+                # Extraction scratch must outlive all child file operations,
+                # including asynchronous termination on cancellation/timeout.
+                k.WaitForSingleObject(proc.process, 0xFFFFFFFF if extraction else 1000)
             if attributes is not None:
                 k.DeleteProcThreadAttributeList(attributes)
             for handle in (proc.thread, proc.process, read, write, input_read, input_write):
@@ -611,12 +752,46 @@ def _eligible(info):
     return None
 
 
+_ARCHIVE_SUFFIXES = frozenset({
+    ".zip", ".zipx", ".rar", ".7z", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst",
+    ".gz", ".gzip", ".bz2", ".xz", ".zst", ".cab", ".arj", ".lha", ".lzh", ".cpio",
+    ".apk", ".jar", ".war", ".ear", ".nupkg", ".whl", ".msix", ".appx", ".deb", ".rpm",
+    ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp", ".epub",
+})
+_ARCHIVE_MAGICS = (
+    b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c",
+    b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd", b"MSCF", b"\x60\xea",
+    b"070701", b"070702", b"070707", b"!<arch>\n", b"\xed\xab\xee\xdb",
+)
+
+
+def _has_archive_magic(prefix):
+    return (prefix.startswith(_ARCHIVE_MAGICS) or prefix[257:262] == b"ustar"
+            or prefix[2:5] in (b"-lh", b"-lz") and prefix[6:7] == b"-")
+
+
+def _archive_candidate(path, prefix):
+    # Never let a filename hide a recognized archive. Treat known suffixes
+    # conservatively too (e.g. ZIP variants with a leading stub).
+    return _has_archive_magic(prefix) or ntpath.splitext(path)[1].lower() in _ARCHIVE_SUFFIXES
+
+
+def _batch_budgets(available):
+    # This limits queued logical input, not the engine's working set. Available
+    # physical/commit memory influences batch dimensions, never eligibility.
+    return (min(_BATCH_FILES, max(_BATCH_FILES_FLOOR, available // (4 * _MIB))),
+            min(_MAX_BATCH_BYTES, max(_BATCH_BYTES_FLOOR, available // 4)))
+
+
+_BATCH_FULL = object()
+
+
 def _inventory(win, target, volume, check, skip, visit, excluded):
     """Depth-first stream: one directory iterator/handle per active level."""
     def walk(path, is_dir, depth):
         check()
         visit()
-        if ntpath.normcase(path) == excluded:
+        if ntpath.normcase(path) in excluded:
             return  # our own private manifest and archive scratch, not input data
         unreadable = "target_unreadable" if depth == 0 else "unreadable_or_unsafe_entry"
         if is_dir is False:
@@ -679,18 +854,17 @@ class _Batch:
     def __init__(self):
         self.stack = ExitStack()
         self.directories, self.files, self.identities = set(), {}, set()
+        self.bytes = 0
+        self.file_limit, self.byte_limit = _batch_budgets(0)
 
     def clear(self):
         self.stack.close()
         self.directories.clear()
         self.files.clear()
         self.identities.clear()
+        self.bytes = 0
 
-    def fits(self, path):
-        return (len(self.files) < _BATCH_FILES and
-                len(self.directories) + sum(p not in self.directories for p in _parents(path)) <= _BATCH_DIRECTORIES)
-
-    def add(self, win, candidate, volume, check, seen):
+    def add(self, win, candidate, volume, check, seen, *, archive_skip):
         """A failed or duplicate candidate doesn't take up space in the batch."""
         with ExitStack() as holder:
             dirs = set()
@@ -704,6 +878,9 @@ class _Batch:
             issue = _eligible(info)
             if issue:
                 return issue
+            if archive_skip and _archive_candidate(path, win.read_prefix(h)):
+                return archive_skip
+            check()
             key = win.identity(h, info)
             identity = (volume, key) if key is not None else None
             if identity in seen:
@@ -711,7 +888,13 @@ class _Batch:
                 return "duplicate"
             if identity in self.identities or path in self.files:
                 return "duplicate"  # same path is still pinned even without a physical ID
+            size = _size(info)
+            if self.files and (len(self.files) >= self.file_limit or self.bytes + size > self.byte_limit
+                               or len(self.directories) + len(dirs) > _BATCH_DIRECTORIES):
+                return _BATCH_FULL
+            # An eligible file larger than the aggregate budget runs alone.
             self.stack.enter_context(holder.pop_all())
+            self.bytes += size
             self.directories.update(dirs)
             self.files[path] = h, _snapshot(info), identity
             if identity is not None:
@@ -725,7 +908,7 @@ _SCAN_OPTIONS = (
     "--allmatch=yes", "--disable-cache", "--follow-dir-symlinks=0", "--follow-file-symlinks=0",
     "--alert-encrypted=yes", "--alert-exceeds-max=yes", "--alert-broken=yes", "--alert-broken-media=yes",
     "--max-scantime=0",  # process deadline instead; internal timeout can silently assume clean
-    "--max-filesize=64M", "--max-scansize=192M", "--max-recursion=16", "--max-files=4096",
+    f"--max-filesize={_MAX_FILE // _MIB}M", "--max-recursion=16", "--max-files=4096",
     "--pcre-max-filesize=192M", "--max-embeddedpe=192M", "--max-htmlnormalize=192M",
     "--max-htmlnotags=192M", "--max-scriptnormalize=192M", "--max-ziptypercg=192M",
 )
@@ -909,8 +1092,10 @@ class _Scan:
                     engine_version=self.engine_version, issues=sorted(self.issues), volumes=self.volumes,
                     skip_counts=dict(self.skip_counts), skip_examples=self.skip_examples)
 
-    def targets(self, win, path, scope, check):
-        if scope == "full":
+    def targets(self, win, path, scope, check, *, preflight=False):
+        if scope == "full" and preflight:
+            yield from win.fixed_roots(check)
+        elif scope == "full":
             try:
                 with closing(win.folder_mounts(check)) as mounts:
                     for mount in mounts:
@@ -923,6 +1108,56 @@ class _Scan:
             yield from path
         else:
             yield path
+
+    def authorize(self, win, path, scope, check, callback):
+        self.progress("preflight")
+        if callback is None:
+            return False
+
+        def ignored(*_):
+            pass  # the real inventory accounts for every skip exactly once
+
+        found = False
+        try:
+            with closing(self.targets(win, path, scope, check, preflight=True)) as selections:
+                for target in selections:
+                    check()
+                    try:
+                        target = _path(target)
+                        self.current = drive = target[:3]
+                        volume = win.volume(drive)
+                    except (OSError, TypeError, ValueError):
+                        continue
+                    with closing(_inventory(win, target, volume, check, ignored,
+                                           lambda: self.progress("preflight"), ())) as files:
+                        for candidate in files:
+                            # Inspect a fixed header, not the payload or any
+                            # nested entry, including in extensionless files.
+                            check()
+                            try:
+                                with ExitStack() as pinned:
+                                    # The suspended inventory generator holds the
+                                    # non-reparse directory chain while we read.
+                                    h, info, _ = win.lock(candidate, volume, pinned, directory=False)
+                                    found = not _eligible(info) and _archive_candidate(candidate, win.read_prefix(h))
+                            except (OSError, ValueError):
+                                continue
+                            if found:
+                                break
+                    if found:
+                        break
+        finally:
+            self.current = None
+        if not found:
+            return False
+        check()
+        try:
+            accepted = callback() is True
+        except Exception:
+            self.issues.add("archive_authorization_error")
+            accepted = False
+        check()
+        return accepted
 
     def record_batch(self, win, code, output, stop, mapped, metadata, check):
         batch, s = self.batch, self.statistics
@@ -999,11 +1234,14 @@ class _Scan:
                 status = "partial"
             raise _Stop(status, note or "engine_error")
 
-    def run(self, win, path, scope, exe, scratch, args, metadata, deadline, cancel_event):
+    def run(self, win, path, scope, exe, scratch, args, metadata, deadline, cancel_event, *, extraction, consent):
         batch, s = self.batch, self.statistics
         manifest = ntpath.join(scratch, "targets.txt")
         args = [*args, "--file-list=" + manifest]
-        excluded = ntpath.normcase(scratch)
+        excluded = {ntpath.normcase(scratch)}
+        if extraction is not None:
+            excluded.add(ntpath.normcase(extraction))
+        archive_skip = None if extraction is not None else ("archive_setup_error" if consent else "archive_declined")
         volume = None
 
         def check():
@@ -1050,6 +1288,8 @@ class _Scan:
                 return False
 
             options = {"on_output": started_scanning} if self.on_progress is not None else {}
+            if extraction is not None:
+                options["extraction"] = True
             code, output, stop = win.run(exe, args, scratch, deadline, cancel_event, **options)
             self.record_batch(win, code, output, stop, mapped, metadata, check)
             check()
@@ -1081,18 +1321,22 @@ class _Scan:
                     with closing(_inventory(win, target, volume, check, self.skip,
                                            lambda: self.progress("inventory"), excluded)) as files:
                         for candidate in files:
-                            if not batch.fits(candidate):
+                            while True:
+                                if not batch.files and not batch.bytes:
+                                    batch.file_limit, batch.byte_limit = _batch_budgets(win.available_memory())
+                                try:
+                                    reason = batch.add(win, candidate, volume, check, self.seen, archive_skip=archive_skip)
+                                except (OSError, ValueError):
+                                    reason = "target_unreadable" if candidate == target else "unreadable_or_unsafe_entry"
+                                if reason is not _BATCH_FULL:
+                                    break
                                 flush()
-                            try:
-                                reason = batch.add(win, candidate, volume, check, self.seen)
-                            except (OSError, ValueError):
-                                reason = "target_unreadable" if candidate == target else "unreadable_or_unsafe_entry"
                             if reason == "duplicate":
                                 s["duplicate_files"] += 1
                                 self.counters()["duplicate_files"] += 1
                             elif reason:
                                 self.skip(reason, candidate)
-                            elif len(batch.files) >= _BATCH_FILES:
+                            elif len(batch.files) >= batch.file_limit or batch.bytes >= batch.byte_limit:
                                 flush()
             flush()
             check()
@@ -1107,12 +1351,17 @@ class _Scan:
 
 
 def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None,
-                scope=None, on_progress=None):
+                scope=None, on_progress=None, authorize_archives=None):
     """Offline scan of default file streams using verified clamscan batches.
 
     Deadline covers inventory and every child. The rolling physical-ID cache
     permits rescans when entries are evicted or an identity is unavailable.
     A skipped subtree counts as one entry; unknown descendants are not counted.
+    A synchronous authorize_archives() must return True to allow archive
+    extraction. It is called at most once, before any child starts; the caller
+    should honor the same cancellation/deadline while awaiting user input.
+    Without consent (including late discoveries), known archives are skipped as
+    archive_declined and ClamAV's native archive parsing is disabled.
     """
     scan = _Scan(on_progress)
     stage = "unsupported_platform"
@@ -1138,13 +1387,31 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
         if not win.x64():
             return finish("unavailable", "unsupported_platform")
         stage = "untrusted_installation"
-        scan.progress("loading")
+        scan.progress("preflight")
         with ExitStack() as trusted:
             root = win.program_files()
             exe, certs = _trusted_engine(win, root, _path(engine_dir), trusted, check)
             databases, metadata = _trusted_databases(win, root, _path(database_dir), trusted, check)
+            stage = "target_unreadable"
+            if scope == "custom":
+                # Replay a caller's one-shot iterable for the actual inventory.
+                def checked_targets():
+                    for target in path:
+                        check()
+                        yield target
+                path = tuple(checked_targets())
+            consent = scan.authorize(win, path, scope, check, authorize_archives)
+            check()
             stage = "setup_error"
-            with win.scratch(root) as scratch:
+            scan.progress("loading")
+            with ExitStack() as scratch_space:
+                scratch = scratch_space.enter_context(win.scratch(root))
+                extraction = None
+                if consent:
+                    try:
+                        extraction = scratch_space.enter_context(win.extraction_scratch(check, scan.issues))
+                    except (OSError, ValueError):
+                        scan.issues.add("archive_setup_error")  # keep scanning eligible non-archives
                 with open(ntpath.join(scratch, "openssl.cnf"), "xb"):
                     pass  # no environment- or installation-wide OpenSSL config
                 code, version_output, stop = win.run(exe, ["--version", "--database=" + scratch],
@@ -1154,10 +1421,17 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                 version = re.fullmatch(rb"ClamAV ([0-9.]+)(?:/[^\r\n]*)?", version_output.strip())
                 if code != 0 or not version or version[1].decode("ascii") != _ENGINE_VERSION:
                     return finish("unavailable", "incompatible_engine")
-                args = [*_SCAN_OPTIONS, "--cvdcertsdir=" + certs, "--tempdir=" + scratch,
+                budget = _ARCHIVE_SCAN_MIB if extraction is not None else _NORMAL_SCAN_MIB
+                args = [*_SCAN_OPTIONS, "--cvdcertsdir=" + certs, f"--max-scansize={budget}M",
+                        "--tempdir=" + (extraction or scratch),
                         *("--database=" + db for db in databases)]
+                if extraction is not None:
+                    args.extend(("--scan-archive=yes", "--force-to-disk=yes"))
+                else:
+                    args.append("--scan-archive=no")
                 stage = "engine_error"
-                scan.run(win, path, scope, exe, scratch, args, metadata, deadline, cancel_event)
+                scan.run(win, path, scope, exe, scratch, args, metadata, deadline, cancel_event,
+                         extraction=extraction, consent=consent)
         check()
         if not scan.statistics["expected_files"]:
             if scope is None and "target_unreadable" in scan.issues:

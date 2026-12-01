@@ -55,7 +55,7 @@ datas += collect_data_files("win10toast", includes=["data/python.ico"])
 datas += copy_metadata("win10toast")
 hiddenimports = [
     "cli", "core.active_defense", "core.defense_control", "core.diagnostics",
-    "core.scanning", "core.whitelist_recording", "core.defender", "core.notifier",
+    "core.scanning", "core.whitelist_recording", "core.notifier",
     "ui.app", "ui.theme", "servicemanager", "win32serviceutil", "win32service",
     "win32event", "win32api", "win32security", "win32process", "win32gui",
     "win32evtlog", "win32evtlogutil", "win32timezone", "ntsecuritycon",

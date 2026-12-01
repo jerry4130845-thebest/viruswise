@@ -5,9 +5,8 @@ No configuration or environment API key is read here. Authorization precedes
 path access, hashing, config inspection and optional dependency imports.
 Timeouts are cooperative: file/directory I/O, DNS and requests cannot be forcibly
 interrupted. Requests have bounded connect/read inactivity timeouts, not a hard
-wall-clock limit. Cancelling a client does not cancel remote VT analysis or the
-Defender service. No quarantine/remediation is performed by this module; however
-Defender itself may remediate and therefore requires system-effects consent.
+wall-clock limit. Cancelling a client does not cancel remote VT analysis.
+No quarantine or remediation is performed by this module.
 """
 
 import hashlib
@@ -44,16 +43,13 @@ def _authorize(engine, allow_network, allow_upload, allow_system_effects):
     if engine == 'vt' and allow_network is not True:
         raise ScanError("VirusTotal requires explicit network authorization",
                         'authorization_required', 4)
-    if engine == 'defender' and allow_system_effects is not True:
-        raise ScanError("Defender may remediate files; explicit system-effects authorization is required",
-                        'authorization_required', 4)
     if any(type(value) is not bool for value in
            (allow_network, allow_upload, allow_system_effects)):
         raise ScanError("Authorization flags must be booleans")
-    if engine == 'defender' and allow_upload:
-        raise ScanError("Upload authorization is only applicable to VirusTotal")
-    if engine == 'clamav' and (allow_network or allow_upload or allow_system_effects):
-        raise ScanError("ClamAV scans offline without upload or remediation")
+    if allow_system_effects:
+        raise ScanError("Scan engines do not accept system-effects authorization")
+    if engine == 'clamav' and (allow_network or allow_upload):
+        raise ScanError("ClamAV scans offline without upload")
 
 
 # 说明：下面名为 duration 的函数负责实现本模块中的一项具体功能。
@@ -276,17 +272,20 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
               allow_system_effects=False, api_key='', timeout=120,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
               sensitive=False, poll_attempts=None, logger=None,
-              clamav_engine_dir=None, clamav_database_dir=None, clamav_scope=None):
+              clamav_engine_dir=None, clamav_database_dir=None, clamav_scope=None,
+              authorize_archives=None):
     """Scan a file/directory with the explicit engine; never fall back.
 
     ClamAV requires explicit engine and database directories and no network,
     upload, or system-effects authorization. It does not use the VT whitelist.
     With clamav_scope=None, path is one target; "full" requires path=None and
     "custom" requires a nonempty tuple of absolute Windows drive paths.
+    The optional ClamAV authorize_archives callback is the only interactive
+    preflight hook; it must return True to permit archive extraction.
 
     Returns {scan_id, engine, path, status, verdict, results, counts, message}.
     status describes execution, NOT cleanliness; verdict is malicious, not_flagged
-    or unknown. Whitelisted/unscanned/empty/Defender-only results remain unknown.
+    or unknown. Unscanned and empty results remain unknown.
     Per-item dictionaries preserve the GUI schema. ScanError is preflight only;
     other operational outcomes use completed/partial/failed/unknown/pending/
     timeout/cancelled/unavailable. No exit-code equivalence to clean is implied.
@@ -297,8 +296,8 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     Callbacks run synchronously and should not block or raise. Deadline is shared by traversal,
     hashing, lookup, upload and polls; in-flight blocking I/O is cooperative only.
     """
-    if not isinstance(engine, str) or engine.lower() not in ('vt', 'virustotal', 'defender', 'clamav'):
-        raise ScanError("engine must be vt (virustotal), defender, or clamav")
+    if not isinstance(engine, str) or engine.lower() not in ('vt', 'virustotal', 'clamav'):
+        raise ScanError("engine must be vt (virustotal) or clamav")
     engine = 'vt' if engine.lower() in ('vt', 'virustotal') else engine.lower()
     _authorize(engine, allow_network, allow_upload, allow_system_effects)
     if engine == 'clamav':
@@ -306,8 +305,11 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
             raise ScanError("ClamAV requires both engine and database directories")
         if clamav_scope not in (None, 'full', 'custom'):
             raise ScanError("clamav_scope must be None, full, or custom")
-    elif clamav_engine_dir is not None or clamav_database_dir is not None or clamav_scope is not None:
-        raise ScanError("ClamAV directories and scope require the ClamAV engine")
+        if authorize_archives is not None and not callable(authorize_archives):
+            raise ScanError("authorize_archives must be callable")
+    elif any(value is not None for value in (clamav_engine_dir, clamav_database_dir,
+                                             clamav_scope, authorize_archives)):
+        raise ScanError("ClamAV options require the ClamAV engine")
     timeout = _duration(timeout)
     if engine == 'vt' and (not isinstance(api_key, str) or not api_key.strip()):
         raise ScanError("VirusTotal requires an explicitly supplied API key")
@@ -363,30 +365,13 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                 raise ScanError("path does not exist or is not a regular file/directory")
         emit('start', path=path, engine=engine)
         _checkpoint(cancel, deadline)
-        if engine == 'defender':
-            from core.defender import DefenderScanner
-            scanner = DefenderScanner(offline_only=False, force_use=True,
-                                      logger=logger, timeout=_remaining(deadline, timeout),
-                                      deadline=deadline)
-            if not scanner.available:
-                raise ScanError("Windows Defender MpCmdRun.exe is unavailable",
-                                'capability_unavailable', 3)
-            _checkpoint(cancel, deadline)
-            scanner.timeout = _remaining(deadline, timeout)
-            report = scanner.scan_drive(path, cancel_event=cancel)
-            status = report['status']
-            message = report.get('message') or report.get('error') or ''
-            item = _result(task, path, status=status, engine='Defender')
-            item.update(returncode=report.get('returncode'), error=report.get('error') or '',
-                        remediation_state=report['remediation_state'], type=message)
-            results.append(item)
-            emit('result', result=item)
-        elif engine == 'clamav':
+        if engine == 'clamav':
             from core.clamav import scan_clamav
             report = scan_clamav(path, engine_dir=clamav_engine_dir,
                                  database_dir=clamav_database_dir, deadline=deadline,
                                  cancel_event=cancel, logger=logger, scope=clamav_scope,
-                                 on_progress=(lambda **data: emit('progress', **data)) if on_event else None)
+                                 on_progress=(lambda **data: emit('progress', **data)) if on_event else None,
+                                 authorize_archives=authorize_archives)
             status = report['status']
             message = report.get('message') or 'ClamAV 未返回可用说明'
             clamav_details = {key: report[key] for key in (

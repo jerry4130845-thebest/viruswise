@@ -34,11 +34,11 @@ def _parser():
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="one final JSON object (default)")
     output.add_argument("--jsonl", action="store_true", help="one final result event")
-    parser.add_argument("--engine", choices=("defender", "virustotal"))
+    parser.add_argument("--engine", choices=("virustotal",))
     parser.add_argument("--timeout", type=float, help="operation budget in seconds (default 120; not a hard I/O deadline)")
     parser.add_argument("--allow-network", action="store_true", help="allow VirusTotal hash queries")
     parser.add_argument("--allow-upload", action="store_true", help="also allow complete-file uploads to VirusTotal")
-    parser.add_argument("--allow-system-effects", action="store_true", help="allow Defender remediation or defense service changes")
+    parser.add_argument("--allow-system-effects", action="store_true", help="allow active defense service changes")
     return parser
 
 
@@ -58,11 +58,7 @@ def _validate(args):
         if args.target is not None or args.engine is not None or args.timeout is not None or permissions:
             raise UsageError()
     elif args.command == "scan":
-        if not args.target or args.engine is None:
-            raise UsageError()
-        if args.engine == "defender" and (args.allow_network or args.allow_upload):
-            raise UsageError()
-        if args.engine == "virustotal" and args.allow_system_effects:
+        if not args.target or args.engine != "virustotal" or args.allow_system_effects:
             raise UsageError()
     elif args.command == "defense":
         if args.target not in ("status", "start", "stop") or args.engine is not None or args.allow_network or args.allow_upload:
@@ -129,10 +125,10 @@ def main(argv=None):
             elif args.command in ("capabilities", "doctor"):
                 from core import diagnostics
                 response["result"] = getattr(diagnostics, args.command)()
-            elif ((args.command == "scan" and not (args.allow_network if args.engine == "virustotal" else args.allow_system_effects))
+            elif ((args.command == "scan" and not args.allow_network)
                   or (args.command == "defense" and args.target != "status" and not args.allow_system_effects)):
                 _fail(response, "AUTHORIZATION_REQUIRED", "Explicit permission is required before this operation.",
-                      "Use --allow-network for VirusTotal, or --allow-system-effects for Defender/service changes; review --help.")
+                      "Use --allow-network for VirusTotal, or --allow-system-effects for service changes; review --help.")
                 exit_code = 4
             elif args.command == "scan":
                 import os
@@ -140,8 +136,8 @@ def main(argv=None):
                 try:
                     result = scanning.scan_path(
                         args.target, args.engine, allow_network=args.allow_network,
-                        allow_upload=args.allow_upload, allow_system_effects=args.allow_system_effects,
-                        api_key=os.environ.get("VIRUSWISE_VT_API_KEY", "") if args.engine == "virustotal" else "",
+                        allow_upload=args.allow_upload,
+                        api_key=os.environ.get("VIRUSWISE_VT_API_KEY", ""),
                         timeout=timeout,
                     )
                     exit_code = _outcome(response, result)
@@ -165,7 +161,7 @@ def main(argv=None):
         exit_code = 3
     except KeyboardInterrupt:
         _fail(response, "CANCELLED", "The operation was interrupted; completed external effects are not rolled back.",
-              "Check the relevant service or Windows Security state before retrying.", status="cancelled")
+              "Check the service status or scan results before retrying.", status="cancelled")
         exit_code = 130
     except Exception:
         _fail(response, "EXECUTION_FAILED", "The CLI could not complete the requested operation.",
