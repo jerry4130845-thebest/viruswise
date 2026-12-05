@@ -12,6 +12,8 @@ import time
 from contextlib import contextmanager
 from uuid import uuid4
 
+from ui.i18n import LANGUAGE_CONFIG_KEY, set_locale, t
+from utils.config import load_config
 from utils.updater import (
     APP_EXE, HELPER_EXE, RUNTIME_DIR, MAX_PACKAGE_BYTES, REPOSITORY, UPDATE_PROTOCOL, UpdateError,
     apply_package, download_package, ensure_service_stopped, extract_helper_package, extract_package,
@@ -388,7 +390,17 @@ def _cleanup_files(work, stage_root):
 
 # 说明：下面名为 notice 的函数负责实现本模块中的一项具体功能。
 def _notice(message):
-    ctypes.windll.user32.MessageBoxW(None, str(message), "VirusWise 更新", 0x10)
+    ctypes.windll.user32.MessageBoxW(None, str(message), t("VirusWise 更新"), 0x10)
+
+
+def _load_helper_locale(root):
+    # The frozen helper's executable is in a temporary runner, not the install root.
+    try:
+        path = safe_path(root / "data" / "config.txt", kind="file")
+        code = load_config(path=path).get(LANGUAGE_CONFIG_KEY, "zh-CN")
+    except (OSError, ValueError, UpdateError):
+        code = "zh-CN"
+    set_locale(code)
 
 
 # 说明：下面名为 accept ack 的函数负责实现本模块中的一项具体功能。
@@ -436,7 +448,7 @@ def _apply_after_exit(work, root, token, req):
     except Exception as exc:
         _record_error(work, exc)
         if phase == "confirmed":
-            _notice(f"新版已启动，但更新收尾未完成。请保留事务目录：\n{work}")
+            _notice(t("新版已启动，但更新收尾未完成。请保留事务目录：\n{work}", work=work))
             return 1
         try:
             if candidate is not None and candidate.poll() is None:
@@ -454,18 +466,20 @@ def _apply_after_exit(work, root, token, req):
                     _release_gate(root, token)
         except Exception as rollback_error:
             _record_error(work, exc, rollback_error)
-            _notice(f"更新未完成，无法确认回滚。请保留备份和日志：\n{work}\n{stage_root}\n\n{rollback_error}")
+            _notice(t("更新未完成，无法确认回滚。请保留备份和日志：\n{work}\n{stage_root}\n\n{details}",
+                      work=work, stage_root=stage_root, details=str(rollback_error)))
             return 1
         if own_stage:
             _cleanup_files(work, stage_root)
         else:
             (work / "package.zip").unlink(missing_ok=True)
-        _notice(f"更新未完成，原程序未改变或已恢复。\n{exc}\n\n日志：{work / 'error.json'}")
+        _notice(t("更新未完成，原程序未改变或已恢复。\n{details}\n\n日志：{log}",
+                  details=str(exc), log=work / "error.json"))
         try:
             if _read(root / PENDING) is None:
                 _launch(safe_path(exe, kind="file"), [], cwd=root)
         except (OSError, UpdateError) as launch_error:
-            _notice(f"请手动打开 VirusWise：{launch_error}")
+            _notice(t("请手动打开 VirusWise：{details}", details=str(launch_error)))
         return 1
     _cleanup_files(work, stage_root)
     return 0
@@ -491,7 +505,7 @@ def _apply(work, root, token, req):
             (work / "package.zip").unlink(missing_ok=True)
             return 1
         if not _exited(parent, 120000):
-            _notice("旧程序没有退出，未覆盖任何文件。")
+            _notice(t("旧程序没有退出，未覆盖任何文件。"))
             _set_phase(work, "cancelled")
             (work / "package.zip").unlink(missing_ok=True)
             return 1
@@ -611,6 +625,7 @@ def _helper_main():
             raise UpdateError("只能从独立事务目录运行安装程序。")
         trusted = True
         req, root = _request(work)
+        _load_helper_locale(root)
         with installation_lock(work, exclusive=True):
             if sys.argv[1] == "--recover":
                 return _recover(work, root, token)
@@ -621,7 +636,7 @@ def _helper_main():
         if trusted:
             _record_error(work, exc)
         if sys.argv[1] == "--recover":
-            _notice(f"无法恢复更新：{exc}")
+            _notice(t("无法恢复更新：{details}", details=str(exc)))
         return 1
 
 

@@ -30,6 +30,7 @@ from utils.logging import main_log, scan_log, update_progress
 from core.notifier import notifier
 from core.scoring import ProcessAnalyzer, ProcessScoreTracker
 from core.active_defense import ActiveDefense
+from ui.i18n import LANGUAGE_CONFIG_KEY, LANGUAGE_NAMES, normalize_locale, set_locale, t
 from ui.theme import THEME_PRESETS, apply_startup_theme
 from core.active_defense import TEMPORARY_ALLOWED, SUSPENDED_PROCS, suspended_lock, alerted_processes, alert_lock
 from core.active_defense import ad_queue
@@ -59,7 +60,7 @@ def record_processes_for_30_seconds():
         recording_guard()
     except Exception as exc:
         main_log(f"无法确认 Windows 防御服务已停止，拒绝记录白名单: {exc}")
-        messagebox.showwarning("无法记录白名单", "请先停止 Windows 防御服务；服务状态未知或无查询权限时不能学习白名单。")
+        messagebox.showwarning(t("无法记录白名单"), t("请先停止 Windows 防御服务；服务状态未知或无查询权限时不能学习白名单。"))
         return
     cancel = threading.Event()
     app._record_cancel = cancel
@@ -74,11 +75,11 @@ def record_processes_for_30_seconds():
             return
     main_log("开始30秒白名单记录；记录期间不要启动测试程序")
     popup = ctk.CTkToplevel(app)
-    popup.title("白名单记录中")
+    popup.title(t("白名单记录中"))
     popup.geometry("300x150")
     popup.attributes("-topmost", True)
     popup.protocol("WM_DELETE_WINDOW", cancel.set)
-    ctk.CTkLabel(popup, text="正在记录进程到白名单\n持续时间: 至少30秒\n本次GUI主动防御已暂停", font=("Arial", 12)).pack(pady=20)
+    ctk.CTkLabel(popup, text=t("正在记录进程到白名单\n持续时间: 至少30秒\n本次GUI主动防御已暂停"), font=("Arial", 12), wraplength=275).pack(pady=20)
     popup.update()
 
     # 说明：下面名为 finish 的函数负责实现本模块中的一项具体功能。
@@ -129,6 +130,7 @@ class VirusWiseApp(ctk.CTk):
         self.minsize(900, 650)
 
         self.config = load_config()
+        self._session_locale = set_locale(self.config.get(LANGUAGE_CONFIG_KEY))
         global API_KEY
         API_KEY = self.config.get('apikey', '').strip()
 
@@ -169,7 +171,7 @@ class VirusWiseApp(ctk.CTk):
         self._clamav_events = queue.SimpleQueue()
         self._clamav_job = None
         self._clamav_info = None
-        self._clamav_message = "等待检查 ClamAV"
+        self._clamav_message = t("等待检查 ClamAV")
         self._closing = False
         self.ad = None
         self.scanning = False
@@ -196,7 +198,7 @@ class VirusWiseApp(ctk.CTk):
             # 说明：下面名为 warn unavailable defense 的函数负责实现本模块中的一项具体功能。
             def warn_unavailable_defense():
                 if not self._closing:
-                    messagebox.showwarning("主动防御未启动", "当前防御核心尚未实现 GUI 目录监控。\n这不是 watchdog 安装检测结果；安装依赖不能解除此限制。", parent=self)
+                    messagebox.showwarning(t("主动防御未启动"), t("当前防御核心尚未实现 GUI 目录监控。\n这不是 watchdog 安装检测结果；安装依赖不能解除此限制。"), parent=self)
 
             if on_ready is None:
                 warn_unavailable_defense()
@@ -205,26 +207,26 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 build ui 的函数负责实现本模块中的一项具体功能。
     def _build_ui(self):
-        self.nav_frame = ctk.CTkFrame(self, width=150, corner_radius=0)
+        self.nav_frame = ctk.CTkFrame(self, width=174, corner_radius=0)
         self.nav_frame.pack(side="left", fill="y")
         self.nav_frame.pack_propagate(False)
 
         nav_buttons = [
-            ("🏠 主页", self.show_main),
-            ("🔎 扫描", self.show_scan),
-            ("⚙ 设置", self.show_settings),
-            ("🔧 工具", self.show_tools),
-            ("⏸️ 已挂起的进程", self.show_suspended),
-            ("📃 白名单", self.show_whitelist),
+            (t("🏠 主页"), self.show_main),
+            (t("🔎 扫描"), self.show_scan),
+            (t("⚙ 设置"), self.show_settings),
+            (t("🔧 工具"), self.show_tools),
+            (t("⏸️ 已挂起的进程"), self.show_suspended),
+            (t("📃 白名单"), self.show_whitelist),
         ]
         for text, cmd in nav_buttons:
-            btn = ctk.CTkButton(self.nav_frame, text=text, command=cmd, width=130)
+            btn = ctk.CTkButton(self.nav_frame, text=text, command=cmd, width=154)
             btn.pack(pady=5, padx=10)
 
         self.update_check_btn = ctk.CTkButton(
-            self.nav_frame, text="检查更新", command=self.check_updates, width=130)
+            self.nav_frame, text=t("检查更新"), command=self.check_updates, width=154)
         self.update_check_btn.pack(side="bottom", padx=10, pady=10)
-        ctk.CTkButton(self.nav_frame, text="关于", command=self.show_about, width=130).pack(
+        ctk.CTkButton(self.nav_frame, text=t("关于"), command=self.show_about, width=154).pack(
             side="bottom", padx=10)
 
         self.content_frame = ctk.CTkFrame(self)
@@ -252,12 +254,12 @@ class VirusWiseApp(ctk.CTk):
             return
 
         dialog = self._about_dialog = ctk.CTkToplevel(self)
-        dialog.title("关于 VirusWise")
+        dialog.title(t("关于 VirusWise"))
         dialog.transient(self)
         dialog.resizable(False, False)
         ctk.CTkLabel(dialog, text="VirusWise", font=ctk.CTkFont(size=20, weight="bold")).pack(
             padx=28, pady=(18, 4))
-        ctk.CTkLabel(dialog, text=f"当前版本：{CURRENT_VERSION}").pack(padx=28, pady=(0, 12))
+        ctk.CTkLabel(dialog, text=t("当前版本：{version}", version=CURRENT_VERSION)).pack(padx=28, pady=(0, 12))
 
         # 说明：下面名为 open link 的函数负责实现本模块中的一项具体功能。
         def open_link(url):
@@ -266,13 +268,13 @@ class VirusWiseApp(ctk.CTk):
                     return
             except (OSError, webbrowser.Error):
                 pass
-            messagebox.showwarning("无法打开浏览器", url, parent=dialog)
+            messagebox.showwarning(t("无法打开浏览器"), url, parent=dialog)
 
-        for text, url in (("GitHub 项目主页", f"https://github.com/{REPOSITORY}"),
-                          ("B 站空间", "https://space.bilibili.com/435616692")):
+        for text, url in ((t("GitHub 项目主页"), f"https://github.com/{REPOSITORY}"),
+                          (t("B 站空间"), "https://space.bilibili.com/435616692")):
             ctk.CTkButton(dialog, text=text, command=lambda url=url: open_link(url)).pack(
                 padx=28, pady=4)
-        ctk.CTkButton(dialog, text="关闭", command=dialog.destroy).pack(padx=28, pady=(10, 18))
+        ctk.CTkButton(dialog, text=t("关闭"), command=dialog.destroy).pack(padx=28, pady=(10, 18))
 
     # 说明：下面名为 check updates 的函数负责实现本模块中的一项具体功能。
     def check_updates(self):
@@ -308,7 +310,7 @@ class VirusWiseApp(ctk.CTk):
             self.after_cancel(self._update_timer)
             self._update_timer = None
         self._update_busy = True
-        self.update_check_btn.configure(state="disabled", text="正在检查…")
+        self.update_check_btn.configure(state="disabled", text=t("正在检查…"))
         results = self._update_results
 
         # 说明：下面名为 work 的函数负责实现本模块中的一项具体功能。
@@ -326,7 +328,7 @@ class VirusWiseApp(ctk.CTk):
             try:
                 main_log(f"无法启动更新检查：{exc}")
                 if manual:
-                    messagebox.showwarning("检查更新失败", str(exc), parent=self)
+                    messagebox.showwarning(t("检查更新失败"), str(exc), parent=self)
             finally:
                 self._finish_update_flow()
                 self._schedule_update_check()
@@ -352,14 +354,14 @@ class VirusWiseApp(ctk.CTk):
             if result.status == "available":
                 self._offer_update(result)
             elif result.status == "up_to_date" and manual:
-                messagebox.showinfo("检查更新", f"当前版本 {CURRENT_VERSION} 已是最新，或高于最新正式发布版。",
+                messagebox.showinfo(t("检查更新"), t("当前版本 {version} 已是最新，或高于最新正式发布版。", version=CURRENT_VERSION),
                                     parent=self)
             elif result.status not in ("skipped", "up_to_date"):
                 main_log(f"更新检查：{result.message}")
                 if manual:
                     dialog = messagebox.showwarning if result.status == "error" else messagebox.showinfo
-                    title = "检查更新失败" if result.status == "error" else "检查更新"
-                    dialog(title, result.message, parent=self)
+                    title = t("检查更新失败") if result.status == "error" else t("检查更新")
+                    dialog(title, self._localize_update_message(result.message), parent=self)
         finally:
 
             if self._update_install_timer is None:
@@ -372,7 +374,7 @@ class VirusWiseApp(ctk.CTk):
         self._update_cancel = None
         self._update_ready_session = None
         if not self._closing:
-            self.update_check_btn.configure(state="normal", text="检查更新")
+            self.update_check_btn.configure(state="normal", text=t("检查更新"))
 
     # 说明：下面名为 offer update 的函数负责实现本模块中的一项具体功能。
     def _offer_update(self, result):
@@ -380,36 +382,35 @@ class VirusWiseApp(ctk.CTk):
         main_log(f"发现 VirusWise 新版本：{version}")
         asset = result.asset
         if asset is None or not can_auto_update():
-            reason = ("此发布没有符合要求的自动更新包。" if asset is None
-                      else "当前运行方式或安装不支持自动更新。")
+            reason = (t("此发布没有符合要求的自动更新包。") if asset is None
+                      else t("当前运行方式或安装不支持自动更新。"))
             if messagebox.askyesno(
-                    "发现新版本", f"当前版本：{CURRENT_VERSION}\n最新版本：{version}\n\n"
-                    f"{reason}\n是否打开 GitHub 发布页面？不会自动下载或安装。", parent=self):
+                    t("发现新版本"), t("当前版本：{current_version}\n最新版本：{latest_version}\n\n{reason}\n是否打开 GitHub 发布页面？不会自动下载或安装。", current_version=CURRENT_VERSION, latest_version=version, reason=reason),
+                    parent=self):
                 if not self._closing and not self._close_prompt_open:
                     try:
                         opened = webbrowser.open(result.release_url)
                     except Exception:
                         opened = False
                     if not opened:
-                        messagebox.showwarning("无法打开浏览器", result.release_url, parent=self)
+                        messagebox.showwarning(t("无法打开浏览器"), result.release_url, parent=self)
             return
         if self._update_blocked_by_work():
-            self._report_update_failure(self._update_busy_message(version))
+            self._report_update_failure(self._update_busy_message(version),
+                                        display_message=self._update_busy_message(version, localized=True))
             return
 
 
         cancel = self._update_cancel = threading.Event()
         if not messagebox.askyesno(
-                "发现新版本", f"可用更新，版本 {version}，是否下载并更新？\n\n"
-                f"更新包大小：{asset.size:,} 字节\n"
-                "准备就绪后，VirusWise 将退出以安装更新。\n"
-                "若 Windows 防御服务正在运行，请先手动停止；更新不会替你停止服务。",
+                t("发现新版本"), t("可用更新，版本 {version}，是否下载并更新？\n\n更新包大小：{size:,} 字节\n准备就绪后，VirusWise 将退出以安装更新。\n若 Windows 防御服务正在运行，请先手动停止；更新不会替你停止服务。", version=version, size=asset.size),
                 parent=self, default="no"):
             return
         if self._closing or self._close_prompt_open or cancel.is_set():
             return
         if self._update_blocked_by_work():
-            self._report_update_failure(self._update_busy_message(version))
+            self._report_update_failure(self._update_busy_message(version),
+                                        display_message=self._update_busy_message(version, localized=True))
             return
         try:
             self._start_update_install(version, asset, cancel)
@@ -423,15 +424,51 @@ class VirusWiseApp(ctk.CTk):
                 or any(worker.is_alive() for worker in self._scan_workers))
 
     # 说明：下面名为 update busy message 的函数负责实现本模块中的一项具体功能。
-    def _update_busy_message(self, version=None):
+    def _update_busy_message(self, version=None, *, localized=False):
+        if localized:
+            prefix = t("可用更新，版本 {version}。\n", version=version) if version else ""
+            return prefix + t("服务操作、扫描、主动防御重启或白名单记录尚未完成。请稍后重试更新。")
         prefix = f"可用更新，版本 {version}。\n" if version else ""
         return prefix + "服务操作、扫描、主动防御重启或白名单记录尚未完成。请稍后重试更新。"
 
+    @staticmethod
+    def _localize_update_message(message):
+        # Translate known summary text only; leave exception and external diagnostic details intact.
+        if message == "服务操作、扫描、主动防御重启或白名单记录尚未完成。请稍后重试更新。":
+            return t("服务操作、扫描、主动防御重启或白名单记录尚未完成。请稍后重试更新。")
+        if message == "仓库暂时没有可用的正式 Release，或当前无法访问。":
+            return t("仓库暂时没有可用的正式 Release，或当前无法访问。")
+        if message == "GitHub 拒绝了请求或触发访问频率限制，请稍后手动重试。":
+            return t("GitHub 拒绝了请求或触发访问频率限制，请稍后手动重试。")
+        if message == "当前 Release 标签不符合 Vx.y.z 格式，暂时无法判断更新。":
+            return t("当前 Release 标签不符合 Vx.y.z 格式，暂时无法判断更新。")
+        if message == "连接 GitHub 超时，请检查网络后手动重试。":
+            return t("连接 GitHub 超时，请检查网络后手动重试。")
+        prefix, separator, detail = message.partition("：")
+        if separator:
+            if prefix == "更新检查失败":
+                return t("更新检查失败：{detail}", detail=detail)
+            if prefix == "无法保存更新检查时间，未发送请求":
+                return t("无法保存更新检查时间，未发送请求：{detail}", detail=detail)
+            if prefix == "无法连接 GitHub，请稍后手动重试":
+                return t("无法连接 GitHub，请稍后手动重试：{detail}", detail=detail)
+            if prefix == "GitHub 更新数据无效":
+                return t("GitHub 更新数据无效：{detail}", detail=detail)
+            if prefix == "无法启动更新准备":
+                return t("无法启动更新准备：{detail}", detail=detail)
+            if prefix == "更新准备失败":
+                return t("更新准备失败：{detail}", detail=detail)
+            if prefix == "无法提交更新":
+                return t("无法提交更新：{detail}", detail=detail)
+        return message
+
     # 说明：下面名为 report update failure 的函数负责实现本模块中的一项具体功能。
-    def _report_update_failure(self, message):
+    def _report_update_failure(self, message, *, display_message=None):
         main_log(f"更新未提交：{message}")
         if not self._closing:
-            messagebox.showwarning("未能更新", message, parent=self)
+            if display_message is None:
+                display_message = self._localize_update_message(message)
+            messagebox.showwarning(t("未能更新"), display_message, parent=self)
 
     # 说明：下面名为 start update install 的函数负责实现本模块中的一项具体功能。
     def _start_update_install(self, version, asset, cancel):
@@ -460,10 +497,10 @@ class VirusWiseApp(ctk.CTk):
 
         popup = ctk.CTkToplevel(self)
         try:
-            popup.title(f"准备更新到 {version}")
+            popup.title(t("准备更新到 {version}", version=version))
             popup.transient(self)
             popup.resizable(False, False)
-            status = ctk.CTkLabel(popup, text="正在准备下载更新…", width=320)
+            status = ctk.CTkLabel(popup, text=t("正在准备下载更新…"), width=320, wraplength=320)
             status.pack(padx=20, pady=(16, 8))
             bar = ctk.CTkProgressBar(popup, width=300)
             bar.set(0)
@@ -472,13 +509,13 @@ class VirusWiseApp(ctk.CTk):
             # 说明：下面名为 request cancel 的函数负责实现本模块中的一项具体功能。
             def request_cancel():
                 cancel.set()
-                status.configure(text="正在取消更新…")
+                status.configure(text=t("正在取消更新…"))
                 button.configure(state="disabled")
 
-            button = ctk.CTkButton(popup, text="取消更新", command=request_cancel)
+            button = ctk.CTkButton(popup, text=t("取消更新"), command=request_cancel)
             button.pack(pady=(8, 16))
             popup.protocol("WM_DELETE_WINDOW", request_cancel)
-            self.update_check_btn.configure(text="正在准备更新…")
+            self.update_check_btn.configure(text=t("正在准备更新…"))
 
 
             threading.Thread(target=work, name="VirusWisePrepareUpdate").start()
@@ -498,7 +535,7 @@ class VirusWiseApp(ctk.CTk):
             session, error = outcomes.get_nowait()
         except queue.Empty:
             if cancel.is_set():
-                status.configure(text="正在取消更新…")
+                status.configure(text=t("正在取消更新…"))
             else:
                 try:
                     received, total = progress_updates.get_nowait()
@@ -506,8 +543,8 @@ class VirusWiseApp(ctk.CTk):
                     pass
                 else:
                     bar.set(min(1, max(0, received / total)) if total > 0 else 0)
-                    status.configure(text=("下载完成，正在验证并准备安装…" if total > 0 and received >= total
-                                           else f"正在下载：{received:,} / {total:,} 字节"))
+                    status.configure(text=(t("下载完成，正在验证并准备安装…") if total > 0 and received >= total
+                                           else t("正在下载：{received:,} / {total:,} 字节", received=received, total=total)))
             self._update_install_timer = self.after(100, self._poll_update_install, cancel, outcomes,
                                                    progress_updates, popup, status, bar)
             return
@@ -558,12 +595,12 @@ class VirusWiseApp(ctk.CTk):
         frame = ctk.CTkFrame(self.content_frame)
         self.main_log_box = ctk.CTkTextbox(frame, wrap="word")
         self.main_log_box.pack(expand=True, fill="both", padx=10, pady=10)
-        ctk.CTkButton(frame, text="退出程序", command=self.destroy).pack(pady=10)
+        ctk.CTkButton(frame, text=t("退出程序"), command=self.destroy).pack(pady=10)
         return frame
     # 说明：下面名为 build scan page 的函数负责实现本模块中的一项具体功能。
     def _build_scan_page(self):
         frame = ctk.CTkFrame(self.content_frame)
-        ctk.CTkLabel(frame, text="病毒查杀", font=("Arial", 16, "bold")).pack(anchor="w", padx=10, pady=5)
+        ctk.CTkLabel(frame, text=t("病毒查杀"), font=("Arial", 16, "bold")).pack(anchor="w", padx=10, pady=5)
 
         mode_frame = ctk.CTkFrame(frame)
         mode_frame.pack(fill="x", padx=10, pady=5)
@@ -573,11 +610,11 @@ class VirusWiseApp(ctk.CTk):
         self.scan_engine.pack(side="left", padx=5)
         self.scan_engine.set("ClamAV")
         self.scan_mode = ctk.CTkComboBox(
-            mode_frame, width=145, state="readonly", values=list(self._scan_modes("ClamAV")),
+            mode_frame, width=145, state="readonly", values=list(self._scan_mode_labels("ClamAV")),
             command=self._on_scan_mode_changed)
         self.scan_mode.pack(side="left", padx=5)
-        self.scan_mode.set("单文件")
-        self.sig_var = ctk.CTkCheckBox(mode_frame, text="数字签名验证")
+        self.scan_mode.set(t("单文件"))
+        self.sig_var = ctk.CTkCheckBox(mode_frame, text=t("数字签名验证"))
         self.sig_var.pack(side="left", padx=10)
         self._clamav_panel = ctk.CTkFrame(frame)
         self._clamav_status = ctk.CTkLabel(self._clamav_panel, text="", wraplength=480, justify="left")
@@ -585,13 +622,13 @@ class VirusWiseApp(ctk.CTk):
         clamav_actions = ctk.CTkFrame(self._clamav_panel, fg_color="transparent")
         clamav_actions.pack(fill="x", padx=8, pady=(0, 5))
         self._clamav_deploy_btn = ctk.CTkButton(
-            clamav_actions, text="一键部署 ClamAV", width=125, command=self._deploy_clamav)
+            clamav_actions, text=t("一键部署 ClamAV"), width=125, command=self._deploy_clamav)
         self._clamav_custom_btn = ctk.CTkButton(
-            clamav_actions, text="自定义 ClamAV 位置", width=150,
+            clamav_actions, text=t("自定义 ClamAV 位置"), width=150,
             fg_color="transparent", text_color=("#1e5982", "#8bcfff"), command=self._select_clamav_paths)
         self._clamav_custom_btn.pack(side="right")
         self._clamav_cancel_btn = ctk.CTkButton(
-            clamav_actions, text="取消准备", width=75, command=self._cancel_clamav_setup)
+            clamav_actions, text=t("取消准备"), width=75, command=self._cancel_clamav_setup)
 
         prog_frame = ctk.CTkFrame(frame)
         prog_frame.pack(fill="x", padx=10, pady=5)
@@ -612,53 +649,64 @@ class VirusWiseApp(ctk.CTk):
 
         btn_frame = ctk.CTkFrame(frame)
         btn_frame.pack(fill="x", padx=10, pady=5)
-        self.exec_btn = ctk.CTkButton(btn_frame, text="执行扫描", command=self.start_scan_thread)
+        self.exec_btn = ctk.CTkButton(btn_frame, text=t("执行扫描"), command=self.start_scan_thread)
         self.exec_btn.pack(side="left", padx=5)
-        self.cancel_btn = ctk.CTkButton(btn_frame, text="取消扫描", width=90, command=self.cancel_scan, state="disabled")
+        self.cancel_btn = ctk.CTkButton(btn_frame, text=t("取消扫描"), width=90, command=self.cancel_scan, state="disabled")
         self.cancel_btn.pack(side="left", padx=5)
-        self.sel_btn = ctk.CTkButton(btn_frame, text="全选/取消", width=100, command=self.toggle_all)
+        self.sel_btn = ctk.CTkButton(btn_frame, text=t("全选/取消"), width=100, command=self.toggle_all)
         self.sel_btn.pack(side="left", padx=5)
-        self.proc_btn = ctk.CTkButton(btn_frame, text="一键处理", width=100, command=self.process_selected)
+        self.proc_btn = ctk.CTkButton(btn_frame, text=t("一键处理"), width=100, command=self.process_selected)
         self.proc_btn.pack(side="left", padx=5)
         self.proc_btn.configure(state="disabled")
         self._clamav_details = None
-        self._scan_details_btn = ctk.CTkButton(btn_frame, text="扫描详情", width=85,
+        self._scan_details_btn = ctk.CTkButton(btn_frame, text=t("扫描详情"), width=85,
                                                command=self._show_scan_details)
         return frame
     # 说明：下面名为 build settings page 的函数负责实现本模块中的一项具体功能。
     def _build_settings_page(self):
         frame = ctk.CTkScrollableFrame(self.content_frame)
 
+        language_frame = ctk.CTkFrame(frame)
+        language_frame.pack(fill="x", padx=10, pady=5)
+        ctk.CTkLabel(language_frame, text="Language / 语言", font=("Arial", 13, "bold")).pack(
+            anchor="w", padx=8, pady=(4, 0))
+        self.language_menu = ctk.CTkOptionMenu(
+            language_frame, values=list(LANGUAGE_NAMES.values()), command=self._save_language)
+        self.language_menu.set(LANGUAGE_NAMES[self._session_locale])
+        self.language_menu.pack(anchor="w", padx=8, pady=4)
+        self.language_status = ctk.CTkLabel(language_frame, text="", wraplength=550, justify="left")
+        self.language_status.pack(anchor="w", padx=8, pady=(0, 4))
+
         mode_frame = ctk.CTkFrame(frame)
         mode_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(mode_frame, text="扫描模式", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
-        self.sensitive_var = ctk.CTkCheckBox(mode_frame, text="高灵敏模式",
+        ctk.CTkLabel(mode_frame, text=t("扫描模式"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
+        self.sensitive_var = ctk.CTkCheckBox(mode_frame, text=t("高灵敏模式"),
                                             command=lambda: self.save_config_key('sensitive', self.sensitive_var.get()))
         self.sensitive_var.pack(anchor="w", pady=2)
         if self.config.get('sensitive'): self.sensitive_var.select()
-        self.auto_var = ctk.CTkCheckBox(mode_frame, text="自动处理",
+        self.auto_var = ctk.CTkCheckBox(mode_frame, text=t("自动处理"),
                                     command=lambda: self.save_config_key('auto_process', self.auto_var.get()))
         self.auto_var.pack(anchor="w", pady=2)
         if self.config.get('auto_process'): self.auto_var.select()
 
         engine_frame = ctk.CTkFrame(frame)
         engine_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(engine_frame, text="扫描引擎设置", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
+        ctk.CTkLabel(engine_frame, text=t("扫描引擎设置"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
 
         api_frame = ctk.CTkFrame(engine_frame)
         api_frame.pack(fill="x", pady=5)
-        ctk.CTkLabel(api_frame, text="API Key:").pack(side="left", padx=(0,5))
+        ctk.CTkLabel(api_frame, text=t("API 密钥:")).pack(side="left", padx=(0,5))
         self.api_key_var = ctk.CTkEntry(api_frame, width=300, show="*")
         self.api_key_var.pack(side="left", padx=5)
         self.api_key_var.insert(0, self.config.get('apikey', ''))
-        self.api_show_hide_btn = ctk.CTkButton(api_frame, text="显示", width=60, command=self.toggle_api_visibility)
+        self.api_show_hide_btn = ctk.CTkButton(api_frame, text=t("显示"), width=60, command=self.toggle_api_visibility)
         self.api_show_hide_btn.pack(side="left", padx=5)
-        ctk.CTkButton(api_frame, text="保存API", width=60, command=self.save_api_key).pack(side="left", padx=5)
+        ctk.CTkButton(api_frame, text=t("保存API"), width=96, command=self.save_api_key).pack(side="left", padx=5)
 
         ad_frame = ctk.CTkFrame(frame)
         ad_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(ad_frame, text="主动防御设置", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
-        self.ad_enabled_var = ctk.CTkCheckBox(ad_frame, text="启用主动防御")
+        ctk.CTkLabel(ad_frame, text=t("主动防御设置"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
+        self.ad_enabled_var = ctk.CTkCheckBox(ad_frame, text=t("启用主动防御"))
         self.ad_enabled_var.pack(anchor="w", pady=2)
         if self.config.get('ad_enabled'): self.ad_enabled_var.select()
 
@@ -674,66 +722,76 @@ class VirusWiseApp(ctk.CTk):
 
         protection_row = ctk.CTkFrame(ad_frame)
         protection_row.pack(fill="x", pady=5)
-        self.delete_var = ctk.CTkCheckBox(protection_row, text="删除保护")
+        self.delete_var = ctk.CTkCheckBox(protection_row, text=t("删除保护"))
         self.delete_var.pack(side="left", padx=5)
         if self.config.get('delete_protection'): self.delete_var.select()
 
         thresh_frame = ctk.CTkFrame(protection_row)
         thresh_frame.pack(side="left", padx=5)
-        ctk.CTkLabel(thresh_frame, text="批量删除阈值:").pack(side="left", padx=(0,5))
+        ctk.CTkLabel(thresh_frame, text=t("批量删除阈值:")).pack(side="left", padx=(0,5))
         self.threshold_var = ctk.CTkEntry(thresh_frame, width=50)
         self.threshold_var.pack(side="left", padx=5)
         self.threshold_var.insert(0, str(self.config.get('batch_delete_threshold', 5)))
 
-        self.modify_var = ctk.CTkCheckBox(protection_row, text="修改保护")
+        self.modify_var = ctk.CTkCheckBox(protection_row, text=t("修改保护"))
         self.modify_var.pack(side="left", padx=5)
         if self.config.get('modify_protection'): self.modify_var.select()
 
         ad_btn_row = ctk.CTkFrame(ad_frame)
         ad_btn_row.pack(fill="x", pady=10)
-        ctk.CTkButton(ad_btn_row, text="保存主动防御设置", command=self.save_ad).pack(side="left", padx=5)
+        ctk.CTkButton(ad_btn_row, text=t("保存主动防御设置"), command=self.save_ad).pack(side="left", padx=5)
 
         service_frame = ctk.CTkFrame(frame)
         service_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(service_frame, text="Windows 防御服务", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
+        ctk.CTkLabel(service_frame, text=t("Windows 防御服务"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
         self.service_status = ctk.CTkLabel(
-            service_frame, text="安装后需手动启动；卸载前请先停止服务。",
+            service_frame, text=t("安装后需手动启动；卸载前请先停止服务。"),
             wraplength=660, justify="left")
         self.service_status.pack(anchor="w", padx=5, pady=5)
         service_buttons = ctk.CTkFrame(service_frame)
         service_buttons.pack(fill="x", pady=5)
         self.install_service_btn = ctk.CTkButton(
-            service_buttons, text="安装服务", command=lambda: self._manage_windows_service("install"))
+            service_buttons, text=t("安装服务"), command=lambda: self._manage_windows_service("install"))
         self.install_service_btn.pack(side="left", padx=5)
         self.uninstall_service_btn = ctk.CTkButton(
-            service_buttons, text="卸载服务", command=lambda: self._manage_windows_service("uninstall"))
+            service_buttons, text=t("卸载服务"), command=lambda: self._manage_windows_service("uninstall"))
         self.uninstall_service_btn.pack(side="left", padx=5)
 
         wl_frame = ctk.CTkFrame(frame)
         wl_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(wl_frame, text="白名单放行策略", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
-        self.wl_name_var = ctk.CTkCheckBox(wl_frame, text="文件名相同放行",
+        ctk.CTkLabel(wl_frame, text=t("白名单放行策略"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
+        self.wl_name_var = ctk.CTkCheckBox(wl_frame, text=t("文件名相同放行"),
                                         command=lambda: self.save_config_key('wl_by_name', self.wl_name_var.get()))
         self.wl_name_var.pack(anchor="w", pady=2)
         if self.config.get('wl_by_name'): self.wl_name_var.select()
-        self.wl_hash_var = ctk.CTkCheckBox(wl_frame, text="文件哈希相同放行",
+        self.wl_hash_var = ctk.CTkCheckBox(wl_frame, text=t("文件哈希相同放行"),
                                         command=lambda: self.save_config_key('wl_by_hash', self.wl_hash_var.get()))
         self.wl_hash_var.pack(anchor="w", pady=2)
         if self.config.get('wl_by_hash'): self.wl_hash_var.select()
 
         theme_frame = ctk.CTkFrame(frame)
         theme_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(theme_frame, text="界面主题 (重启生效)", font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
-        self.theme_var = ctk.CTkComboBox(theme_frame, values=list(THEME_PRESETS.keys()))
-        self.theme_var.set(self.config.get('theme', 'default'))
+        ctk.CTkLabel(theme_frame, text=t("界面主题 (重启生效)"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
+        theme_labels = {
+            "default": t("默认"),
+            "绿色 (暗绿)": t("绿色 (暗绿)"),
+            "深色暖黄": t("深色暖黄"),
+            "浅色蓝": t("浅色蓝"),
+            "浅色绿": t("浅色绿"),
+        }
+        # Theme presets are persisted by ID; only their display labels are translated.
+        self._theme_ids_by_label = {theme_labels.get(key, key): key for key in THEME_PRESETS}
+        self.theme_var = ctk.CTkComboBox(theme_frame, values=list(self._theme_ids_by_label))
+        current_theme = self.config.get('theme', 'default')
+        self.theme_var.set(theme_labels.get(current_theme, current_theme))
         self.theme_var.pack(anchor="w", pady=5)
-        ctk.CTkButton(theme_frame, text="保存主题 (需重启)", command=self.save_theme).pack(anchor="w", pady=5)
+        ctk.CTkButton(theme_frame, text=t("保存主题 (需重启)"), command=self.save_theme).pack(anchor="w", pady=5)
 
         btn_row = ctk.CTkFrame(frame)
         btn_row.pack(fill="x", padx=10, pady=10)
         ctk.CTkButton(
             btn_row,
-            text="开始30秒白名单记录",
+            text=t("开始30秒白名单记录"),
             command=self.record_processes_for_30_seconds,
         ).pack(side="left", padx=5)
 
@@ -747,17 +805,17 @@ class VirusWiseApp(ctk.CTk):
     def _manage_windows_service(self, action):
         if action not in ("install", "uninstall") or self._closing or self._service_busy:
             return
-        label = "安装" if action == "install" else "卸载"
-        prompt = ("是否安装当前程序的 Windows 防御服务？\n仅注册服务，不会自动启动或确认防御就绪。"
+        label = t("安装") if action == "install" else t("卸载")
+        prompt = (t("是否安装当前程序的 Windows 防御服务？\n仅注册服务，不会自动启动或确认防御就绪。")
                   if action == "install" else
-                  "是否卸载当前程序的 Windows 防御服务？\n服务必须已停止；本操作不会替你停止服务。")
+                  t("是否卸载当前程序的 Windows 防御服务？\n服务必须已停止；本操作不会替你停止服务。"))
 
         self._service_busy = True
         self.install_service_btn.configure(state="disabled")
         self.uninstall_service_btn.configure(state="disabled")
         confirmed = False
         try:
-            confirmed = messagebox.askyesno(f"确认{label}服务", prompt, parent=self)
+            confirmed = messagebox.askyesno(t("确认{label}服务", label=label), prompt, parent=self)
         finally:
             if not confirmed or self._closing:
                 self._service_busy = False
@@ -766,7 +824,7 @@ class VirusWiseApp(ctk.CTk):
                     self.uninstall_service_btn.configure(state="normal")
         if not confirmed or self._closing:
             return
-        self.service_status.configure(text=f"正在{label}服务，请等待；不会自动启动或停止服务。")
+        self.service_status.configure(text=t("正在{label}服务，请等待；不会自动启动或停止服务。", label=label))
         results = queue.Queue(maxsize=1)
 
         # 说明：下面名为 work 的函数负责实现本模块中的一项具体功能。
@@ -831,80 +889,102 @@ class VirusWiseApp(ctk.CTk):
         message = successes[action].get(code) if result.get("ok") is True else None
         confirmed = message is not None
         if not confirmed:
-            message = failures.get(code, f"未能确认{label}完成（代码：{code}）。请检查服务状态，不要把它视为成功。")
-            if result.get("install_requested") or result.get("uninstall_requested"):
-                message += "\n请先刷新服务状态再重试。"
-        self.service_status.configure(text=message)
+            message = failures.get(code)
+        display_label = t("安装") if action == "install" else t("卸载")
+        if message is None:
+            message = f"未能确认{label}完成（代码：{code}）。请检查服务状态，不要把它视为成功。"
+            display_message = t("未能确认{label}完成（代码：{code}）。请检查服务状态，不要把它视为成功。", label=display_label, code=code)
+        else:
+            display_message = t(message)
+        if not confirmed and (result.get("install_requested") or result.get("uninstall_requested")):
+            message += "\n请先刷新服务状态再重试。"
+            display_message += t("\n请先刷新服务状态再重试。")
+        self.service_status.configure(text=display_message)
         main_log(f"服务{label}结果 [{code}]: {message}; {result.get('error', '')}")
         dialog = messagebox.showinfo if confirmed else messagebox.showwarning
-        dialog(f"服务{label}结果", message, parent=self)
+        dialog(t("服务{label}结果", label=display_label), display_message, parent=self)
 
     # 说明：下面名为 build tools page 的函数负责实现本模块中的一项具体功能。
     def _build_tools_page(self):
         frame = ctk.CTkFrame(self.content_frame)
-        ctk.CTkLabel(frame, text="小工具", font=("Arial", 14, "bold")).pack(pady=10)
+        ctk.CTkLabel(frame, text=t("小工具"), font=("Arial", 14, "bold")).pack(pady=10)
 
         grp1 = ctk.CTkFrame(frame)
         grp1.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(grp1, text="通用工具", font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
-        ctk.CTkButton(grp1, text="创建桌面快捷方式", command=self.create_shortcut).pack(pady=5, padx=10, anchor="w")
-        ctk.CTkButton(grp1, text="打开隔离区文件夹", command=self.open_quarantine).pack(pady=5, padx=10, anchor="w")
+        ctk.CTkLabel(grp1, text=t("通用工具"), font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
+        ctk.CTkButton(grp1, text=t("创建桌面快捷方式"), command=self.create_shortcut).pack(pady=5, padx=10, anchor="w")
+        ctk.CTkButton(grp1, text=t("打开隔离区文件夹"), command=self.open_quarantine).pack(pady=5, padx=10, anchor="w")
 
         grp2 = ctk.CTkFrame(frame)
         grp2.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(grp2, text="彩蛋 & 娱乐", font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
-        ctk.CTkButton(grp2, text="千万别点", command=self.play_rickroll, fg_color="red").pack(pady=5, padx=10, anchor="w")
+        ctk.CTkLabel(grp2, text=t("彩蛋 & 娱乐"), font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
+        ctk.CTkButton(grp2, text=t("千万别点"), command=self.play_rickroll, fg_color="red").pack(pady=5, padx=10, anchor="w")
 
         grp3 = ctk.CTkFrame(frame)
         grp3.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(grp3, text="高级工具", font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
-        ctk.CTkButton(grp3, text="管理自启动", command=self.manage_autoruns).pack(pady=5, padx=10, anchor="w")
+        ctk.CTkLabel(grp3, text=t("高级工具"), font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
+        ctk.CTkButton(grp3, text=t("管理自启动"), command=self.manage_autoruns).pack(pady=5, padx=10, anchor="w")
 
         return frame
     # 说明：下面名为 build whitelist page 的函数负责实现本模块中的一项具体功能。
     def _build_whitelist_page(self):
         frame = ctk.CTkFrame(self.content_frame)
-        ctk.CTkLabel(frame, text="进程白名单", font=("Arial", 14, "bold")).pack(pady=10)
+        ctk.CTkLabel(frame, text=t("进程白名单"), font=("Arial", 14, "bold")).pack(pady=10)
         search_frame = ctk.CTkFrame(frame)
         search_frame.pack(fill="x", padx=10, pady=5)
         self.search_entry = ctk.CTkEntry(search_frame, width=200)
         self.search_entry.pack(side="left", padx=5)
-        ctk.CTkButton(search_frame, text="搜索", width=60,
+        ctk.CTkButton(search_frame, text=t("搜索"), width=60,
                     command=lambda: self.refresh_whitelist_display(self.search_entry.get())).pack(side="left", padx=5)
-        ctk.CTkButton(search_frame, text="重置", width=60,
+        ctk.CTkButton(search_frame, text=t("重置"), width=60,
                     command=lambda: self.refresh_whitelist_display("")).pack(side="left", padx=5)
         self.wl_listbox = tk.Listbox(frame, font=("Arial", 12))
         self.wl_listbox.pack(expand=True, fill="both", padx=10, pady=10)
         btn_row = ctk.CTkFrame(frame)
         btn_row.pack(fill="x", padx=10)
-        ctk.CTkButton(btn_row, text="移除选中", fg_color="red", command=self.remove_whitelist_item).pack(side="left", padx=5)
-        ctk.CTkButton(btn_row, text="返回设置", command=self.show_settings).pack(side="left", padx=5)
+        ctk.CTkButton(btn_row, text=t("移除选中"), fg_color="red", command=self.remove_whitelist_item).pack(side="left", padx=5)
+        ctk.CTkButton(btn_row, text=t("返回设置"), command=self.show_settings).pack(side="left", padx=5)
         return frame
 
     # 说明：下面名为 build suspended page 的函数负责实现本模块中的一项具体功能。
     def _build_suspended_page(self):
         frame = ctk.CTkFrame(self.content_frame)
-        ctk.CTkLabel(frame, text="已挂起的进程", font=("Arial", 14, "bold")).pack(pady=10)
+        ctk.CTkLabel(frame, text=t("已挂起的进程"), font=("Arial", 14, "bold")).pack(pady=10)
         act_frame = ctk.CTkFrame(frame)
         act_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkButton(act_frame, text="放行(选中)", font=("Arial", 11), command=self.suspended_resume).pack(side="left", padx=2)
-        ctk.CTkButton(act_frame, text="加入白名单", font=("Arial", 11), command=self.suspended_add_white).pack(side="left", padx=2)
-        ctk.CTkButton(act_frame, text="结束进程", font=("Arial", 11), fg_color="red", command=self.suspended_kill).pack(side="left", padx=2)
-        ctk.CTkButton(act_frame, text="打开位置", font=("Arial", 11), command=self.suspended_open_loc).pack(side="left", padx=2)
-        ctk.CTkButton(act_frame, text="手动刷新", font=("Arial", 11), command=self.refresh_suspended_table).pack(side="right", padx=2)
+        ctk.CTkButton(act_frame, text=t("放行(选中)"), font=("Arial", 11), command=self.suspended_resume).pack(side="left", padx=2)
+        ctk.CTkButton(act_frame, text=t("加入白名单"), font=("Arial", 11), command=self.suspended_add_white).pack(side="left", padx=2)
+        ctk.CTkButton(act_frame, text=t("结束进程"), font=("Arial", 11), fg_color="red", command=self.suspended_kill).pack(side="left", padx=2)
+        ctk.CTkButton(act_frame, text=t("打开位置"), font=("Arial", 11), command=self.suspended_open_loc).pack(side="left", padx=2)
+        ctk.CTkButton(act_frame, text=t("手动刷新"), font=("Arial", 11), command=self.refresh_suspended_table).pack(side="right", padx=2)
 
         style = ttk.Style()
         style.configure("Treeview", font=("Arial", 12), rowheight=25)
         style.configure("Treeview.Heading", font=("Arial", 12, "bold"))
 
         self.susp_tree = ttk.Treeview(frame, columns=("name","pid","reason","path"), show="headings", selectmode="extended", style="Treeview")
-        self.susp_tree.heading("name", text="进程名"); self.susp_tree.column("name", width=120)
+        self.susp_tree.heading("name", text=t("进程名")); self.susp_tree.column("name", width=120)
         self.susp_tree.heading("pid", text="PID"); self.susp_tree.column("pid", width=80)
-        self.susp_tree.heading("reason", text="拦截原因"); self.susp_tree.column("reason", width=200)
-        self.susp_tree.heading("path", text="文件路径"); self.susp_tree.column("path", width=300)
+        self.susp_tree.heading("reason", text=t("拦截原因")); self.susp_tree.column("reason", width=200)
+        self.susp_tree.heading("path", text=t("文件路径")); self.susp_tree.column("path", width=300)
         self.susp_tree.pack(expand=True, fill="both", padx=10, pady=5)
         return frame
     # 说明：下面名为 save config key 的函数负责实现本模块中的一项具体功能。
+    def _save_language(self, label):
+        selected = next((code for code, name in LANGUAGE_NAMES.items() if name == label), None)
+        previous = normalize_locale(self.config.get(LANGUAGE_CONFIG_KEY))
+        if selected is None:
+            self.language_menu.set(LANGUAGE_NAMES[previous])
+            return
+        if selected != previous:
+            if not save_config({LANGUAGE_CONFIG_KEY: selected}):
+                self.language_menu.set(LANGUAGE_NAMES[previous])
+                self.language_status.configure(text=t("无法保存语言设置，请重试。"))
+                return
+            self.config[LANGUAGE_CONFIG_KEY] = selected
+        self.language_status.configure(text=(
+            t("语言将在下次启动时生效。") if selected != self._session_locale else ""))
+
     def save_config_key(self, key, val):
         self.config[key] = val
         save_config(self.config)
@@ -915,21 +995,21 @@ class VirusWiseApp(ctk.CTk):
         save_config(self.config)
         global API_KEY; API_KEY = self.config['apikey']
         main_log("API Key已保存")
-        messagebox.showinfo("成功", "API Key已保存")
+        messagebox.showinfo(t("成功"), t("API Key已保存"))
 
     # 说明：下面名为 toggle api visibility 的函数负责实现本模块中的一项具体功能。
     def toggle_api_visibility(self):
         current_show = self.api_key_var.cget("show")
         if current_show == "*":
             self.api_key_var.configure(show="")
-            self.api_show_hide_btn.configure(text="隐藏")
+            self.api_show_hide_btn.configure(text=t("隐藏"))
         else:
             self.api_key_var.configure(show="*")
-            self.api_show_hide_btn.configure(text="显示")
+            self.api_show_hide_btn.configure(text=t("显示"))
 
     # 说明：下面名为 add dir 的函数负责实现本模块中的一项具体功能。
     def add_dir(self):
-        d = filedialog.askdirectory()
+        d = filedialog.askdirectory(title=t("选择监控文件夹"))
         if d:
             d = os.path.normpath(d)
             if not any(d == self.dir_listbox.get(i) for i in range(self.dir_listbox.size())):
@@ -943,7 +1023,7 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 save ad 的函数负责实现本模块中的一项具体功能。
     def save_ad(self):
         if self.ad_restarting:
-            messagebox.showinfo("提示", "主动防御正在重启中，请稍后...")
+            messagebox.showinfo(t("提示"), t("主动防御正在重启中，请稍后..."))
             return
         self.config['ad_enabled'] = self.ad_enabled_var.get()
         self.config['delete_protection'] = self.delete_var.get()
@@ -956,10 +1036,10 @@ class VirusWiseApp(ctk.CTk):
         if self.config['ad_enabled'] and not self.config.get('ad_warned_on_enable', False):
             self.config['ad_warned_on_enable'] = True
             save_config(self.config)
-            messagebox.showinfo("提示", "最好先进行白名单记录，否则会出现奇奇怪怪的误报")
+            messagebox.showinfo(t("提示"), t("最好先进行白名单记录，否则会出现奇奇怪怪的误报"))
         else:
             save_config(self.config)
-            messagebox.showinfo("成功", "主动防御设置已保存")
+            messagebox.showinfo(t("成功"), t("主动防御设置已保存"))
 
         admod.ACTIVE_DEFENSE_ENABLED = self.config['ad_enabled']
         admod.MONITOR_DIRS = self.config['monitor_dirs'].copy()
@@ -990,24 +1070,25 @@ class VirusWiseApp(ctk.CTk):
             main_log(f"主动防御启动失败: {e}")
             self.ad = None
         self.ad_restarting = False
-        messagebox.showinfo("成功", "主动防御设置已保存")
+        messagebox.showinfo(t("成功"), t("主动防御设置已保存"))
 
     # 说明：下面名为 save theme 的函数负责实现本模块中的一项具体功能。
     def save_theme(self):
         selected = self.theme_var.get()
-        self.config['theme'] = selected
+        self.config['theme'] = self._theme_ids_by_label.get(selected, selected)
         save_config(self.config)
-        messagebox.showinfo("主题已保存", f"主题“{selected}”将在下次启动程序时生效。")
+        messagebox.showinfo(t("主题已保存"), t("主题“{selected}”将在下次启动程序时生效。", selected=selected))
 
     # 说明：下面名为 alert popup 的函数负责实现本模块中的一项具体功能。
-    def _alert_popup(self, title, info, score_bar=False, color="#ff6600", critical=False, suspicious=False, protection=False):
+    def _alert_popup(self, title, info, score_bar=False, color="#ff6600", critical=False, suspicious=False, protection=False, display_title=None):
         key = f"{info.get('pid','')}_{info.get('name','')}_{title}"
         now = time.time()
         if key in self.alert_cooldown and now - self.alert_cooldown[key] < 5: return
         self.alert_cooldown[key] = now
 
         top = ctk.CTkToplevel(self)
-        top.title(title)
+        display_title = title if display_title is None else display_title
+        top.title(display_title)
         top.geometry("700x600")
         top.attributes("-topmost", True)
         top.grab_set()
@@ -1015,19 +1096,20 @@ class VirusWiseApp(ctk.CTk):
         frame = ctk.CTkFrame(top)
         frame.pack(expand=True, fill="both", padx=10, pady=10)
 
-        if critical: ctk.CTkLabel(frame, text="发现恶意软件 - 已自动隔离", font=("Arial",16,"bold"), text_color="red").pack()
-        else: ctk.CTkLabel(frame, text=title, font=("Arial",14,"bold"), text_color=color).pack()
+        if critical: ctk.CTkLabel(frame, text=t("发现恶意软件 - 已自动隔离"), font=("Arial",16,"bold"), text_color="red").pack()
+        else: ctk.CTkLabel(frame, text=display_title, font=("Arial",14,"bold"), text_color=color).pack()
 
         if score_bar and 'score' in info:
             pbar = ctk.CTkProgressBar(frame, width=300)
             pbar.set(info['score'] / 120); pbar.pack(pady=5)
-            ctk.CTkLabel(frame, text=f"威胁评分: {info['score']:.0f} / 120").pack()
+            ctk.CTkLabel(frame, text=t("威胁评分: {score:.0f} / 120", score=info['score'])).pack()
 
-        details = f"进程: {info.get('name','')}  PID: {info.get('pid','')}\n路径: {info.get('exe','')}"
-        ctk.CTkLabel(frame, text=details, justify="left").pack(anchor="w", pady=5)
+        details = t("进程: {name}  PID: {pid}\n路径: {path}",
+                    name=info.get('name',''), pid=info.get('pid',''), path=info.get('exe',''))
+        ctk.CTkLabel(frame, text=details, justify="left", wraplength=650).pack(anchor="w", pady=5)
 
         if info.get('rules'):
-            ctk.CTkLabel(frame, text="触发规则:", font=("Arial",11,"bold")).pack(anchor="w")
+            ctk.CTkLabel(frame, text=t("触发规则:"), font=("Arial",11,"bold")).pack(anchor="w")
             rules_box = ctk.CTkTextbox(frame, height=100)
             rules_box.insert("1.0", '\n'.join(info['rules']))
             rules_box.configure(state="disabled")
@@ -1035,19 +1117,19 @@ class VirusWiseApp(ctk.CTk):
 
         btn_frame = ctk.CTkFrame(frame)
         btn_frame.pack(pady=10)
-        ctk.CTkButton(btn_frame, text="加入白名单", command=lambda: self.alert_add_white(info, top)).pack(side="left", padx=5)
-        ctk.CTkButton(btn_frame, text="终止进程", fg_color="red", command=lambda: self.alert_term(info, top)).pack(side="left", padx=5)
-        ctk.CTkButton(btn_frame, text="隔离病毒", fg_color="purple", command=lambda: self.alert_quarantine(info, top)).pack(side="left", padx=5)
-        ctk.CTkButton(btn_frame, text="允许本次操作", command=lambda: self.allow_this_operation(info, top)).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text=t("加入白名单"), command=lambda: self.alert_add_white(info, top)).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text=t("终止进程"), fg_color="red", command=lambda: self.alert_term(info, top)).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text=t("隔离病毒"), fg_color="purple", command=lambda: self.alert_quarantine(info, top)).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text=t("允许本次操作"), command=lambda: self.allow_this_operation(info, top)).pack(side="left", padx=5)
 
     # 说明：下面名为 show scoring alert 的函数负责实现本模块中的一项具体功能。
-    def show_scoring_alert(self, info): self._alert_popup("主动防御告警 - 可疑进程", info, score_bar=True, color="#ff6600")
+    def show_scoring_alert(self, info): self._alert_popup("主动防御告警 - 可疑进程", info, score_bar=True, color="#ff6600", display_title=t("主动防御告警 - 可疑进程"))
     # 说明：下面名为 show viral alert 的函数负责实现本模块中的一项具体功能。
-    def show_viral_alert(self, info): self._alert_popup("主动防御 - 发现恶意软件", info, critical=True)
+    def show_viral_alert(self, info): self._alert_popup("主动防御 - 发现恶意软件", info, critical=True, display_title=t("主动防御 - 发现恶意软件"))
     # 说明：下面名为 show suspicious alert 的函数负责实现本模块中的一项具体功能。
-    def show_suspicious_alert(self, info): self._alert_popup("主动防御告警 - 发现可疑操作", info, suspicious=True)
+    def show_suspicious_alert(self, info): self._alert_popup("主动防御告警 - 发现可疑操作", info, suspicious=True, display_title=t("主动防御告警 - 发现可疑操作"))
     # 说明：下面名为 show protection alert 的函数负责实现本模块中的一项具体功能。
-    def show_protection_alert(self, info): self._alert_popup("主动防御 - 文件保护触发", info, protection=True)
+    def show_protection_alert(self, info): self._alert_popup("主动防御 - 文件保护触发", info, protection=True, display_title=t("主动防御 - 文件保护触发"))
 
     # 说明：下面名为 allow this operation 的函数负责实现本模块中的一项具体功能。
     def allow_this_operation(self, info, top):
@@ -1096,22 +1178,22 @@ class VirusWiseApp(ctk.CTk):
         with alert_lock: alerted_processes.discard(pid)
         result = quarantine(info['exe'])
         if result["status"] == "isolated":
-            messagebox.showinfo("成功", "已隔离病毒")
+            messagebox.showinfo(t("成功"), t("已隔离病毒"))
         else:
-            messagebox.showerror("未完成隔离", result.get("error") or "原文件未移除")
+            messagebox.showerror(t("未完成隔离"), result.get("error") or t("原文件未移除"))
         top.destroy()
 
     # 说明：下面名为 alert online 的函数负责实现本模块中的一项具体功能。
     def alert_online(self, info):
-        if not self.config.get('virustotal'): messagebox.showinfo("提示","VirusTotal已禁用"); return
+        if not self.config.get('virustotal'): messagebox.showinfo(t("提示"),t("VirusTotal已禁用")); return
         h = None
         if info.get('exe') and os.path.exists(info['exe']):
             try:
                 with open(info['exe'],'rb') as f: h = hashlib.sha256(f.read()).hexdigest()
             except: pass
-        if not h: messagebox.showerror("错误","无法计算哈希"); return
+        if not h: messagebox.showerror(t("错误"),t("无法计算哈希")); return
         api_key = self.config.get('apikey','').strip()
-        if not api_key: messagebox.showerror("错误","请先设置API Key"); return
+        if not api_key: messagebox.showerror(t("错误"),t("请先设置API Key")); return
         # 说明：下面名为 analyze 的函数负责实现本模块中的一项具体功能。
         def analyze():
             try:
@@ -1119,19 +1201,20 @@ class VirusWiseApp(ctk.CTk):
                 if r.status_code == 200:
                     data = r.json()
                     stats = data.get("data",{}).get("attributes",{}).get("last_analysis_stats",{})
-                    msg = f"恶意: {stats.get('malicious',0)}\n可疑: {stats.get('suspicious',0)}"
+                    msg = t("恶意: {malicious}\n可疑: {suspicious}",
+                            malicious=stats.get('malicious',0), suspicious=stats.get('suspicious',0))
                     try:
-                        self.after(0, lambda: messagebox.showinfo("在线分析结果", msg))
+                        self.after(0, lambda: messagebox.showinfo(t("在线分析结果"), msg))
                     except RuntimeError:
                         pass
                 else: 
                     try:
-                        self.after(0, lambda: messagebox.showwarning("提示","文件尚未被分析"))
+                        self.after(0, lambda: messagebox.showwarning(t("提示"),t("文件尚未被分析")))
                     except RuntimeError:
                         pass
             except Exception as e: 
                 try:
-                    self.after(0, lambda: messagebox.showerror("错误",str(e)))
+                    self.after(0, lambda: messagebox.showerror(t("错误"),str(e)))
                 except RuntimeError:
                     pass
         threading.Thread(target=analyze, daemon=True).start()
@@ -1148,7 +1231,7 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 get selected suspended 的函数负责实现本模块中的一项具体功能。
     def get_selected_suspended(self):
         sel = self.susp_tree.selection()
-        if not sel: messagebox.showwarning("提示","请先选择进程"); return []
+        if not sel: messagebox.showwarning(t("提示"),t("请先选择进程")); return []
         result = []
         for item in sel:
             vals = self.susp_tree.item(item, 'values')
@@ -1197,19 +1280,25 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 refresh whitelist display 的函数负责实现本模块中的一项具体功能。
     def refresh_whitelist_display(self, filter_text=""):
         self.wl_listbox.delete(0, "end")
+        self._wl_source_rows = []
         whitelist = load_whitelist()
         for item in whitelist:
-            name = item.get('name') or '未知'
-            path = item.get('path') or '未知'
+            raw_name = item.get('name')
+            name = raw_name or '未知'
+            raw_path = item.get('path')
+            path = raw_path or '未知'
             if not filter_text or filter_text.lower() in name.lower() or filter_text.lower() in path.lower():
-                self.wl_listbox.insert("end", f"{name} - {path}")
+                self._wl_source_rows.append(f"{name} - {path}")
+                display_name = raw_name or t("未知")
+                display_path = raw_path or t("未知")
+                self.wl_listbox.insert("end", f"{display_name} - {display_path}")
 
     # 说明：下面名为 remove whitelist item 的函数负责实现本模块中的一项具体功能。
     def remove_whitelist_item(self):
         sel = self.wl_listbox.curselection()
         if not sel: return
         idx = sel[0]
-        text = self.wl_listbox.get(idx)
+        text = self._wl_source_rows[idx]
         name, _, path = text.partition(" - ")
         wl = load_whitelist()
         new_wl = [w for w in wl if not (w.get('name')==name and w.get('path')==path)]
@@ -1225,9 +1314,9 @@ class VirusWiseApp(ctk.CTk):
             target = sys.executable if getattr(sys, 'frozen', False) else sys.argv[0]
             with open(bat_path, "w", encoding="gbk") as f:
                 f.write(f'@echo off\ncd /d "{BASE_DIR}"\nstart "" "{target}"')
-            messagebox.showinfo("提示", "桌面启动脚本已创建")
+            messagebox.showinfo(t("提示"), t("桌面启动脚本已创建"))
             main_log("已创建桌面快捷方式")
-        except Exception as e: messagebox.showerror("错误", str(e))
+        except Exception as e: messagebox.showerror(t("错误"), str(e))
 
     # 说明：下面名为 open quarantine 的函数负责实现本模块中的一项具体功能。
     def open_quarantine(self): os.startfile(QUARANTINE_DIR)
@@ -1235,7 +1324,7 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 manage autoruns 的函数负责实现本模块中的一项具体功能。
     def manage_autoruns(self):
         if not self.config.get('autoruns_prompted', False):
-            if not messagebox.askyesno("提示", "该功能由Microsoft提供，将下载Autoruns(2.8MB)。是否继续？"): return
+            if not messagebox.askyesno(t("提示"), t("该功能由Microsoft提供，将下载Autoruns(2.8MB)。是否继续？")): return
             self.config['autoruns_prompted'] = True; save_config(self.config)
         autoruns_zip = os.path.join(DATA_DIR, "Autoruns.zip")
         try:
@@ -1247,21 +1336,21 @@ class VirusWiseApp(ctk.CTk):
             if exe:
 
                 if not check_digital_signature(exe):
-                    messagebox.showerror("错误", "Autoruns 数字签名验证失败，已放弃执行，可能是文件被篡改")
+                    messagebox.showerror(t("错误"), t("Autoruns 数字签名验证失败，已放弃执行，可能是文件被篡改"))
                     return
                 os.startfile(exe)
             else:
                 os.startfile(DATA_DIR)
-        except Exception as e: messagebox.showerror("错误", str(e))
+        except Exception as e: messagebox.showerror(t("错误"), str(e))
 
     # 说明：下面名为 download autoruns 的函数负责实现本模块中的一项具体功能。
     def _download_autoruns(self, dest):
         r = requests.get("https://download.sysinternals.com/files/Autoruns.zip", stream=True, timeout=60)
-        if r.status_code != 200: raise RuntimeError("下载失败")
+        if r.status_code != 200: raise RuntimeError(t("下载失败"))
 
         ctype = r.headers.get('Content-Type', '')
         if 'zip' not in ctype.lower() and 'octet-stream' not in ctype.lower():
-            raise RuntimeError(f"下载内容类型异常: {ctype}")
+            raise RuntimeError(t("下载内容类型异常: {content_type}", content_type=ctype))
         with open(dest, "wb") as f:
             for chunk in r.iter_content(8192): f.write(chunk)
         return dest
@@ -1274,7 +1363,7 @@ class VirusWiseApp(ctk.CTk):
 
                 target = os.path.normpath(os.path.join(to, member.filename))
                 if not target.startswith(os.path.abspath(to) + os.sep) and target != os.path.abspath(to):
-                    raise RuntimeError(f"ZIP 条目路径不安全: {member.filename}")
+                    raise RuntimeError(t("ZIP 条目路径不安全: {filename}", filename=member.filename))
             z.extractall(to)
 
     # 说明：下面名为 find autoruns executable 的函数负责实现本模块中的一项具体功能。
@@ -1316,7 +1405,7 @@ class VirusWiseApp(ctk.CTk):
                         old.destroy()
                     except: pass
                 popup = ctk.CTkToplevel(self)
-                popup.title("千万别点"); popup.attributes("-topmost", True); popup.overrideredirect(True)
+                popup.title(t("千万别点")); popup.attributes("-topmost", True); popup.overrideredirect(True)
                 try:
                     from PIL import Image
                     if os.path.exists(alien_path):
@@ -1325,10 +1414,10 @@ class VirusWiseApp(ctk.CTk):
                     else:
                         ctk.CTkLabel(popup, text="👽").pack()
                 except: ctk.CTkLabel(popup, text="👽").pack()
-                ctk.CTkLabel(popup, text="你被骗了，你已急哭", font=("Arial",14,"bold"), text_color="red").pack()
+                ctk.CTkLabel(popup, text=t("你被骗了，你已急哭"), font=("Arial",14,"bold"), text_color="red", wraplength=240).pack()
                 sw = self.winfo_screenwidth(); sh = self.winfo_screenheight()
-                x = random.randint(0, max(0, sw-250)); y = random.randint(0, max(0, sh-200))
-                popup.geometry(f"250x200+{x}+{y}"); popup.lift()
+                x = random.randint(0, max(0, sw-250)); y = random.randint(0, max(0, sh-230))
+                popup.geometry(f"250x230+{x}+{y}"); popup.lift()
                 self._rick_popups.append(popup)
                 if not self._rick_cleanup_done:
                     self._rick_timer_id = self.after(1000, spawn)
@@ -1404,14 +1493,15 @@ class VirusWiseApp(ctk.CTk):
         drive = os.path.splitdrive(event.get('current') or '')[0]
         stage = event.get('stage')
         if stage == 'preflight':
-            text = '正在检查扫描范围内的压缩包'
+            text = t("正在检查扫描范围内的压缩包")
         elif stage == 'inventory':
-            text = '正在统计文件' if not scanned else '正在寻找下一批文件'
+            text = t("正在统计文件") if not scanned else t("正在寻找下一批文件")
         elif stage == 'loading':
-            text = '正在加载病毒库'
+            text = t("正在加载病毒库")
         else:
-            text = '正在扫描'
-        label = f"{text}{f' {drive}' if drive else ''} · 已扫 {scanned:,} · 命中 {hits:,} · 跳过 {skipped:,}"
+            text = t("正在扫描")
+        label = t("{status}{drive} · 已扫 {scanned:,} · 命中 {hits:,} · 跳过 {skipped:,}",
+                  status=text, drive=f' {drive}' if drive else '', scanned=scanned, hits=hits, skipped=skipped)
         pct = None
         now = time.monotonic()
         sample = self._clamav_rate_sample
@@ -1423,11 +1513,12 @@ class VirusWiseApp(ctk.CTk):
             self._clamav_rate_sample = (scanned, now)
         if total and scanned <= total:
             pct = min(99, scanned * 100 / total)
-            label += f" · 共 {total:,} 项"
+            label += t(" · 共 {total:,} 项", total=total)
             if scanned >= 10 and total > scanned and self._clamav_rate:
                 remaining = min(24 * 3600, math.ceil((total - scanned) / self._clamav_rate))
-                duration = f"{math.ceil(remaining / 60)} 分钟" if remaining >= 60 else f"{remaining} 秒"
-                label += f" · 预计剩余 {duration}"
+                duration = (t("{minutes} 分钟", minutes=math.ceil(remaining / 60)) if remaining >= 60
+                            else t("{seconds} 秒", seconds=remaining))
+                label += t(" · 预计剩余 {duration}", duration=duration)
         self._set_progress(pct, label)
 
     # 说明：下面名为 delayed start active defense 的函数负责实现本模块中的一项具体功能。
@@ -1440,7 +1531,7 @@ class VirusWiseApp(ctk.CTk):
 
                     # 说明：下面名为 check whitelist 的函数负责实现本模块中的一项具体功能。
                     def check_whitelist():
-                        if messagebox.askyesno("白名单记录", "白名单为空，是否开始30秒进程记录？"):
+                        if messagebox.askyesno(t("白名单记录"), t("白名单为空，是否开始30秒进程记录？")):
                             record_processes_for_30_seconds()
                         else:
                             main_log("跳过白名单记录")
@@ -1586,31 +1677,53 @@ class VirusWiseApp(ctk.CTk):
             item['quarantine_result'] = dict(result)
             item['remediation_state'] = result['status']
             item['error'] = result.get('error') or ''
-            archive = result.get('archive_path') or '无已发布归档'
+            archive = result.get('archive_path') or t("无已发布归档")
             if result['status'] == 'isolated':
                 removed.add(item_id)
-                self.scan_log_box.insert("end", f"已隔离 {item['path']} -> {archive}\n")
+                self.scan_log_box.insert("end", t("已隔离 {path} -> {archive}", path=item['path'], archive=archive) + "\n")
                 if item['error']:
-                    self.scan_log_box.insert("end", f"隔离清理提示: {item['error']}\n")
+                    self.scan_log_box.insert("end", t("隔离清理提示: {error}", error=item['error']) + "\n")
             else:
-                state = '已保存副本，但原文件未确认移除' if result['status'] == 'copied_not_removed' else '隔离失败，未确认移除原文件'
-                self.scan_log_box.insert("end", f"{state} {item['path']} -> {archive}: {item['error']}\n")
+                state = t("已保存副本，但原文件未确认移除") if result['status'] == 'copied_not_removed' else t("隔离失败，未确认移除原文件")
+                self.scan_log_box.insert("end", t("{state} {path} -> {archive}: {error}", state=state, path=item['path'], archive=archive, error=item['error']) + "\n")
 
         self.danger_files = [f for f in self.danger_files if f['item_id'] not in removed]
         for item_id in removed:
             self._selection.pop(item_id, None)
         self.refresh_list()
         if removed:
-            self.scan_log_box.insert("end", f"已隔离 {len(removed)} 个文件\n")
+            self.scan_log_box.insert("end", t("已隔离 {count} 个文件", count=len(removed)) + "\n")
 
     # 说明：下面名为 result text 的函数负责实现本模块中的一项具体功能。
     @staticmethod
     def _result_text(item):
-        label = os.path.basename(item.get('path') or '') or item.get('engine', '扫描结果')
-        detail = ' '.join(str(part) for part in (item.get('type'), item.get('error')) if part)
-        remediation = {'copied_not_removed': '仅保存副本，原文件未确认移除',
-                       'failed': '隔离失败', 'isolated': '已隔离'}.get(item.get('remediation_state'), '')
-        return f"{label} [{item['status']}] {remediation} {detail} 恶意({item.get('malicious', '-')})"
+        label = os.path.basename(item.get('path') or '') or item.get('engine', t("扫描结果"))
+        result_type = item.get('type')
+        if item.get('engine') == 'VirusTotal':
+            result_type = {
+                "白名单跳过（未经扫描）": t("白名单跳过（未经扫描）"),
+                "恶意": t("恶意"),
+                "恶意(上传分析)": t("恶意(上传分析)"),
+                "未达到报警阈值": t("未达到报警阈值"),
+                "未达到报警阈值(上传分析)": t("未达到报警阈值(上传分析)"),
+            }.get(result_type, result_type)
+        detail = ' '.join(str(part) for part in (result_type, item.get('error')) if part)
+        remediation = {'copied_not_removed': t("仅保存副本，原文件未确认移除"),
+                       'failed': t("隔离失败"), 'isolated': t("已隔离")}.get(item.get('remediation_state'), '')
+        status = {
+            "completed": t("已完成"),
+            "pending": t("等待结果"),
+            "partial": t("部分完成"),
+            "unknown": t("未判定"),
+            "failed": t("失败"),
+            "cancelled": t("已取消"),
+            "timeout": t("超时"),
+            "unavailable": t("不可用"),
+            "not_found": t("未收录"),
+            "skipped": t("已跳过"),
+        }.get(item['status'], item['status'])
+        return t("{label} [{status}] {remediation} {detail} 恶意({malicious})", label=label, status=status,
+                 remediation=remediation, detail=detail, malicious=item.get('malicious', '-'))
 
     # 说明：下面名为 refresh list 的函数负责实现本模块中的一项具体功能。
     def refresh_list(self):
@@ -1662,7 +1775,7 @@ class VirusWiseApp(ctk.CTk):
             if cancel.is_set() or self._closing:
                 return
             valid = check_digital_signature(path)
-            updates.append((item_id, text + (" 签名有效" if valid else " 签名无效或无法验证")))
+            updates.append((item_id, text + (t(" 签名有效") if valid else t(" 签名无效或无法验证"))))
         self._post_scan_event(scan_id, "signatures", (generation, updates), cancel)
 
     # 说明：下面名为 start scan thread 的函数负责实现本模块中的一项具体功能。
@@ -1671,8 +1784,17 @@ class VirusWiseApp(ctk.CTk):
         return {"ClamAV": ("单文件", "文件夹", "自定义", "全盘"),
                 "VirusTotal": ("单文件", "文件夹")}.get(engine, ())
 
+    def _scan_mode_labels(self, engine):
+        labels = {
+            "单文件": t("单文件"),
+            "文件夹": t("文件夹"),
+            "自定义": t("自定义"),
+            "全盘": t("全盘"),
+        }
+        return tuple(labels[mode] for mode in self._scan_modes(engine))
+
     def _on_scan_engine_changed(self, engine):
-        choices = self._scan_modes(engine)
+        choices = self._scan_mode_labels(engine)
         if not choices:
             return
         self.scan_mode.configure(values=list(choices))
@@ -1705,7 +1827,7 @@ class VirusWiseApp(ctk.CTk):
             self._clamav_cancel_btn.configure(state="disabled" if self._clamav_job[0].is_set() else "normal")
             self._clamav_cancel_btn.pack(side="left")
         if not ready and not busy:
-            text = "准备病毒库" if status == 'database_missing' else "一键部署 ClamAV"
+            text = t("准备病毒库") if status == 'database_missing' else t("一键部署 ClamAV")
             self._clamav_deploy_btn.configure(text=text, state="disabled" if self.scanning else "normal")
             self._clamav_deploy_btn.pack(side="left")
 
@@ -1714,12 +1836,12 @@ class VirusWiseApp(ctk.CTk):
             return
         current = self._clamav_info or clamav_paths(self.config)
         engine_dir = filedialog.askdirectory(
-            parent=self, title="选择自定义 ClamAV 程序目录（包含 clamscan.exe）",
+            parent=self, title=t("选择自定义 ClamAV 程序目录（包含 clamscan.exe）"),
             initialdir=current.get('engine_dir') or None, mustexist=True)
         if not engine_dir or self._closing:
             return
         database_dir = filedialog.askdirectory(
-            parent=self, title="选择官方 ClamAV 病毒库目录（包含 CVD 与签名）",
+            parent=self, title=t("选择官方 ClamAV 病毒库目录（包含 CVD 与签名）"),
             initialdir=current.get('database_dir') or engine_dir, mustexist=True)
         if database_dir and not self._closing:
             self._start_clamav_setup('custom', (engine_dir, database_dir))
@@ -1733,7 +1855,7 @@ class VirusWiseApp(ctk.CTk):
     def _cancel_clamav_setup(self):
         if self._clamav_job is not None:
             self._clamav_job[0].set()
-            self._clamav_message = "正在取消 ClamAV 准备…"
+            self._clamav_message = t("正在取消 ClamAV 准备…")
             self._refresh_clamav_panel()
 
     def _start_clamav_setup(self, operation, paths=None):
@@ -1741,13 +1863,13 @@ class VirusWiseApp(ctk.CTk):
             return
         cancel = threading.Event()
         self._clamav_job = (cancel, operation)
-        self._clamav_message = "正在准备 ClamAV…" if operation == 'deploy' else "正在验证 ClamAV 和病毒库…"
+        self._clamav_message = t("正在准备 ClamAV…") if operation == 'deploy' else t("正在验证 ClamAV 和病毒库…")
         self._refresh_clamav_panel()
         try:
             self._start_scan_worker(self._clamav_setup_worker, cancel, operation, paths, self._clamav_info)
         except (RuntimeError, OSError) as exc:
             self._clamav_job = None
-            self._clamav_message = f"无法开始准备 ClamAV：{exc}"
+            self._clamav_message = t("无法开始准备 ClamAV：{error}", error=exc)
             self._refresh_clamav_panel()
 
     def _clamav_setup_worker(self, cancel, operation, paths, existing):
@@ -1772,18 +1894,42 @@ class VirusWiseApp(ctk.CTk):
                                                  custom=result.get('custom', False), expected=saved,
                                                  cancel_event=cancel)
                     if not written:
-                        result = dict(result, message="ClamAV 已就绪；另一窗口修改了保存位置，本次可直接扫描。")
+                        result = dict(result, message="ClamAV 已就绪；另一窗口修改了保存位置，本次可直接扫描。", ui_message=t("ClamAV 已就绪；另一窗口修改了保存位置，本次可直接扫描。"))
                 except InterruptedError:
                     raise
                 except (OSError, ValueError) as exc:
-                    result = dict(result, message=f"ClamAV 已就绪，但未保存位置：{exc}")
+                    result = dict(result, message=f"ClamAV 已就绪，但未保存位置：{exc}", ui_message=t("ClamAV 已就绪，但未保存位置：{error}", error=exc))
             elif cancel.is_set() and result['status'] == 'ready':
-                result = dict(status='cancelled', message="已取消保存 ClamAV 位置，重启后可重新识别。")
+                result = dict(status='cancelled', message="已取消保存 ClamAV 位置，重启后可重新识别。", ui_message=t("已取消保存 ClamAV 位置，重启后可重新识别。"))
         except InterruptedError:
-            result = dict(status='cancelled', message="已取消准备 ClamAV。")
+            result = dict(status='cancelled', message="已取消准备 ClamAV。", ui_message=t("已取消准备 ClamAV。"))
         except Exception as exc:
-            result = dict(status='failed', message=f"ClamAV 准备失败：{exc}")
+            result = dict(status='failed', message=f"ClamAV 准备失败：{exc}", ui_message=t("ClamAV 准备失败：{error}", error=exc))
         self._clamav_events.put((cancel, 'done', result))
+
+    @staticmethod
+    def _clamav_setup_display(message):
+        # Only known UI messages are translated; diagnostic details pass through verbatim.
+        return {
+            "ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。": t("ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。"),
+            "未找到受保护的 ClamAV 1.5.5 x64 引擎。": t("未找到受保护的 ClamAV 1.5.5 x64 引擎。"),
+            "已有兼容的 ClamAV 引擎；缺少完整的官方签名病毒库。": t("已有兼容的 ClamAV 引擎；缺少完整的官方签名病毒库。"),
+            "ClamAV 无法验证或加载所选病毒库的官方分离签名。": t("ClamAV 无法验证或加载所选病毒库的官方分离签名。"),
+            "ClamAV 位置不受信任；请使用受保护的 Program Files 下的目录。": t("ClamAV 位置不受信任；请使用受保护的 Program Files 下的目录。"),
+            "已取消 ClamAV 操作。": t("已取消 ClamAV 操作。"),
+            "ClamAV 操作超时。": t("ClamAV 操作超时。"),
+            "ClamAV 输出超出安全限制。": t("ClamAV 输出超出安全限制。"),
+            "校验本机缓存的 ClamAV 发布 ZIP…": t("校验本机缓存的 ClamAV 发布 ZIP…"),
+            "下载 Cisco 的固定版本 ClamAV ZIP…": t("下载 Cisco 的固定版本 ClamAV ZIP…"),
+            "在受保护的暂存目录中检查并解压已验证的 ZIP…": t("在受保护的暂存目录中检查并解压已验证的 ZIP…"),
+            "验证官方分离签名，并测试 ClamAV 病毒库加载…": t("验证官方分离签名，并测试 ClamAV 病毒库加载…"),
+            "在受保护的暂存目录中验证本机缓存病毒库…": t("在受保护的暂存目录中验证本机缓存病毒库…"),
+            "本机缓存缺失或未通过验证；将尝试获取官方病毒库。": t("本机缓存缺失或未通过验证；将尝试获取官方病毒库。"),
+            "通过已验证的 FreshClam 获取官方签名病毒库…": t("通过已验证的 FreshClam 获取官方签名病毒库…"),
+            "检查现有 ClamAV 安装…": t("检查现有 ClamAV 安装…"),
+            "检查已通过，正在发布托管 ClamAV 文件…": t("检查已通过，正在发布托管 ClamAV 文件…"),
+            "ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。 受保护的临时目录未能完全清理。": t("ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。 受保护的临时目录未能完全清理。"),
+        }.get(message, message)
 
     def _drain_clamav_events(self):
         # Worker events are independent of the selected scan and never call Tk.
@@ -1796,24 +1942,24 @@ class VirusWiseApp(ctk.CTk):
                 continue
             if kind == 'progress':
                 if not cancel.is_set():
-                    self._clamav_message = str(data)
+                    self._clamav_message = self._clamav_setup_display(str(data))
             else:
                 operation = self._clamav_job[1]
                 self._clamav_job = None
                 if (data['status'] == 'ready' or operation == 'discover' or
                         (data['status'] == 'database_missing' and (self._clamav_info or {}).get('status') != 'ready')):
                     self._clamav_info = data
-                self._clamav_message = data.get('message', '')
+                self._clamav_message = data.get('ui_message') or self._clamav_setup_display(data.get('message', ''))
                 if data['status'] != 'ready' and (self._clamav_info or {}).get('status') == 'ready':
-                    self._clamav_message += " 原 ClamAV 位置仍可用。"
+                    self._clamav_message += t(" 原 ClamAV 位置仍可用。")
             self._refresh_clamav_panel()
 
     def _choose_clamav_targets(self):
         dialog = ctk.CTkToplevel(self)
-        dialog.title("选择自定义扫描范围")
-        dialog.geometry("580x340")
+        dialog.title(t("选择自定义扫描范围"))
+        dialog.geometry("590x340")
         dialog.transient(self)
-        ctk.CTkLabel(dialog, text="可以添加多个文件、文件夹或本机盘符。").pack(anchor="w", padx=12, pady=8)
+        ctk.CTkLabel(dialog, text=t("可以添加多个文件、文件夹或本机盘符。")).pack(anchor="w", padx=12, pady=8)
         entries = tk.Listbox(dialog, selectmode=tk.EXTENDED, exportselection=False)
         entries.pack(fill="both", expand=True, padx=12)
         controls = ctk.CTkFrame(dialog)
@@ -1845,12 +1991,12 @@ class VirusWiseApp(ctk.CTk):
                 chosen.extend(paths)
                 dialog.destroy()
 
-        ctk.CTkButton(controls, text="添加文件", width=90,
+        ctk.CTkButton(controls, text=t("添加文件"), width=95,
                       command=lambda: add(filedialog.askopenfilenames(parent=dialog))).pack(side="left", padx=3)
-        ctk.CTkButton(controls, text="添加文件夹 / 盘", width=130, command=choose_folder).pack(side="left", padx=3)
-        ctk.CTkButton(controls, text="移除选中", width=90, command=remove).pack(side="left", padx=3)
-        ctk.CTkButton(controls, text="取消", width=65, command=dialog.destroy).pack(side="right", padx=3)
-        confirm = ctk.CTkButton(controls, text="开始扫描", width=85, state="disabled", command=finish)
+        ctk.CTkButton(controls, text=t("添加文件夹 / 盘"), width=140, command=choose_folder).pack(side="left", padx=3)
+        ctk.CTkButton(controls, text=t("移除选中"), width=125, command=remove).pack(side="left", padx=3)
+        ctk.CTkButton(controls, text=t("取消"), width=65, command=dialog.destroy).pack(side="right", padx=3)
+        confirm = ctk.CTkButton(controls, text=t("开始扫描"), width=90, state="disabled", command=finish)
         confirm.pack(side="right", padx=3)
         dialog.wait_visibility()
         dialog.grab_set()
@@ -1859,11 +2005,12 @@ class VirusWiseApp(ctk.CTk):
 
     def start_scan_thread(self):
         if self.scanning or self._closing:
-            messagebox.showinfo("提示", "已有扫描任务正在运行或程序正在关闭")
+            messagebox.showinfo(t("提示"), t("已有扫描任务正在运行或程序正在关闭"))
             return
-        engine, mode = self.scan_engine.get(), self.scan_mode.get()
+        engine, selected_mode = self.scan_engine.get(), self.scan_mode.get()
+        mode = dict(zip(self._scan_mode_labels(engine), self._scan_modes(engine))).get(selected_mode)
         if mode not in self._scan_modes(engine):
-            messagebox.showinfo("提示", "请选择有效的扫描范围")
+            messagebox.showinfo(t("提示"), t("请选择有效的扫描范围"))
             return
         target = None
         allow_upload = False
@@ -1871,18 +2018,15 @@ class VirusWiseApp(ctk.CTk):
         clamav_scope = None
         if engine == "VirusTotal":
             if not self.config.get('apikey', '').strip():
-                messagebox.showerror("提示", "API Key为空")
+                messagebox.showerror(t("提示"), t("API Key为空"))
                 return
             target = (filedialog.askopenfilename(parent=self) if mode == "单文件"
                       else filedialog.askdirectory(parent=self, mustexist=True))
             if not target:
                 return
             allow_upload = messagebox.askyesno(
-                "本次任务的文件上传授权",
-                f"默认仅向VirusTotal发送文件SHA256进行查询。\n目标: {target}\n\n"
-                "是否允许本次任务将未收录且不超过30MB的文件完整上传？"
-                "文件夹模式包含其子目录。文件内容可能与第三方安全研究人员共享，"
-                "请勿上传敏感文件。选择‘否’仍会进行哈希查询。",
+                t("本次任务的文件上传授权"),
+                t("默认仅向VirusTotal发送文件SHA256进行查询。\n目标: {target}\n\n是否允许本次任务将未收录且不超过30MB的文件完整上传？文件夹模式包含其子目录。文件内容可能与第三方安全研究人员共享，请勿上传敏感文件。选择‘否’仍会进行哈希查询。", target=target),
                 default="no")
             scan_func = self.single_file_scan if mode == "单文件" else self.folder_scan
         elif engine == "ClamAV":
@@ -1902,7 +2046,7 @@ class VirusWiseApp(ctk.CTk):
                 return
             scan_func = self._scan_clamav_path
         else:
-            messagebox.showinfo("提示", "请选择有效的扫描模式")
+            messagebox.showinfo(t("提示"), t("请选择有效的扫描模式"))
             return
         if self._closing:
             return
@@ -1918,28 +2062,28 @@ class VirusWiseApp(ctk.CTk):
         self.prepare_scan_ui()
         self.scanning = True
         self._refresh_clamav_panel()
-        self._set_progress(None, "正在准备扫描")
+        self._set_progress(None, t("正在准备扫描"))
         self.cancel_btn.configure(state="normal")
         try:
             self._start_scan_worker(self._safe_scan, scan_func, target, task)
         except Exception as exc:
-            self._finish_scan({'results': [], 'status': 'failed', 'message': f"无法启动扫描: {exc}"})
+            self._finish_scan({'results': [], 'status': 'failed', 'message': f"无法启动扫描: {exc}", 'ui_message': t("无法启动扫描: {error}", error=exc)})
 
     # 说明：下面名为 cancel scan 的函数负责实现本模块中的一项具体功能。
     def cancel_scan(self):
         if self.scanning:
             self._scan_cancel.set()
             self.cancel_btn.configure(state="disabled")
-            self._set_progress(self._progress_value, "正在取消…")
+            self._set_progress(self._progress_value, t("正在取消…"))
 
     # 说明：下面名为 safe scan 的函数负责实现本模块中的一项具体功能。
     def _safe_scan(self, scan_func, target, task):
         try:
             outcome = scan_func(target, task)
         except Exception as exc:
-            outcome = {'results': [], 'status': 'failed', 'message': f"扫描失败: {exc}"}
+            outcome = {'results': [], 'status': 'failed', 'message': f"扫描失败: {exc}", 'ui_message': t("扫描失败: {error}", error=exc)}
         if task['cancel'].is_set() and outcome['status'] != 'cancelled':
-            outcome = dict(outcome, status='cancelled', message="已取消 · 保留已扫描结果")
+            outcome = dict(outcome, status='cancelled', message="已取消 · 保留已扫描结果", ui_message=t("已取消 · 保留已扫描结果"))
         self._post_scan_event(task['scan_id'], "done", outcome)
 
     # 说明：下面名为 finish scan 的函数负责实现本模块中的一项具体功能。
@@ -1959,17 +2103,65 @@ class VirusWiseApp(ctk.CTk):
             self._scan_details_btn.pack(side="left", padx=5)
         unresolved = sum(f['status'] != 'completed' for f in self.scan_results)
         malicious = sum(f['verdict'] == 'malicious' for f in self.scan_results)
-        message = outcome.get('message') or f"命中 {malicious} 项 · 未判定或失败 {unresolved} 项"
+        message = outcome.get('ui_message') or self._scan_summary_display(outcome) or t("命中 {hits} 项 · 未判定或失败 {unresolved} 项", hits=malicious, unresolved=unresolved)
         self.scan_log_box.insert("end", message + "\n")
         self._set_progress(100 if outcome['status'] == 'completed' else self._progress_value, "")
         self.refresh_list()
+
+    @staticmethod
+    def _scan_summary_display(outcome):
+        message = outcome.get('message') or ''
+        labels = {
+            "扫描时限无效": t("扫描时限无效"),
+            "ClamAV 需要原生 Windows x64": t("ClamAV 需要原生 Windows x64"),
+            "无法验证 Program Files 中的 ClamAV 安装": t("无法验证 Program Files 中的 ClamAV 安装"),
+            "缺少官方病毒库或分离签名": t("缺少官方病毒库或分离签名"),
+            "病毒库加载或签名校验失败": t("病毒库加载或签名校验失败"),
+            "需要官方 ClamAV 1.5.5 Windows x64 引擎": t("需要官方 ClamAV 1.5.5 Windows x64 引擎"),
+            "无法在 Windows 安全限制下启动 ClamAV": t("无法在 Windows 安全限制下启动 ClamAV"),
+            "无法安全读取目标": t("无法安全读取目标"),
+            "已取消 · 保留已扫描结果": t("已取消 · 保留已扫描结果"),
+            "扫描超时": t("扫描超时"),
+            "ClamAV 输出超限": t("ClamAV 输出超限"),
+            "ClamAV 未确认完整覆盖": t("ClamAV 未确认完整覆盖"),
+            "没有可扫描的文件": t("没有可扫描的文件"),
+            "扫描批次超限": t("扫描批次超限"),
+            "扫描目标发生变化": t("扫描目标发生变化"),
+            "无法清理本次扫描的临时解包目录": t("无法清理本次扫描的临时解包目录"),
+            "无法安全建立临时解包目录": t("无法安全建立临时解包目录"),
+            "扫描完成": t("扫描完成"),
+            "扫描不完整": t("扫描不完整"),
+            "扫描失败": t("扫描失败"),
+            "扫描不可用": t("扫描不可用"),
+            "ClamAV 未返回可用说明": t("ClamAV 未返回可用说明"),
+            "客户端协作式等待已停止；不能据此认定远端或系统服务已停止扫描": t("客户端协作式等待已停止；不能据此认定远端或系统服务已停止扫描"),
+        }
+        if message in labels:
+            return labels[message]
+        if outcome.get('engine') != 'clamav':
+            return message
+        summary, daily_marker, daily_detail = message.partition(' 日库版本：')
+        label, separator, _ = summary.partition(' · 已扫描 ')
+        report = outcome.get('clamav') or {}
+        stats = report.get('statistics') or {}
+        if label not in labels or (separator and not all(
+                key in stats for key in ('confirmed_files', 'hit_files', 'skipped_files'))):
+            return message
+        result = t("{label} · 已扫描 {scanned:,} 项 · 命中 {hits:,} · 跳过 {skipped:,}", label=labels[label],
+                   scanned=stats['confirmed_files'], hits=stats['hit_files'], skipped=stats['skipped_files']) if separator else labels[label]
+        daily = (report.get('database') or {}).get('daily.cvd') or {}
+        if daily_marker and 'version' in daily and 'build_time' in daily:
+            result += t(" 日库版本：{version}（{date} UTC）。", version=daily['version'], date=daily['build_time'][:10])
+        elif daily_marker:
+            result += daily_marker + daily_detail
+        return result
 
     def _show_scan_details(self):
         details = self._clamav_details
         if not details or self._closing:
             return
         dialog = ctk.CTkToplevel(self)
-        dialog.title("ClamAV 扫描详情")
+        dialog.title(t("ClamAV 扫描详情"))
         dialog.geometry("610x380")
         dialog.transient(self)
         box = ctk.CTkTextbox(dialog, wrap="word")
@@ -1979,28 +2171,29 @@ class VirusWiseApp(ctk.CTk):
 
     @staticmethod
     def _format_clamav_details(details):
-        reasons = {"not_fixed_volume": "不是本机固定盘", "unsupported_volume_mount": "没有独立盘符",
-                   "volume_enumeration_error": "无法枚举卷", "engine_unreadable": "引擎无法读取",
-                   "unfinished_batch": "批次未完成", "not_accessible": "无法读取", "target_unreadable": "无法读取目标",
-                   "unsafe_path": "路径不受支持", "unreadable_or_unsafe_entry": "无法读取或链接路径",
-                   "encrypted": "加密内容", "archive_limit": "归档超限", "broken_content": "文件损坏",
-                   "archive_declined": "未授权扫描压缩包", "archive_setup_error": "无法创建压缩包临时目录",
-                   "archive_authorization_error": "压缩包确认失败", "archive_cleanup_error": "解包临时目录未能清理",
-                   "file_size_limit": "超过 1 GiB", "too_small_to_scan": "文件太小",
-                   "directory_limit": "目录层级超限", "target_changed": "扫描期间文件变化",
-                   "incomplete_coverage": "该批扫描未完成"}
+        reasons = {"not_fixed_volume": t("不是本机固定盘"), "unsupported_volume_mount": t("没有独立盘符"),
+                   "volume_enumeration_error": t("无法枚举卷"), "engine_unreadable": t("引擎无法读取"),
+                   "unfinished_batch": t("批次未完成"), "not_accessible": t("无法读取"), "target_unreadable": t("无法读取目标"),
+                   "unsafe_path": t("路径不受支持"), "unreadable_or_unsafe_entry": t("无法读取或链接路径"),
+                   "encrypted": t("加密内容"), "archive_limit": t("归档超限"), "broken_content": t("文件损坏"),
+                   "archive_declined": t("未授权扫描压缩包"), "archive_setup_error": t("无法创建压缩包临时目录"),
+                   "archive_authorization_error": t("压缩包确认失败"), "archive_cleanup_error": t("解包临时目录未能清理"),
+                   "file_size_limit": t("超过 1 GiB"), "too_small_to_scan": t("文件太小"),
+                   "directory_limit": t("目录层级超限"), "target_changed": t("扫描期间文件变化"),
+                   "incomplete_coverage": t("该批扫描未完成")}
         def counts(stats):
             scanned = stats.get('confirmed_files', stats.get('scanned', stats.get('scanned_files'))) or 0
             hits = stats.get('hit_files', stats.get('hits', stats.get('infected_files'))) or 0
             skipped = stats.get('skipped_files', stats.get('skipped')) or 0
-            return f"已扫 {scanned:,} · 命中 {hits:,} · 跳过 {skipped:,}"
+            return t("已扫 {scanned:,} · 命中 {hits:,} · 跳过 {skipped:,}", scanned=scanned, hits=hits, skipped=skipped)
         lines = [counts(details.get('statistics') or {})]
         for name, stats in (details.get('volumes') or {}).items():
             lines.append(f"{name}  {counts(stats)}")
         skipped = details.get('skip_counts') or {}
         if skipped:
-            lines.append("\n跳过原因")
-            lines.extend(f"{reasons.get(reason, reason)}：{count:,}" for reason, count in skipped.items())
+            lines.append("\n" + t("跳过原因"))
+            lines.extend(t("{reason}：{count:,}", reason=reasons.get(reason, reason), count=count)
+                         for reason, count in skipped.items())
         for issue in ('archive_setup_error', 'archive_authorization_error', 'archive_cleanup_error'):
             if issue in (details.get('issues') or ()) and issue not in skipped:
                 lines.append(reasons[issue])
@@ -2032,7 +2225,7 @@ class VirusWiseApp(ctk.CTk):
                 completed += 1
                 event['result']['scan_id'] = task['scan_id']
                 self._post_scan_event(task['scan_id'], "progress", (
-                    0, f"扫描中，已完成 {completed} 项: {os.path.basename(event['result']['path'])}"))
+                    0, t("扫描中，已完成 {count} 项: {name}", count=completed, name=os.path.basename(event['result']['path']))))
 
         outcome = scan_path(
             target, 'virustotal', allow_network=task.get('allow_network', False),
@@ -2049,8 +2242,8 @@ class VirusWiseApp(ctk.CTk):
         try:
             if not self._closing and not request['cancel'].is_set():
                 request['allowed'] = messagebox.askyesno(
-                    "确认压缩包扫描",
-                    "有压缩包，扫描可能较慢。\n\n是否检查压缩包内容？选择「否」会跳过压缩包，继续扫描其他文件。",
+                    t("确认压缩包扫描"),
+                    t("有压缩包，扫描可能较慢。\n\n是否检查压缩包内容？选择「否」会跳过压缩包，继续扫描其他文件。"),
                     parent=self, default="no") is True
         finally:
             request['answered'].set()
@@ -2070,7 +2263,7 @@ class VirusWiseApp(ctk.CTk):
         scan_id = task['scan_id']
         engine_dir, database_dir = task['clamav_paths']
         scope = task.get('clamav_scope')
-        self._post_scan_event(scan_id, "progress", (None, "正在准备 ClamAV 扫描"), task['cancel'])
+        self._post_scan_event(scan_id, "progress", (None, t("正在准备 ClamAV 扫描")), task['cancel'])
 
         def on_event(event):
             if event.get('type') == 'progress':
@@ -2089,13 +2282,13 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 single file scan 的函数负责实现本模块中的一项具体功能。
     def single_file_scan(self, target, task):
         if not os.path.isfile(target):
-            return {'results': [], 'status': 'failed', 'message': '目标不是有效文件'}
+            return {'results': [], 'status': 'failed', 'message': "目标不是有效文件", 'ui_message': t("目标不是有效文件")}
         return self._scan_vt_path(target, task, 20)
 
     # 说明：下面名为 folder scan 的函数负责实现本模块中的一项具体功能。
     def folder_scan(self, target, task):
         if not os.path.isdir(target):
-            return {'results': [], 'status': 'failed', 'message': '目标不是有效文件夹'}
+            return {'results': [], 'status': 'failed', 'message': "目标不是有效文件夹", 'ui_message': t("目标不是有效文件夹")}
         return self._scan_vt_path(target, task, 6)
 
     # 说明：下面名为 destroy 的函数负责实现本模块中的一项具体功能。
@@ -2107,7 +2300,7 @@ class VirusWiseApp(ctk.CTk):
             if (self._update_ready_session is not update_session
                     or cancel is None or cancel.is_set()):
                 return
-            failure = None
+            failure = display_failure = None
             if self._update_blocked_by_work():
                 failure = self._update_busy_message()
             else:
@@ -2115,10 +2308,11 @@ class VirusWiseApp(ctk.CTk):
                     update_session.commit()
                 except Exception as exc:
                     failure = f"无法提交更新：{exc}"
+                    display_failure = t("无法提交更新：{error}", error=exc)
             if failure is not None:
                 cancel.set()
                 self._cancel_update_session(update_session)
-                self._report_update_failure(failure)
+                self._report_update_failure(failure, display_message=display_failure)
                 return
         else:
 
@@ -2129,7 +2323,7 @@ class VirusWiseApp(ctk.CTk):
                 self._close_prompt_open = True
                 try:
                     confirmed = messagebox.askyesno(
-                        "服务操作尚未确认", "后台服务操作尚未返回。关闭窗口不会撤回已提交的请求，结果可能无法显示。\n仍要关闭吗？",
+                        t("服务操作尚未确认"), t("后台服务操作尚未返回。关闭窗口不会撤回已提交的请求，结果可能无法显示。\n仍要关闭吗？"),
                         parent=self)
                 finally:
                     self._close_prompt_open = False
@@ -2168,15 +2362,15 @@ class VirusWiseApp(ctk.CTk):
     def _wait_for_scan_workers(self, deadline):
         alive = [worker for worker in self._scan_workers if worker.is_alive()]
         if alive and time.monotonic() < deadline:
-            self._set_progress(self._progress_value, "正在取消后台扫描…")
+            self._set_progress(self._progress_value, t("正在取消后台扫描…"))
             self.after(50, lambda: self._wait_for_scan_workers(deadline))
             return
 
         if alive or self._shutdown_during_scan:
             messagebox.showwarning(
-                "关闭时的扫描状态",
-                "已请求取消扫描。"
-                + (" 后台任务尚未退出。" if alive else ""))
+                t("关闭时的扫描状态"),
+                t("已请求取消扫描。")
+                + (t(" 后台任务尚未退出。") if alive else ""))
         if getattr(sys, 'app', None) is self:
             sys.app = None
         super().destroy()

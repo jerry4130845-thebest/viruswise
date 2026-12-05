@@ -25,7 +25,9 @@ def setup_exception_handler(crash_log):
             pass
         try:
             from tkinter import messagebox
-            messagebox.showerror("程序崩溃", f"启动失败，日志已保存至:\n{crash_log}\n\n{tb_text[:600]}")
+            from ui.i18n import t
+            messagebox.showerror(t("程序崩溃"), t("启动失败，日志已保存至:\n{path}\n\n{details}",
+                                               path=crash_log, details=tb_text[:600]))
         except Exception:
             print("CRASH LOG SAVED TO:", crash_log)
             print(tb_text)
@@ -207,6 +209,11 @@ def _install_elevated():
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     post_update = len(args) == 2 and args[0] == "--post-update"
+    if not args or post_update:
+        from ui.i18n import LANGUAGE_CONFIG_KEY, set_locale
+        from utils.config import load_config
+
+        set_locale(load_config().get(LANGUAGE_CONFIG_KEY, "zh-CN"))
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return _dispatch(args)
 
@@ -221,7 +228,11 @@ def main(argv=None):
         except (OSError, ValueError, UpdateError) as exc:
             if not args:
                 import ctypes
-                ctypes.windll.user32.MessageBoxW(None, str(exc), "VirusWise 更新", 0x30)
+                from ui.i18n import t
+
+                ctypes.windll.user32.MessageBoxW(
+                    None, t("更新状态阻止启动。\n\n{details}", details=str(exc)),
+                    t("VirusWise 更新"), 0x30)
                 return 5
             return _error("update_gate", 5, str(exc))
         return _run_gui(launch) if post_update else _dispatch(args)
