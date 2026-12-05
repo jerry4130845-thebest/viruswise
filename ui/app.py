@@ -207,7 +207,8 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 build ui 的函数负责实现本模块中的一项具体功能。
     def _build_ui(self):
-        self.nav_frame = ctk.CTkFrame(self, width=174, corner_radius=0)
+        nav_button_width = 174
+        self.nav_frame = ctk.CTkFrame(self, width=nav_button_width + 20, corner_radius=0)
         self.nav_frame.pack(side="left", fill="y")
         self.nav_frame.pack_propagate(False)
 
@@ -220,13 +221,13 @@ class VirusWiseApp(ctk.CTk):
             (t("📃 白名单"), self.show_whitelist),
         ]
         for text, cmd in nav_buttons:
-            btn = ctk.CTkButton(self.nav_frame, text=text, command=cmd, width=154)
+            btn = ctk.CTkButton(self.nav_frame, text=text, command=cmd, width=nav_button_width)
             btn.pack(pady=5, padx=10)
 
         self.update_check_btn = ctk.CTkButton(
-            self.nav_frame, text=t("检查更新"), command=self.check_updates, width=154)
+            self.nav_frame, text=t("检查更新"), command=self.check_updates, width=nav_button_width)
         self.update_check_btn.pack(side="bottom", padx=10, pady=10)
-        ctk.CTkButton(self.nav_frame, text=t("关于"), command=self.show_about, width=154).pack(
+        ctk.CTkButton(self.nav_frame, text=t("关于"), command=self.show_about, width=nav_button_width).pack(
             side="bottom", padx=10)
 
         self.content_frame = ctk.CTkFrame(self)

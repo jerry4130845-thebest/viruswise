@@ -1,14 +1,23 @@
 """Language selection for VirusWise's desktop UI (independent of the OS locale).
 
-Chinese source templates are kept at the call sites and double as the fallback.
-The English catalog uses named placeholders so user data is never a lookup key.
+Chinese source templates are the keys and the final fallback. Named placeholders
+keep user data out of translation lookups.
 """
 from types import MappingProxyType
+
+from ui.i18n_de import MESSAGES as _GERMAN
+from ui.i18n_es import MESSAGES as _SPANISH
+from ui.i18n_ja import MESSAGES as _JAPANESE
+from ui.i18n_ko import MESSAGES as _KOREAN
 
 
 LANGUAGE_CONFIG_KEY = "ui_language"
 DEFAULT_LOCALE = "zh-CN"
-LANGUAGE_NAMES = MappingProxyType({"en": "English", DEFAULT_LOCALE: "中文"})
+LANGUAGE_NAMES = MappingProxyType({
+    "en": "English", DEFAULT_LOCALE: "中文",
+    "ja": "日本語", "ko": "한국어", "de": "Deutsch", "es": "Español",
+})
+_TRANSLATIONS = {"ja": _JAPANESE, "ko": _KOREAN, "de": _GERMAN, "es": _SPANISH}
 _locale = DEFAULT_LOCALE
 
 
@@ -24,7 +33,12 @@ def set_locale(code):
 
 
 def t(source, /, **values):
-    template = _ENGLISH.get(source, source) if _locale == "en" else source
+    template = source
+    if _locale != DEFAULT_LOCALE:
+        catalog = _TRANSLATIONS.get(_locale)
+        template = catalog.get(source) if catalog is not None else None
+        if template is None:
+            template = _ENGLISH.get(source, source)
     return template.format(**values) if values else template
 
 
