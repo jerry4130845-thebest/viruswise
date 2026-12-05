@@ -32,6 +32,9 @@ from core.scoring import ProcessAnalyzer, ProcessScoreTracker
 from core.active_defense import ActiveDefense
 from ui.i18n import LANGUAGE_CONFIG_KEY, LANGUAGE_NAMES, normalize_locale, set_locale, t
 from ui.theme import THEME_PRESETS, apply_startup_theme
+from ui.tool_icons import tool_icon
+from core.disk_health import ProcessWriteSampler, query_physical_disks
+from core.temp_cleanup import apply_cleanup, preview_cleanup
 from core.active_defense import TEMPORARY_ALLOWED, SUSPENDED_PROCS, suspended_lock, alerted_processes, alert_lock
 from core.active_defense import ad_queue
 import core.active_defense as admod
@@ -125,7 +128,7 @@ class VirusWiseApp(ctk.CTk):
     def __init__(self, *, on_ready=None):
         super().__init__()
         sys.app = self
-        self.title(f"VirusWise {CURRENT_VERSION}+")
+        self._set_version_title()
         self.geometry("900x650")
         self.minsize(900, 650)
 
@@ -156,6 +159,11 @@ class VirusWiseApp(ctk.CTk):
         self._scan_ui_timer = None
         self._service_ui_timer = None
         self._service_busy = False
+        self._cleanup_preview = None
+        self._cleanup_job = None
+        self._cleanup_timer = None
+        self._disk_stop = None
+        self._disk_timer = None
         self._update_busy = False
         self._update_timer = None
         self._update_poll_timer = None
@@ -224,6 +232,9 @@ class VirusWiseApp(ctk.CTk):
             btn = ctk.CTkButton(self.nav_frame, text=text, command=cmd, width=nav_button_width)
             btn.pack(pady=5, padx=10)
 
+        ctk.CTkButton(self.nav_frame, text=t("垃圾清理"), image=tool_icon("cleanup"),
+                      command=self.show_cleanup, width=nav_button_width).pack(pady=5, padx=10)
+
         self.update_check_btn = ctk.CTkButton(
             self.nav_frame, text=t("检查更新"), command=self.check_updates, width=nav_button_width)
         self.update_check_btn.pack(side="bottom", padx=10, pady=10)
@@ -238,6 +249,8 @@ class VirusWiseApp(ctk.CTk):
         self.pages["scan"] = self._build_scan_page()
         self.pages["settings"] = self._build_settings_page()
         self.pages["tools"] = self._build_tools_page()
+        self.pages["cleanup"] = self._build_cleanup_page()
+        self.pages["disk_health"] = self._build_disk_health_page()
         self.pages["suspended"] = self._build_suspended_page()
         self.pages["whitelist"] = self._build_whitelist_page()
 
@@ -336,7 +349,10 @@ class VirusWiseApp(ctk.CTk):
             return
         self._update_poll_timer = self.after(100, self._poll_update_check, manual)
 
-    # 说明：下面名为 poll update check 的函数负责实现本模块中的一项具体功能。
+    def _set_version_title(self, available=False):
+        marker = "+" if available else ""
+        self.title(f"VirusWise V{CURRENT_VERSION}{marker}")
+
     def _poll_update_check(self, manual):
         self._update_poll_timer = None
         if self._closing:
@@ -352,6 +368,8 @@ class VirusWiseApp(ctk.CTk):
         if result.checked_at is not None:
             self.config['last_update_check_at'] = result.checked_at
         try:
+            if result.status in ("available", "up_to_date"):
+                self._set_version_title(result.status == "available")
             if result.status == "available":
                 self._offer_update(result)
             elif result.status == "up_to_date" and manual:
@@ -571,6 +589,8 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 show page 的函数负责实现本模块中的一项具体功能。
     def _show_page(self, name):
+        if name != "disk_health":
+            self._stop_disk_health()
         for page in self.pages.values(): page.pack_forget()
         self.pages[name].pack(expand=True, fill="both")
 
@@ -915,6 +935,8 @@ class VirusWiseApp(ctk.CTk):
         ctk.CTkLabel(grp1, text=t("通用工具"), font=("Arial", 12, "bold")).pack(anchor="w", padx=5, pady=(5,0))
         ctk.CTkButton(grp1, text=t("创建桌面快捷方式"), command=self.create_shortcut).pack(pady=5, padx=10, anchor="w")
         ctk.CTkButton(grp1, text=t("打开隔离区文件夹"), command=self.open_quarantine).pack(pady=5, padx=10, anchor="w")
+        ctk.CTkButton(grp1, text=t("硬盘健康"), image=tool_icon("disk"),
+                      command=self.show_disk_health).pack(pady=5, padx=10, anchor="w")
 
         grp2 = ctk.CTkFrame(frame)
         grp2.pack(fill="x", padx=10, pady=5)
@@ -927,6 +949,232 @@ class VirusWiseApp(ctk.CTk):
         ctk.CTkButton(grp3, text=t("管理自启动"), command=self.manage_autoruns).pack(pady=5, padx=10, anchor="w")
 
         return frame
+
+    @staticmethod
+    def _tool_bytes(size):
+        if size is None:
+            return "—"
+        for unit, factor in (("TiB", 2**40), ("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10)):
+            if size >= factor:
+                return f"{size / factor:.2f} {unit}"
+        return f"{size} B"
+
+    @staticmethod
+    def _tool_table(parent, columns, headers, widths, *, height=10):
+        container = ctk.CTkFrame(parent, fg_color="transparent")
+        container.grid_columnconfigure(0, weight=1)
+        container.grid_rowconfigure(0, weight=1)
+        table = ttk.Treeview(container, columns=columns, show="headings", height=height)
+        for column, header, width in zip(columns, headers, widths):
+            table.heading(column, text=header)
+            table.column(column, width=width, minwidth=min(60, width), stretch=column == columns[0])
+        vertical = ttk.Scrollbar(container, orient="vertical", command=table.yview)
+        horizontal = ttk.Scrollbar(container, orient="horizontal", command=table.xview)
+        table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        return container, table
+
+    def _build_cleanup_page(self):
+        frame = ctk.CTkFrame(self.content_frame)
+        ctk.CTkLabel(frame, text=t("垃圾清理"), font=("Arial", 16, "bold")).pack(pady=(14, 4))
+        ctk.CTkLabel(frame, text=t("仅扫描当前用户临时目录中至少 24 小时未修改的文件。"),
+                     wraplength=620).pack(padx=12, pady=4)
+        actions = ctk.CTkFrame(frame, fg_color="transparent")
+        actions.pack(pady=6)
+        self._cleanup_scan_btn = ctk.CTkButton(actions, text=t("预览可清理文件"),
+                                               command=self._start_cleanup_job)
+        self._cleanup_delete_btn = ctk.CTkButton(actions, text=t("确认清理"), state="disabled",
+                                                 command=self._confirm_cleanup)
+        self._cleanup_scan_btn.pack(side="left", padx=6)
+        self._cleanup_delete_btn.pack(side="left", padx=6)
+        self._cleanup_status = ctk.CTkLabel(frame, text="")
+        self._cleanup_status.pack(pady=4)
+        container, self._cleanup_table = self._tool_table(
+            frame, ("path", "size"), (t("文件路径"), t("大小")), (500, 100))
+        container.pack(fill="both", expand=True, padx=14, pady=(0, 4))
+        pager = ctk.CTkFrame(frame, fg_color="transparent")
+        pager.pack(pady=(0, 10))
+        self._cleanup_prev = ctk.CTkButton(pager, text="‹", width=40, state="disabled",
+                                           command=lambda: self._render_cleanup_page(self._cleanup_page - 1))
+        self._cleanup_prev.pack(side="left", padx=6)
+        self._cleanup_page_text = ctk.CTkLabel(pager, text="—")
+        self._cleanup_page_text.pack(side="left", padx=6)
+        self._cleanup_next = ctk.CTkButton(pager, text="›", width=40, state="disabled",
+                                           command=lambda: self._render_cleanup_page(self._cleanup_page + 1))
+        self._cleanup_next.pack(side="left", padx=6)
+        return frame
+
+    def show_cleanup(self):
+        self._show_page("cleanup")
+
+    def _render_cleanup_page(self, page):
+        preview = self._cleanup_preview
+        entries = preview.candidates if preview is not None else ()
+        page_size = 200
+        total = (len(entries) + page_size - 1) // page_size
+        page = min(max(page, 0), max(total - 1, 0))
+        self._cleanup_page = page
+        self._cleanup_prev.configure(state="normal" if page else "disabled")
+        self._cleanup_next.configure(state="normal" if page + 1 < total else "disabled")
+        self._cleanup_page_text.configure(text=f"{page + 1} / {total}" if total else "—")
+        table = self._cleanup_table
+        table.delete(*table.get_children())
+        for entry in entries[page * page_size : (page + 1) * page_size]:
+            table.insert("", "end", values=(entry.path, self._tool_bytes(entry.size)))
+        table.yview_moveto(0)
+
+    def _confirm_cleanup(self):
+        preview = self._cleanup_preview
+        if self._closing or self._cleanup_job is not None or preview is None or not preview.total_files:
+            return
+        if messagebox.askyesno(t("垃圾清理"), t("确定永久删除预览中的 {count} 个文件（{size}）？",
+                                count=preview.total_files, size=self._tool_bytes(preview.total_bytes)),
+                               default="no", parent=self) and self._cleanup_preview is preview:
+            self._start_cleanup_job(preview)
+
+    def _start_cleanup_job(self, preview=None):
+        if self._closing or self._cleanup_job is not None:
+            return
+        self._cleanup_preview = None
+        self._render_cleanup_page(0)
+        self._cleanup_scan_btn.configure(state="disabled")
+        self._cleanup_delete_btn.configure(state="disabled")
+        deleting = preview is not None
+        self._cleanup_status.configure(text=t("正在清理临时文件…") if deleting else t("正在扫描临时文件…"))
+        cancel = self._cleanup_job = threading.Event()
+        results = queue.SimpleQueue()
+
+        def worker():
+            try:
+                result = apply_cleanup(preview, cancel_event=cancel) if deleting else preview_cleanup(cancel_event=cancel)
+            except Exception as exc:
+                results.put((None, exc))
+            else:
+                results.put((result, None))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._cleanup_timer = self.after(100, self._poll_cleanup_job, results, deleting)
+
+    def _poll_cleanup_job(self, results, deleting):
+        self._cleanup_timer = None
+        if self._closing:
+            return
+        try:
+            result, error = results.get_nowait()
+        except queue.Empty:
+            self._cleanup_timer = self.after(100, self._poll_cleanup_job, results, deleting)
+            return
+        self._cleanup_job = None
+        self._cleanup_scan_btn.configure(state="normal")
+        if error is not None:
+            main_log(f"临时文件清理：{error}")
+            text = t("无法扫描或清理临时文件。")
+        elif deleting:
+            text = t("已删除 {count} 个文件 · {size} · 跳过 {skipped} 项",
+                     count=result.deleted_count, size=self._tool_bytes(result.deleted_bytes), skipped=result.skipped_count)
+        else:
+            if not result.cancelled:
+                self._cleanup_preview = result
+                self._render_cleanup_page(0)
+                if result.total_files:
+                    self._cleanup_delete_btn.configure(state="normal")
+            text = t("预览：{count} 个文件 · {size} · 跳过 {skipped} 项",
+                     count=result.total_files, size=self._tool_bytes(result.total_bytes), skipped=result.skipped_count)
+        self._cleanup_status.configure(text=text)
+
+    def _build_disk_health_page(self):
+        frame = ctk.CTkFrame(self.content_frame)
+        header = ctk.CTkFrame(frame, fg_color="transparent")
+        header.pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(header, text=t("硬盘健康"), font=("Arial", 16, "bold")).pack(side="left")
+        ctk.CTkButton(header, text=t("返回小工具"), command=self.show_tools).pack(side="right")
+        self._disk_status = ctk.CTkLabel(frame, text="")
+        self._disk_status.pack(anchor="w", padx=14)
+        disks, self._disk_table = self._tool_table(
+            frame, ("disk", "size", "health"), (t("物理硬盘"), t("大小"), t("健康")), (330, 112, 130), height=4)
+        disks.pack(fill="x", padx=14, pady=(0, 6))
+        ctk.CTkLabel(frame, text=t("写入排行榜"), font=("Arial", 14, "bold")).pack(anchor="w", padx=14)
+        ctk.CTkLabel(frame, justify="left", wraplength=620,
+                     text=t("按进程统计本次打开后的 I/O 写入，不等于实际落盘量；可能漏记短时或无权读取的进程。")
+                     ).pack(anchor="w", padx=14)
+        self._disk_write_status = ctk.CTkLabel(frame, text="")
+        self._disk_write_status.pack(anchor="w", padx=14)
+        writes, self._disk_write_table = self._tool_table(
+            frame, ("process", "pid", "bytes"), (t("进程"), "PID", t("累计写入")), (320, 74, 140))
+        writes.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        return frame
+
+    def show_disk_health(self):
+        if self._closing or self._disk_stop is not None:
+            return
+        self._show_page("disk_health")
+        for table in (self._disk_table, self._disk_write_table):
+            table.delete(*table.get_children())
+        self._disk_status.configure(text=t("正在读取硬盘状态…"))
+        self._disk_write_status.configure(text=t("正在采样…"))
+        stop = self._disk_stop = threading.Event()
+        health, writes = deque(maxlen=1), deque(maxlen=1)
+
+        def read_disks():
+            try:
+                health.append(query_physical_disks())
+            except Exception as exc:
+                health.append(exc)
+
+        def sample_writes():
+            sampler = ProcessWriteSampler()
+            while not stop.is_set():
+                try:
+                    writes.append(sampler.sample())
+                except Exception as exc:
+                    writes.append(exc)
+                stop.wait(2)
+
+        threading.Thread(target=read_disks, daemon=True).start()
+        threading.Thread(target=sample_writes, daemon=True).start()
+        self._disk_timer = self.after(150, self._poll_disk_health, health, writes)
+
+    def _stop_disk_health(self):
+        if self._disk_stop is not None:
+            self._disk_stop.set()
+            self._disk_stop = None
+        if self._disk_timer is not None:
+            self.after_cancel(self._disk_timer)
+            self._disk_timer = None
+
+    def _poll_disk_health(self, health, writes):
+        self._disk_timer = None
+        if self._closing or self._disk_stop is None:
+            return
+        if health:
+            result = health.popleft()
+            if isinstance(result, Exception) or result.error:
+                main_log(f"硬盘健康：{result if isinstance(result, Exception) else result.error}")
+                self._disk_status.configure(text=t("无法读取硬盘状态。"))
+            else:
+                self._disk_status.configure(text="" if result.disks else t("未发现可读取的物理硬盘。"))
+                for disk in result.disks:
+                    status = (disk.health_status or "").casefold()
+                    label = {"healthy": t("健康"), "warning": t("警告"), "unhealthy": t("不健康")}
+                    self._disk_table.insert("", "end", values=(disk.name or disk.device_id or "—",
+                                                              self._tool_bytes(disk.size_bytes),
+                                                              label.get(status, t("未知"))))
+        if writes:
+            rows = writes.popleft()
+            table = self._disk_write_table
+            offset = table.yview()[0]
+            table.delete(*table.get_children())
+            if isinstance(rows, Exception):
+                self._disk_write_status.configure(text=t("无法读取进程写入统计。"))
+            else:
+                self._disk_write_status.configure(text="" if rows else t("暂无写入记录。"))
+                for row in rows:
+                    table.insert("", "end", values=(row.name, row.pid, self._tool_bytes(row.write_bytes)))
+                table.yview_moveto(offset)
+        self._disk_timer = self.after(150, self._poll_disk_health, health, writes)
+
     # 说明：下面名为 build whitelist page 的函数负责实现本模块中的一项具体功能。
     def _build_whitelist_page(self):
         frame = ctk.CTkFrame(self.content_frame)
@@ -2331,6 +2579,11 @@ class VirusWiseApp(ctk.CTk):
                 if not confirmed:
                     return
         self._closing = True
+        self._stop_disk_health()
+        if self._cleanup_job is not None:
+            self._cleanup_job.set()
+        if self._cleanup_timer is not None:
+            self.after_cancel(self._cleanup_timer)
         recording_cancel = getattr(self, '_record_cancel', None)
         if recording_cancel is not None:
             recording_cancel.set()
