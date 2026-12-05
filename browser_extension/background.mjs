@@ -1,4 +1,5 @@
 import { SafeBrowsing } from './safe_browsing.mjs';
+import { handleDownloadMessage } from './download_scan.mjs';
 
 const LABEL = {
   waiting: ['等待打开或跳转到网页', ''],
@@ -183,6 +184,10 @@ async function testConnection() {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== URL_FOR_POPUP) return false;
+  if (typeof message?.type === 'string' && message.type.startsWith('downloads_')) {
+    void handleDownloadMessage(message).then(reply, () => reply({ ok: false }));
+    return true;
+  }
   if (message?.type === 'get_settings') {
     void ready.then(() => reply({ ok: true, enabled: settings.enabled, hasKey: Boolean(settings.apiKey) }));
     return true;

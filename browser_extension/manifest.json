@@ -9,6 +9,7 @@
     "webNavigation",
     "storage"
   ],
+  "optional_permissions": ["downloads", "nativeMessaging"],
   "host_permissions": [
     "https://safebrowsing.googleapis.com/*"
   ],
