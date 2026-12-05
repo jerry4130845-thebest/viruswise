@@ -15,6 +15,41 @@ const jobs = new Map();
 let settings = { enabled: false, apiKey: '' };
 let session = null;
 let writes = Promise.resolve();
+let connectionTest = null;
+
+const GOOGLE_ERROR_LABELS = {
+  API_KEY_INVALID: 'Google 拒绝了这个 API Key',
+  API_KEY_SERVICE_BLOCKED: 'API Key 的 API 限制不允许 Safe Browsing',
+  API_KEY_HTTP_REFERRER_BLOCKED: 'API Key 的网站来源限制拒绝了请求',
+  API_KEY_IP_ADDRESS_BLOCKED: 'API Key 的 IP 限制拒绝了请求',
+  SERVICE_DISABLED: 'API Key 所属项目未启用 Safe Browsing API',
+  CONSUMER_INVALID: 'Google 无法识别 API Key 所属项目',
+  QUOTA_EXCEEDED: 'Google 报告配额超限',
+};
+
+function explainFailure(result) {
+  const reason = result.reason;
+  if (reason === 'backoff') {
+    return result.previousReason
+      ? '暂缓重试；上次：' + explainFailure({ ...result, reason: result.previousReason })
+      : '暂缓重试';
+  }
+  const status = Number.isInteger(result.httpStatus) && result.httpStatus >= 100 && result.httpStatus <= 599
+    ? 'HTTP ' + result.httpStatus : '';
+  const google = Object.hasOwn(GOOGLE_ERROR_LABELS, result.googleReason)
+    ? GOOGLE_ERROR_LABELS[result.googleReason] + ' · ' + result.googleReason : '';
+  const labels = {
+    missing_api_key: '未保存 API Key', invalid_api_key: 'API Key 格式无效',
+    unsupported_runtime: '当前浏览器不支持查询', network_error: '无法连接 Google Safe Browsing',
+    timeout: 'Google Safe Browsing 请求超时', quota: 'Google 限流或配额不足',
+    rate_limited: '扩展暂缓并发查询', invalid_response: 'Google 响应格式异常',
+    service_error: 'Google 服务暂时异常', client_error: '扩展查询失败',
+  };
+  const hint = google || (reason === 'api_error'
+    ? ([401, 403].includes(result.httpStatus) ? 'Google 拒绝访问' : 'Google 拒绝请求')
+    : (Object.hasOwn(labels, reason) ? labels[reason] : '查询失败'));
+  return [status, hint].filter(Boolean).join(' · ');
+}
 
 const ready = chrome.storage.local.get(STORAGE_KEY).then((result) => {
   const saved = result[STORAGE_KEY];
@@ -28,6 +63,7 @@ function validKey(key) {
 
 function install(next) {
   session?.abort.abort();
+  connectionTest?.abort.abort();
   settings = next;
   session = null;
   if (!next.enabled || !next.apiKey) return;
@@ -42,8 +78,9 @@ function install(next) {
   session = { scanner, abort };
 }
 
-function setAction(tabId, state) {
-  const [label, text, color] = LABEL[state] ?? LABEL.unavailable;
+function setAction(tabId, state, result) {
+  const [defaultLabel, text, color] = LABEL[state] ?? LABEL.unavailable;
+  const label = state === 'unavailable' && result ? '暂未检查：' + explainFailure(result) : defaultLabel;
   const operations = [chrome.action.setTitle({ tabId, title: 'VirusWise · ' + label })];
   if (color) operations.push(chrome.action.setBadgeBackgroundColor({ tabId, color }));
   operations.push(chrome.action.setBadgeText({ tabId, text }));
@@ -80,7 +117,7 @@ async function checkNavigation(details, job) {
     if (tab.incognito) return;
     void setAction(tabId, 'checking');
     const result = await current.scanner.check(url);
-    if (jobs.get(tabId) === job && session === current) void setAction(tabId, result.state);
+    if (jobs.get(tabId) === job && session === current) void setAction(tabId, result.state, result);
   } catch {
     if (jobs.get(tabId) === job) void setAction(tabId, 'unavailable');
   } finally {
@@ -122,10 +159,36 @@ async function saveSettings(message) {
   return { ok: true, enabled: settings.enabled, hasKey: Boolean(settings.apiKey) };
 }
 
+async function testConnection() {
+  await ready;
+  if (!settings.apiKey) return { ok: false, message: '请先保存 API Key，再测试连接。' };
+  if (connectionTest && !connectionTest.abort.signal.aborted) return connectionTest.result;
+  const abort = new AbortController();
+  const scanner = new SafeBrowsing(settings.apiKey, {
+    fetch: (url, options) => {
+      const signal = AbortSignal.any([abort.signal, options.signal]);
+      return fetch(url, { ...options, signal });
+    },
+  });
+  const result = scanner.testConnection().then((outcome) => {
+    if (abort.signal.aborted) return { ok: false, message: '设置已更改，请重新测试。' };
+    return outcome.ok ? { ok: true, message: '连接成功 · HTTP 200' }
+      : { ok: false, message: explainFailure(outcome) };
+  }).finally(() => {
+    if (connectionTest?.abort === abort) connectionTest = null;
+  });
+  connectionTest = { abort, result };
+  return result;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== URL_FOR_POPUP) return false;
   if (message?.type === 'get_settings') {
     void ready.then(() => reply({ ok: true, enabled: settings.enabled, hasKey: Boolean(settings.apiKey) }));
+    return true;
+  }
+  if (message?.type === 'test_connection') {
+    void testConnection().then(reply, () => reply({ ok: false, message: '未能完成连接测试。' }));
     return true;
   }
   if (message?.type !== 'set_settings') return false;

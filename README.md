@@ -22,7 +22,8 @@ VirusWise no longer integrates Microsoft Defender as a scan engine. This does no
 - Quarantine: Isolate detected threats
 - Digital Signature Verification: Check file legitimacy
 - Behavioral Scoring: Score-based threat assessment (0-80+)
-- Auto-Startupl Management: Autoruns tool integration
+- Auto-Startup Management: Autoruns tool integration
+- Browser Extension (Chrome/Edge): Real-time Safe Browsing v5 URL checks (unpacked extension in `browser_extension/`, zip available on GitHub Releases)
 - Customizable Themes: Interface personalization
 
 ### Building
@@ -396,6 +397,7 @@ VirusWise 不再集成 Microsoft Defender 扫描引擎。这不会卸载、禁�
 - 数字签名验证: 检查文件合法性
 - 行为评分: 基于评分的威胁评估 (0-80+)
 - 自动启动管理: Autoruns 工具集成
+- 浏览器扩展（Chrome/Edge）：位于 `browser_extension/` 目录（Releases 提供 zip 下载），支持通过 Google Safe Browsing v5 进行网页恶意网址实时检查
 - 自定义主题: 界面个性化
 
 ### 构建

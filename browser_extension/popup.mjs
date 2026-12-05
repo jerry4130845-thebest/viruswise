@@ -5,6 +5,7 @@ const key = document.getElementById('api-key');
 const note = document.getElementById('key-note');
 const removeKey = document.getElementById('remove-key');
 const save = document.getElementById('save');
+const test = document.getElementById('test-connection');
 const feedback = document.getElementById('feedback');
 let hasKey = false;
 let active = false;
@@ -14,7 +15,7 @@ let readingStatus = false;
 
 function updateControls() {
   enabled.disabled = key.disabled = save.disabled = !ready || busy;
-  removeKey.disabled = !ready || busy || !hasKey;
+  removeKey.disabled = test.disabled = !ready || busy || !hasKey;
   note.textContent = hasKey ? '已保存密钥；留空则保留。' : '需填入自己的 Google Safe Browsing API Key。';
 }
 
@@ -85,6 +86,27 @@ async function persist(clear) {
   }
 }
 
+async function runConnectionTest() {
+  if (!ready || busy || !hasKey) return;
+  if (key.value.trim()) {
+    feedback.textContent = '请先保存新 Key，再测试连接。';
+    return;
+  }
+  busy = true;
+  feedback.textContent = '正在连接 Google Safe Browsing…';
+  updateControls();
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'test_connection' });
+    feedback.textContent = result?.message || '未能完成连接测试。';
+  } catch {
+    feedback.textContent = '未能完成连接测试。';
+  } finally {
+    busy = false;
+    updateControls();
+  }
+}
+
+test.addEventListener('click', () => { void runConnectionTest(); });
 form.addEventListener('submit', (event) => { event.preventDefault(); void persist(false); });
 removeKey.addEventListener('click', () => { void persist(true); });
 void initialLoad();

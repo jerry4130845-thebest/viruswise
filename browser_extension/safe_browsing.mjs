@@ -11,6 +11,12 @@ const MAX_INFLIGHT_REQUESTS = 4;
 const MAX_ATTEMPTS_PER_WINDOW = 8;
 const WINDOW_MS = 10_000;
 const TIMEOUT_MS = 2500;
+// Public four-byte fixture; this probe does not read or hash a real tab.
+const TEST_PREFIX = "AAAAAA==";
+const KNOWN_GOOGLE_REASONS = new Set([
+  "API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED",
+  "API_KEY_IP_ADDRESS_BLOCKED", "SERVICE_DISABLED", "CONSUMER_INVALID", "QUOTA_EXCEEDED",
+]);
 const RETRY_DELAY_MS = 200;
 const THREAT_TYPES = new Set([
   "MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION",
@@ -243,6 +249,131 @@ function parseHashes(data, prefixes) {
   return { ttl, buckets };
 }
 
+// Safe Browsing v5 can return binary SearchHashesResponse rather than JSON.
+// Decode only the fields used by the existing hash and duration validator.
+function readVarint(bytes, cursor) {
+  let value = 0n;
+  for (let shift = 0n; shift <= 63n; shift += 7n) {
+    const byte = bytes[cursor.pos++];
+    if (byte === undefined || (shift === 63n && byte > 1)) break;
+    value |= BigInt(byte & 127) << shift;
+    if (byte < 128) return value;
+  }
+  throw new Error("invalid protobuf varint");
+}
+
+function* protoFields(bytes) {
+  const cursor = { pos: 0 };
+  while (cursor.pos < bytes.length) {
+    const tag = readVarint(bytes, cursor);
+    if (tag < 8n || tag > 0xffffffffn) throw new Error("invalid protobuf tag");
+    const field = Number(tag >> 3n);
+    const wire = Number(tag & 7n);
+    if (wire === 0) {
+      yield [field, readVarint(bytes, cursor)];
+      continue;
+    }
+    const length = wire === 1 ? 8 : wire === 5 ? 4 : wire === 2 ? Number(readVarint(bytes, cursor)) : -1;
+    const start = cursor.pos;
+    if (length < 0 || length > bytes.length - start) throw new Error("invalid protobuf field");
+    cursor.pos += length;
+    yield [field, wire === 2 ? bytes.subarray(start, cursor.pos) : null];
+  }
+}
+
+function protoBytes(value) {
+  if (!(value instanceof Uint8Array)) throw new Error("expected protobuf bytes");
+  return value;
+}
+
+function protoDuration(bytes) {
+  let seconds = 0n;
+  let nanos = 0n;
+  for (const [field, value] of protoFields(bytes)) {
+    if (field !== 1 && field !== 2) continue;
+    if (typeof value !== "bigint") throw new Error("invalid protobuf duration");
+    if (field === 1) seconds = value;
+    else nanos = value;
+  }
+  if (seconds > 315_576_000_000n || nanos >= 1_000_000_000n || (seconds === 315_576_000_000n && nanos)) {
+    throw new Error("invalid protobuf duration");
+  }
+  return nanos ? seconds + "." + String(nanos).padStart(9, "0") + "s" : seconds + "s";
+}
+
+const PROTO_THREATS = [null, "MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"];
+
+function protoFullHash(bytes) {
+  const fullHashDetails = [];
+  let fullHash;
+  for (const [field, value] of protoFields(bytes)) {
+    if (field === 1) {
+      if (protoBytes(value).length !== 32) throw new Error("invalid protobuf hash length");
+      fullHash = base64(value);
+    } else if (field === 2) {
+      let threatType;
+      let hasAttributes = false;
+      for (const [detailField, detailValue] of protoFields(protoBytes(value))) {
+        if (detailField === 1) {
+          if (typeof detailValue !== "bigint") throw new Error("invalid protobuf threat type");
+          threatType = PROTO_THREATS[Number(detailValue)];
+        } else if (detailField === 2) {
+          if (typeof detailValue === "bigint") hasAttributes = true;
+          else {
+            const packed = protoBytes(detailValue);
+            const cursor = { pos: 0 };
+            while (cursor.pos < packed.length) {
+              readVarint(packed, cursor);
+              hasAttributes = true;
+            }
+          }
+        }
+      }
+      fullHashDetails.push({ threatType, attributes: hasAttributes ? [true] : [] });
+    }
+  }
+  return { fullHash, fullHashDetails };
+}
+
+async function responseProto(response) {
+  if (!response.body?.getReader) throw new Error("missing protobuf body");
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) {
+        void reader.cancel().catch(() => {});
+        throw new Error("response too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const fullHashes = [];
+  let cacheDuration;
+  for (const [field, value] of protoFields(bytes)) {
+    if (field === 1) {
+      if (fullHashes.length >= MAX_RESPONSE_HASHES) throw new Error("too many protobuf hashes");
+      fullHashes.push(protoFullHash(protoBytes(value)));
+    } else if (field === 2) {
+      if (cacheDuration !== undefined) throw new Error("duplicate protobuf duration");
+      cacheDuration = protoDuration(protoBytes(value));
+    }
+  }
+  return { fullHashes, cacheDuration };
+}
+
 async function responseJson(response) {
   // Real Fetch responses have a stream; also allow simple json() mocks.
   if (!response.body?.getReader) return response.json();
@@ -266,6 +397,19 @@ async function responseJson(response) {
   }
 }
 
+async function googleErrorReason(response) {
+  try {
+    const payload = await responseJson(response);
+    const details = payload?.error?.details;
+    if (Array.isArray(details)) {
+      return details.find(detail => detail?.["@type"] === "type.googleapis.com/google.rpc.ErrorInfo"
+        && KNOWN_GOOGLE_REASONS.has(detail.reason))?.reason;
+    }
+  } catch {
+    // Error bodies are optional; never forward arbitrary server strings.
+  }
+}
+
 export class SafeBrowsing {
   #key;
   #fetch;
@@ -278,6 +422,7 @@ export class SafeBrowsing {
   #activeChecks = 0;
   #backoffUntil = 0;
   #failures = 0;
+  #lastFailure;
 
   constructor(apiKey, options = {}) {
     this.#key = typeof apiKey === "string" ? apiKey.trim() : "";
@@ -285,17 +430,27 @@ export class SafeBrowsing {
     this.#now = options.now ?? Date.now;
   }
 
+  async testConnection() {
+    const reason = this.#configurationIssue();
+    if (reason) return { ok: false, reason };
+    const prefixes = [TEST_PREFIX];
+    const result = await this.#fetchOnce(this.#requestUrl(prefixes), prefixes);
+    return result.buckets ? { ok: true, httpStatus: result.httpStatus }
+      : { ok: false, reason: result.reason, httpStatus: result.httpStatus, googleReason: result.googleReason };
+  }
+
+  #configurationIssue() {
+    if (!this.#key) return "missing_api_key";
+    if (this.#key.length > 256 || /[\x00-\x20\x7f]/.test(this.#key)) return "invalid_api_key";
+    if (typeof this.#fetch !== "function") return "unsupported_runtime";
+  }
+
   async check(url) {
     try {
       const canonical = canonicalize(url);
       if (typeof canonical === "string") return { state: "skipped", reason: canonical };
-      if (!this.#key) return { state: "unavailable", reason: "missing_api_key" };
-      if (this.#key.length > 256 || /[\x00-\x20\x7f]/.test(this.#key)) {
-        return { state: "unavailable", reason: "invalid_api_key" };
-      }
-      if (typeof this.#fetch !== "function" || !globalThis.crypto?.subtle) {
-        return { state: "unavailable", reason: "unsupported_runtime" };
-      }
+      const reason = this.#configurationIssue() ?? (!globalThis.crypto?.subtle ? "unsupported_runtime" : undefined);
+      if (reason) return { state: "unavailable", reason };
       // Bound outstanding digests and waiters as well as network requests.
       if (this.#activeChecks >= 32) return { state: "unavailable", reason: "rate_limited" };
       this.#activeChecks++;
@@ -345,10 +500,10 @@ export class SafeBrowsing {
       else missing.push(prefix);
     }
 
-    let missingReason;
+    let failure;
     if (missing.length) {
-      if (now < this.#backoffUntil) missingReason = "backoff";
-      else if (this.#activeRequests >= MAX_INFLIGHT_REQUESTS) missingReason = "rate_limited";
+      if (now < this.#backoffUntil) failure = this.#backoffFailure();
+      else if (this.#activeRequests >= MAX_INFLIGHT_REQUESTS) failure = { reason: "rate_limited" };
       else {
         const shared = this.#startBatch(missing);
         for (const prefix of missing) waiting.set(prefix, shared);
@@ -357,10 +512,11 @@ export class SafeBrowsing {
     await Promise.all(Array.from(waiting, async ([prefix, batch]) => {
       const outcome = await batch;
       if (outcome.buckets) match(prefix, outcome.buckets.get(prefix));
-      else missingReason ??= outcome.reason;
+      else failure ??= outcome;
     }));
     if (threats.size) return { state: "threat", threats: [...threats].sort() };
-    return missingReason ? { state: "unavailable", reason: missingReason } : { state: "no_match" };
+    return failure ? { state: "unavailable", reason: failure.reason, httpStatus: failure.httpStatus,
+      googleReason: failure.googleReason, previousReason: failure.previousReason } : { state: "no_match" };
   }
 
   #startBatch(prefixes) {
@@ -394,18 +550,29 @@ export class SafeBrowsing {
     return true;
   }
 
-  async #lookup(prefixes) {
+  #requestUrl(prefixes) {
     const url = new URL(ENDPOINT);
     url.searchParams.set("key", this.#key);
     for (const prefix of prefixes) url.searchParams.append("hashPrefixes", prefix);
+    return url.href;
+  }
+
+  #backoffFailure() {
+    const previous = this.#lastFailure;
+    return { reason: "backoff", previousReason: previous?.reason, httpStatus: previous?.httpStatus,
+      googleReason: previous?.googleReason };
+  }
+
+  async #lookup(prefixes) {
+    const url = this.#requestUrl(prefixes);
     let outcome;
     for (let attempt = 0; attempt < 2; attempt++) {
       const now = this.#now();
       if (now < this.#backoffUntil || !this.#allowAttempt(now)) {
-        if (!outcome) return { reason: now < this.#backoffUntil ? "backoff" : "rate_limited" };
+        if (!outcome) return now < this.#backoffUntil ? this.#backoffFailure() : { reason: "rate_limited" };
         break;
       }
-      outcome = await this.#fetchOnce(url.href, prefixes);
+      outcome = await this.#fetchOnce(url, prefixes);
       if (outcome.buckets) {
         if (this.#now() >= this.#backoffUntil) this.#failures = 0;
         return outcome;
@@ -418,7 +585,11 @@ export class SafeBrowsing {
     this.#failures = Math.min(7, this.#failures + 1);
     const floor = outcome.reason === "quota" || outcome.reason === "api_error" ? 30_000 : 1000;
     const delay = Math.max(outcome.retryAfter || 0, floor, 1000 * 2 ** (this.#failures - 1));
-    this.#backoffUntil = Math.max(this.#backoffUntil, this.#now() + delay);
+    const until = this.#now() + delay;
+    if (until >= this.#backoffUntil) {
+      this.#backoffUntil = until;
+      this.#lastFailure = outcome;
+    }
     return outcome;
   }
 
@@ -444,17 +615,23 @@ export class SafeBrowsing {
         const status = response.status;
         if (response.ok === false || (status !== undefined && status !== 200)) {
           const retryAfter = retryAfterMs(response.headers?.get("Retry-After"), this.#now());
-          if (response.body?.cancel) void response.body.cancel().catch(() => {});
-          if (status === 429) return { reason: "quota", retryAfter };
-          if (status === 408 || (status >= 500 && status <= 599)) {
-            return { reason: "service_error", retry: retryAfter === 0, retryAfter };
+          if (status === 429 || status === 408 || (status >= 500 && status <= 599)) {
+            if (response.body?.cancel) void response.body.cancel().catch(() => {});
+            return { reason: status === 429 ? "quota" : "service_error", httpStatus: status,
+              retry: status !== 429 && retryAfter === 0, retryAfter };
           }
-          return { reason: "api_error", retryAfter };
+          const googleReason = await googleErrorReason(response);
+          return { reason: "api_error", httpStatus: status, googleReason, retryAfter };
         }
         try {
-          return parseHashes(await responseJson(response), prefixes) ?? { reason: "invalid_response" };
+          const type = response.headers?.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
+          const payload = type === "application/x-protobuf" || type === "application/protobuf"
+            ? await responseProto(response) : await responseJson(response);
+          const parsed = parseHashes(payload, prefixes);
+          return parsed ? { ...parsed, httpStatus: status }
+            : { reason: "invalid_response", httpStatus: status };
         } catch {
-          return { reason: "invalid_response" };
+          return { reason: "invalid_response", httpStatus: status };
         }
       } catch {
         return { reason: "network_error", retry: true };
