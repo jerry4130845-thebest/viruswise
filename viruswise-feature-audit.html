@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>VirusWise · 功能变更审计</title>
+<style>
+:root{--ink:#162d32;--muted:#4e6369;--line:#ccd8d7;--paper:#f4f7f4;--card:white;--deep:#142e32;--link:#15614f;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper)}*{box-sizing:border-box}body{margin:0}a{color:var(--link);text-underline-offset:4px}header{background:var(--deep);color:#f2fff8;padding:clamp(26px,7vw,88px) max(16px,calc((100vw - 1180px)/2));border-bottom:5px solid #89bfa5}header h1{font-size:clamp(34px,6vw,72px);line-height:1.15;letter-spacing:-.06em;margin:10px 0 16px}header p{max-width:66ch;margin:10px 0;color:#d0e7e1}.eyebrow{font:700 13px system-ui;letter-spacing:.19em}.layout{max-width:1212px;margin:auto;padding:24px 16px 64px;display:grid;grid-template-columns:220px minmax(0,1fr);gap:28px}aside>div{position:sticky;top:16px}nav{display:grid;gap:7px}nav a{padding:8px 10px;text-decoration:none;border:1px solid var(--line);border-radius:8px;background:#fff}nav a:hover,button:hover{background:#e1efe7}.muted,small{color:var(--muted)}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0 20px}.stats button{display:grid;text-align:left}.stats strong{font-size:27px}.stats span{font-size:13px}.toolbar{display:flex;flex-wrap:wrap;gap:8px}.toolbar label{flex:1 1 210px}.toolbar label:has(select){flex:0 1 auto}button,input,select{font:inherit;color:inherit;border:1px solid #92a8a6;border-radius:8px;padding:8px 10px;background:#fff}button{cursor:pointer}input{width:100%}.item{--tone:#426366;--fill:#edf3f3;background:var(--card);border:1px solid var(--line);border-left:5px solid var(--tone);border-radius:12px;margin:13px 0;padding:15px 18px;scroll-margin-top:14px}.item:target{outline:3px solid #428873}.gap{--tone:#9d3231;--fill:#fff0ed}.removed{--tone:#80410e;--fill:#fff2e2}.partial,.planned{--tone:#715209;--fill:#faf3d8}.back,.keep{--tone:#25624a;--fill:#e8f5eb}.move{--tone:#365777;--fill:#edf4ff}.over{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--muted);font-size:13px}.badge{color:var(--tone);background:var(--fill);padding:3px 8px;border-radius:99px;white-space:nowrap}h2,h3{line-height:1.3}h3{margin:8px 0 12px}.item h3 a{color:inherit;text-decoration:none}.item h3 a:hover{text-decoration:underline}.compare{display:grid;grid-template-columns:1fr 1fr;gap:15px}.compare>div{background:#f5f8f6;padding:10px 12px;border-radius:7px}.compare p{margin:5px 0}.compare b{font-size:13px;color:var(--muted)}details{margin-top:12px}summary{cursor:pointer;color:var(--link);font-weight:650}summary span{font:12px ui-monospace,monospace;color:var(--muted);margin-left:6px}code,pre{overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace}pre{white-space:pre-wrap;padding:10px;background:#eaf1ed;border-radius:6px}.note{border:1px solid var(--line);border-radius:10px;padding:12px 16px;background:#ecf4ef}ul{padding-left:22px}[hidden]{display:none!important}:focus-visible{outline:3px solid #277760;outline-offset:2px}@media(max-width:780px){.layout{grid-template-columns:1fr;gap:12px}aside>div{position:static}nav{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}}@media(max-width:480px){.compare,.stats{grid-template-columns:1fr 1fr}.compare{grid-template-columns:1fr}.item{padding:10px 12px}}@media print{aside,.toolbar,.stats{display:none}.layout{display:block}.item:not([hidden]){break-inside:avoid}header{color:#000;background:#fff;padding:8px}header p{color:#222}}
+</style></head><body><header id="top"><div class="eyebrow">VIRUSWISE / REPOSITORY AUDIT</div><h1>功能变更审计</h1><p>旧版做得到什么，当前又做得到什么？把被砍掉的能力、用户确认的移除、搬家和还没交付的计划分开看。</p><p>审计基线：<code>main · 356c208</code> · 2026-12-05 20:09（埃德蒙顿）</p></header>
+<div class="layout"><aside><div><nav aria-label="报告导航"><a href="#overview">重点结论</a><a href="#hang">批量删除挂起</a><a href="#defender">Defender 移除</a><a href="#download">下载扫描</a><a href="#tools">桌面小工具</a><a href="#method">证据和范围</a></nav><p><small>纯本地 HTML。搜索和筛选不联网；禁用 JavaScript 也可以读完报告。</small></p></div></aside>
+<main><section id="overview"><h2>先看重点</h2><div class="note"><b>防御退化是真的：目录监控恢复了，批量删除后挂起并弹窗没有恢复。</b> 系统关键路径的主动处置和运行中的行为评分也不能从现有按钮或类名推定为可用。Defender 则是另一次经确认移除的集成。</div><div class="stats" aria-label="按状态筛选"><button type="button" data-filter="gap"><strong>3</strong><span>能力回退</span></button><button type="button" data-filter="removed"><strong>2</strong><span>明确移除</span></button><button type="button" data-filter="partial"><strong>2</strong><span>有入口，但受限</span></button><button type="button" data-filter="back"><strong>1</strong><span>已部分恢复</span></button></div></section>
+<section id="inventory"><h2>功能账本</h2><div class="toolbar"><label>搜索功能或提交 <input id="query" type="search" placeholder="例如：挂起 / ClamAV / 33ea9af"></label><label>状态 <select id="kind"><option value="">全部状态</option><option value="gap">能力回退</option><option value="removed">明确移除</option><option value="partial">有入口，但受限</option><option value="back">已部分恢复</option><option value="keep">源码仍在</option><option value="planned">仅计划／未交付</option><option value="move">迁移，不是删除</option></select></label><label>类别 <select id="group"><option value="">全部类别</option><option>主动防御</option><option>扫描与处置</option><option>网页与下载</option><option>桌面工具与更新</option></select></label><button type="button" id="reset">清除筛选</button></div>
+<p class="muted" id="count" aria-live="polite">共 19 项</p><p id="empty" hidden>没有匹配项，可换个搜索词或清除筛选。</p>
+<article class="item gap" id="hang" data-kind="gap" data-group="主动防御">
+<div class="over"><span>主动防御</span><strong class="badge">能力回退</strong></div><h3><a href="#hang">批量删除后挂起、弹窗</a></h3>
+<div class="compare"><div><b>以前</b><p>旧目录事件会经过违规计数、进程归因，再调用挂起及保护弹窗。旧归因可靠性未复验。</p></div><div><b>现在</b><p>重构移除旧链路；现在达到阈值只写主日志，不暂停进程。处置窗口和挂起列表还在，但目录事件不触发它们。恢复方案仍是计划。</p></div></div>
+<details><summary>查看证据 <span>33ea9af 4268352 356c208</span></summary><p>源码位置：<code>core/active_defense.py:202–215；ui/app.py:1714–1755；plan.md:384 起</code></p><pre>git diff 3b69897 33ea9af -- core/active_defense.py</pre></details></article>
+<article class="item gap" id="syswrite" data-kind="gap" data-group="主动防御">
+<div class="over"><span>主动防御</span><strong class="badge">能力回退</strong></div><h3><a href="#syswrite">系统关键路径写入保护</a></h3>
+<div class="compare"><div><b>以前</b><p>旧版另注册了系统路径监听和写入处置，会尝试挂起被归因的进程。</p></div><div><b>现在</b><p>系统路径专项接线被删除；当前只监听用户配置的目录并报告事件，没有系统路径专用自动处置。</p></div></div>
+<details><summary>查看证据 <span>33ea9af 4268352</span></summary><p>源码位置：<code>core/active_defense.py:293–325</code></p><pre>git diff 3b69897 33ea9af -- core/active_defense.py</pre></details></article>
+<article class="item gap" id="scoring" data-kind="gap" data-group="主动防御">
+<div class="over"><span>主动防御</span><strong class="badge">能力回退</strong></div><h3><a href="#scoring">行为评分与自动处置</a></h3>
+<div class="compare"><div><b>以前</b><p>10 月 31 日重构曾把进程启动事件送入评分流程，甚至当作 system_write；不能当作可靠文件行为归因。</p></div><div><b>现在</b><p>11 月 10 日改为只观察进程。评分与部分处置方法仍在源码，不代表 GUI 或服务会从默认事件调用它们。README 的介绍需与实际能力分开看。</p></div></div>
+<details><summary>查看证据 <span>33ea9af 16d541a</span></summary><p>源码位置：<code>core/active_defense.py:127、312–325、730–848、887–894；README.md:6、122</code></p><pre>git diff 16d541a^ 16d541a -- core/active_defense.py</pre></details></article>
+<article class="item partial" id="service" data-kind="partial" data-group="主动防御">
+<div class="over"><span>主动防御</span><strong class="badge">有入口，但受限</strong></div><h3><a href="#service">Windows 防御服务</a></h3>
+<div class="compare"><div><b>以前</b><p>Windows 服务入口与两层处理流水线在重构后保留。</p></div><div><b>现在</b><p>可查询、安装、启动或停止服务（各入口权限不同），但服务仅观察进程创建；运行状态不等于防御就绪。GUI 恢复目录监听没有恢复服务文件监控。</p></div></div>
+<details><summary>查看证据 <span>33ea9af 16d541a 5f78268 4268352</span></summary><p>源码位置：<code>core/active_defense.py:852–900；ui/app.py:749 起；README.md:149 起</code></p><pre>git diff 16d541a^ 16d541a -- core/active_defense.py</pre></details></article>
+<article class="item back" id="dir" data-kind="back" data-group="主动防御">
+<div class="over"><span>主动防御</span><strong class="badge">已部分恢复</strong></div><h3><a href="#dir">桌面目录监控 / 保存确认</a></h3>
+<div class="compare"><div><b>以前</b><p>旧版有 watchdog 递归文件通知；10 月 31 日重构删除监听，旧 UI 开关还在。保存流程曾在写盘后和启动回调各弹一次。</p></div><div><b>现在</b><p>4268352 用现有 pywin32 恢复所选目录的递归删除／修改通知，保存只按结果反馈一次。仅恢复监控；不恢复挂起或进程归因。</p></div></div>
+<details><summary>查看证据 <span>33ea9af 4268352</span></summary><p>源码位置：<code>core/active_defense.py:161–342；ui/app.py:1256–1336</code></p><pre>git diff 4268352^ 4268352 -- core/active_defense.py ui/app.py</pre></details></article>
+<article class="item keep" id="wl" data-kind="keep" data-group="主动防御">
+<div class="over"><span>主动防御</span><strong class="badge">源码仍在</strong></div><h3><a href="#wl">白名单与挂起处置入口</a></h3>
+<div class="compare"><div><b>以前</b><p>旧桌面有白名单记录、名单管理和挂起进程手动处置。</p></div><div><b>现在</b><p>白名单记录和名单 UI 仍存在，GUI 启动保留带哈希白名单校验。挂起列表按钮仍在，但不能证明有自动挂起来源。</p></div></div>
+<details><summary>查看证据 <span>d5c1ed1 16d541a 4268352</span></summary><p>源码位置：<code>ui/app.py:48–116、1169–1192；core/active_defense.py:309–345</code></p><pre>git diff 4268352^ 4268352 -- ui/app.py</pre></details></article>
+<article class="item removed" id="defender" data-kind="removed" data-group="扫描与处置">
+<div class="over"><span>扫描与处置</span><strong class="badge">明确移除</strong></div><h3><a href="#defender">Microsoft Defender 集成</a></h3>
+<div class="compare"><div><b>以前</b><p>旧版 VirusWise 有 Defender 扫描模块、GUI／CLI／API 路由及相关离线／强制选项。</p></div><div><b>现在</b><p>按已确认范围移除 VirusWise 的集成，连同联网检测辅助模块。不是关闭或删除 Windows 自带 Defender。</p></div></div>
+<details><summary>查看证据 <span>601df98</span></summary><p>源码位置：<code>plan.md:207；cli.py:37；core/scanning.py:300 起</code></p><pre>git diff 601df98^ 601df98 -- core/defender.py utils/network.py cli.py utils/config.py</pre></details></article>
+<article class="item keep" id="clam" data-kind="keep" data-group="扫描与处置">
+<div class="over"><span>扫描与处置</span><strong class="badge">源码仍在</strong></div><h3><a href="#clam">ClamAV 扫描与部署</a></h3>
+<div class="compare"><div><b>以前</b><p>离线扫描引擎作为独立模块接入，随后扩展到自定义和全盘。</p></div><div><b>现在</b><p>GUI／Python API 有单文件、文件夹、自定义、全盘；全盘是符合条件的本机固定卷，不是所有设备。GUI 有一键部署。CLI 没有 ClamAV 引擎。</p></div></div>
+<details><summary>查看证据 <span>f526446 601df98</span></summary><p>源码位置：<code>README.md:114–116、156、279–295；ui/app.py:612–636</code></p><pre>git diff f526446^ f526446 -- core/clamav.py ui/app.py</pre></details></article>
+<article class="item keep" id="vt" data-kind="keep" data-group="扫描与处置">
+<div class="over"><span>扫描与处置</span><strong class="badge">源码仍在</strong></div><h3><a href="#vt">VirusTotal 与手动隔离</a></h3>
+<div class="compare"><div><b>以前</b><p>旧版有云端查杀及隔离工具。</p></div><div><b>现在</b><p>GUI、CLI 和 Python API 仍有 VirusTotal 单文件／文件夹扫描。GUI 仍有一键处理和隔离区入口；上传受授权控制，不能视为功能被删。</p></div></div>
+<details><summary>查看证据 <span>601df98</span></summary><p>源码位置：<code>README.md:114–118、155–159；ui/app.py:663、921</code></p><pre>git diff 601df98^ 601df98 -- core/scanning.py ui/app.py</pre></details></article>
+<article class="item keep" id="web" data-kind="keep" data-group="网页与下载">
+<div class="over"><span>网页与下载</span><strong class="badge">源码仍在</strong></div><h3><a href="#web">网页网址信誉检查</a></h3>
+<div class="compare"><div><b>以前</b><p>扩展接入 Google Safe Browsing v5。</p></div><div><b>现在</b><p>当前有 Chrome／Edge 扩展源码和网址查询。网页内容行为检测是另一个功能；本轮未用真实 Key 或浏览器验收。</p></div></div>
+<details><summary>查看证据 <span>ca45dd7</span></summary><p>源码位置：<code>README.md:26；plan.md:273–279；browser_extension/background.mjs</code></p><pre>git diff ca45dd7^ ca45dd7 -- browser_extension</pre></details></article>
+<article class="item planned" id="cn" data-kind="planned" data-group="网页与下载">
+<div class="over"><span>网页与下载</span><strong class="badge">仅计划／未交付</strong></div><h3><a href="#cn">国内网页引擎 / 页面行为检测</a></h3>
+<div class="compare"><div><b>以前</b><p>项目曾记录国内引擎候选和行为检测设想。</p></div><div><b>现在</b><p>未发现国内引擎正式接入或页面行为检测的可达实现；不能算作原来有后来被删。</p></div></div>
+<details><summary>查看证据 <span>—</span></summary><p>源码位置：<code>plan.md:273–278；browser_extension/</code></p><pre>git log --first-parent -- browser_extension</pre></details></article>
+<article class="item partial" id="download" data-kind="partial" data-group="网页与下载">
+<div class="over"><span>网页与下载</span><strong class="badge">有入口，但受限</strong></div><h3><a href="#download">浏览器下载完成后自动扫描</a></h3>
+<div class="compare"><div><b>以前</b><p>扩展新增下载事件和 Native Messaging 桥接。</p></div><div><b>现在</b><p>扩展逻辑已接入，不等于当前机器已装好桥接。历史实测记录了权限／工作目录限制，不能把断连或未扫显示成安全。</p></div></div>
+<details><summary>查看证据 <span>03bb524</span></summary><p>源码位置：<code>browser_extension/download_scan.mjs:54–93；plan.md:356–372</code></p><pre>git diff 03bb524^ 03bb524 --stat</pre></details></article>
+<article class="item move" id="site" data-kind="move" data-group="网页与下载">
+<div class="over"><span>网页与下载</span><strong class="badge">迁移，不是删除</strong></div><h3><a href="#site">项目网站入口</a></h3>
+<div class="compare"><div><b>以前</b><p>网站曾放在 web/dist 下。</p></div><div><b>现在</b><p>33d9214 是搬家：将首页和三张静态图移到仓库根目录，提交显示零内容增删。审计时工作区随后出现这四个文件的未提交删除；这是当前工作区变化，不是该提交的删除，原因未核实。</p></div></div>
+<details><summary>查看证据 <span>c7992d5 33d9214</span></summary><p>源码位置：<code>index.html；images/</code></p><pre>git diff 33d9214^ 33d9214 --stat</pre></details></article>
+<article class="item removed" id="mc-launcher" data-kind="removed" data-group="桌面工具与更新">
+<div class="over"><span>桌面工具与更新</span><strong class="badge">明确移除</strong></div><h3><a href="#mc-launcher">Minecraft 1.8.8 本地网页入口</a></h3>
+<div class="compare"><div><b>以前</b><p>工具页有「打开mc1.8.8」按钮和打开本地 HTML 的处理函数。</p></div><div><b>现在</b><p>按钮和处理函数在同一次提交中移除；没有看到替代入口。提交差异不能证明移除动机。</p></div></div>
+<details><summary>查看证据 <span>5f78268</span></summary><p>源码位置：<code>父提交 ui/app.py；open_mc188</code></p><pre>git diff 5f78268^ 5f78268 -- ui/app.py</pre></details></article>
+<article class="item keep" id="tools" data-kind="keep" data-group="桌面工具与更新">
+<div class="over"><span>桌面工具与更新</span><strong class="badge">源码仍在</strong></div><h3><a href="#tools">自启动管理、快捷方式、隔离区</a></h3>
+<div class="compare"><div><b>以前</b><p>旧版已有小工具入口。</p></div><div><b>现在</b><p>仍有 Autoruns 自启动管理、桌面快捷方式、打开隔离区和彩蛋。没有实际下载或启动第三方工具。</p></div></div>
+<details><summary>查看证据 <span>ee7dcd0</span></summary><p>源码位置：<code>ui/app.py:917–933、1587 起</code></p><pre>git log --first-parent -G manage_autoruns -- ui/app.py</pre></details></article>
+<article class="item keep" id="disk" data-kind="keep" data-group="桌面工具与更新">
+<div class="over"><span>桌面工具与更新</span><strong class="badge">源码仍在</strong></div><h3><a href="#disk">磁盘健康、写入排行、垃圾清理</a></h3>
+<div class="compare"><div><b>以前</b><p>属于后续新增，不是原功能的替换。</p></div><div><b>现在</b><p>源码仍有对应页面；清理是预览后确认，写入排行是进程采样。未访问磁盘传感器或实际清理。</p></div></div>
+<details><summary>查看证据 <span>0367608</span></summary><p>源码位置：<code>ui/app.py:963–1093；core/disk_health.py；core/temp_cleanup.py</code></p><pre>git diff 0367608^ 0367608 --stat</pre></details></article>
+<article class="item keep" id="update" data-kind="keep" data-group="桌面工具与更新">
+<div class="over"><span>桌面工具与更新</span><strong class="badge">源码仍在</strong></div><h3><a href="#update">检查更新、独立更新器、关于</a></h3>
+<div class="compare"><div><b>以前</b><p>先有检查入口，再接独立更新器。</p></div><div><b>现在</b><p>入口与更新器源码仍在。能否安装取决于布局和合规发布资产；不合格只提供发布页。没联网更新。</p></div></div>
+<details><summary>查看证据 <span>37971ab 9cc88da 4b91f4e</span></summary><p>源码位置：<code>ui/app.py:223–225；plan.md:7–12、150–171</code></p><pre>git diff 4b91f4e^ 4b91f4e --stat</pre></details></article>
+<article class="item keep" id="lang" data-kind="keep" data-group="桌面工具与更新">
+<div class="over"><span>桌面工具与更新</span><strong class="badge">源码仍在</strong></div><h3><a href="#lang">语言与主题</a></h3>
+<div class="compare"><div><b>以前</b><p>主题与桌面语言是独立设置。</p></div><div><b>现在</b><p>代码保留语言和主题选择；设置后按界面提示重启生效。</p></div></div>
+<details><summary>查看证据 <span>19191a3 d9db8ed</span></summary><p>源码位置：<code>ui/app.py:675–687、784–793</code></p><pre>git diff 19191a3^ 19191a3 --stat</pre></details></article>
+<article class="item planned" id="pe" data-kind="planned" data-group="扫描与处置">
+<div class="over"><span>扫描与处置</span><strong class="badge">仅计划／未交付</strong></div><h3><a href="#pe">WinPE 救援版</a></h3>
+<div class="compare"><div><b>以前</b><p>列入计划，常规 Windows 的 ClamAV 先落地。</p></div><div><b>现在</b><p>未见可交付的 WinPE 启动包或真实 WinPE 验收；不是现成救援功能被删。</p></div></div>
+<details><summary>查看证据 <span>f526446</span></summary><p>源码位置：<code>plan.md:241–247</code></p><pre>git log --first-parent -G WinPE -- plan.md</pre></details></article></section>
+<section id="method"><h2>证据和范围</h2><p>对照本地 Git 主线、关键提交差异和当前源码的实际调用路径。记录证明代码变化，不证明有意隐瞒；也不等同于对每个历史 EXE 的复测。</p><ul><li>10 月 31 日 <code>33ea9af</code>：去掉旧目录事件和保护接线。</li><li>11 月 10 日 <code>16d541a</code>：GUI／服务的进程事件改为观察。</li><li>11 月 30 日（本地）<code>601df98</code>：移除 Defender 集成。</li><li>12 月 5 日 <code>4268352</code>：恢复桌面文件通知并修重复保存弹窗。</li><li>12 月 5 日 <code>356c208</code>：新增挂起方案，仅改计划文档。</li></ul><p>本次未运行可疑样本、未操作 Windows 服务，也未用已安装 EXE 替代源码核对。已确认的历史联测和仍需验证的能力在各条分别注明。</p><a href="#top">回顶部</a></section></main></div>
+<script>
+'use strict';
+const query=document.getElementById('query'),kind=document.getElementById('kind'),group=document.getElementById('group'),count=document.getElementById('count'),empty=document.getElementById('empty');
+const items=[...document.querySelectorAll('.item')];
+function refresh(){const words=query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);let n=0;for(const item of items){item.hidden=Boolean((kind.value&&item.dataset.kind!==kind.value)||(group.value&&item.dataset.group!==group.value)||!words.every(w=>item.textContent.toLowerCase().includes(w)));if(!item.hidden)n++;}count.textContent='显示 '+n+' / '+items.length+' 项';empty.hidden=n>0;}
+function reset(){query.value=kind.value=group.value='';refresh();}
+query.addEventListener('input',refresh);kind.addEventListener('change',refresh);group.addEventListener('change',refresh);document.getElementById('reset').addEventListener('click',reset);
+for(const b of document.querySelectorAll('[data-filter]')) b.addEventListener('click',()=>{kind.value=b.dataset.filter;group.value=query.value='';refresh();document.getElementById('inventory').scrollIntoView();});
+function reveal(){const item=items.find(x=>'#'+x.id===location.hash);if(item&&item.hidden){reset();item.scrollIntoView();}}
+window.addEventListener('hashchange',reveal);refresh();reveal();
+</script></body></html>
