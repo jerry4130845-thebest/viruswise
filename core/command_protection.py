@@ -127,6 +127,10 @@ class CommandProtection:
             origins.add(origin)
         self._origins = frozenset(origins)
 
+    @property
+    def enabled(self) -> bool:
+        return bool(self._origins)
+
     def evaluate(
         self,
         executable: Optional[str],
@@ -223,10 +227,11 @@ class CommandObserver:
         volume = clamav._dir_chain(win, ntpath.dirname(path), stack, lambda: None, trusted=True)
         # Windows servicing may hard-link allowlisted inbox binaries to WinSxS.
         # The pinned file and its protected canonical path still require ACL checks.
-        _, _, canonical = win.lock(path, volume, stack, directory=False, trusted=True,
+        image_handle, _, canonical = win.lock(path, volume, stack, directory=False, trusted=True,
                                     require_single_link=False)
         if ntpath.normcase(canonical) != ntpath.normcase(path):
             raise ValueError('image path changed')
+        return image_handle
 
     def close(self):
         with self._lock:

@@ -38,9 +38,9 @@ class DefenseControlError(RuntimeError):
 
 
 # 说明：下面名为 result 的函数负责实现本模块中的一项具体功能。
-def _result(ok, code, **fields):
+def _result(ok, code, *, ready=False, **fields):
     exit_code = fields.pop("exit_code", 0 if ok else 5)
-    return dict(ok=ok, ready=False, code=code, exit_code=exit_code, **fields)
+    return dict(ok=ok, ready=ready, code=code, exit_code=exit_code, **fields)
 
 
 # 说明：下面名为 failure 的函数负责实现本模块中的一项具体功能。
@@ -553,7 +553,7 @@ def _unconfirmed(info, baseline, *, start_requested=False):
 
 # 说明：下面名为 status 的函数负责实现本模块中的一项具体功能。
 def status():
-    """Read-only query; ready=False even when SCM reports RUNNING."""
+    """Read-only query; SCM RUNNING alone is not proof of protection."""
     try:
         with _Service() as service:
             info = service.query()
@@ -566,6 +566,16 @@ def status():
                                 cli_enabled=_cli_enabled(service.api, handle))
             except Exception:
                 info.update(startup_mode='unknown', cli_enabled=None)
+            if info['service_state'] == 'running':
+                from core.service_readiness import read_ready_snapshot
+                snapshot = read_ready_snapshot(info['process_id'])
+                if snapshot is not None:
+                    latest = service.query()
+                    if latest['service_state'] == 'running' and latest['process_id'] == info['process_id']:
+                        return _result(True, 'defense_ready', ready=True, **info,
+                                       baseline={'valid': True, 'snapshot_id': snapshot.snapshot_id},
+                                       baseline_source='protected_boot', readiness='powershell')
+                    info.update(latest)
         baseline = _baseline_summary(_baseline())
         return _result(True, 'readiness_unconfirmed' if info['service_state'] == 'running' else 'status',
                        **info, baseline=baseline, baseline_source='caller_profile', readiness='unconfirmed')

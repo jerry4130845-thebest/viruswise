@@ -75,6 +75,10 @@ class WhitelistGuard:
         return self._snapshot[0]
 
     # 说明：下面名为 allows 的函数负责实现本模块中的一项具体功能。
+    def allows_hash(self, digest):
+        """Check a SHA-256 computed from an already pinned trusted image."""
+        return digest in self._snapshot[1]
+
     def allows(self, proc_info):
         try:
             process = psutil.Process(proc_info['pid'])
@@ -517,6 +521,7 @@ class TwoTierPipeline:
         self.high_queue = queue.PriorityQueue(maxsize=10000)
         self.sequence = itertools.count()
         self.low_queue = queue.Queue(maxsize=10000)
+        self.last_worker_tick = 0.0
         self.worker_callback = worker_callback
         self.dropped_count = 0
         self.running = True
@@ -557,6 +562,7 @@ class TwoTierPipeline:
     # 说明：下面名为 worker loop 的函数负责实现本模块中的一项具体功能。
     def _worker_loop(self):
         while self.running:
+            self.last_worker_tick = time.monotonic()
             try:
                 if not self.high_queue.empty():
                     _, _, data = self.high_queue.get(timeout=0.05)
@@ -588,6 +594,7 @@ class ProcessMonitor:
     def __init__(self, event_callback, *, fast_poll=None):
         self.event_callback = event_callback
         self._fast_poll = fast_poll
+        self.last_wmi_tick = 0.0
         self.process_table = {}
         self.lock = threading.Lock()
         self.running = True
@@ -620,8 +627,10 @@ class ProcessMonitor:
                         status = exc.excepinfo[5] if exc.excepinfo else None
                         if any(isinstance(code, int) and (code & 0xFFFFFFFF) == 0x80043001
                                for code in (exc.hresult, status)):
+                            self.last_wmi_tick = time.monotonic()
                             continue
                         raise
+                    self.last_wmi_tick = time.monotonic()
                     if event:
                         pid = int(event.ProcessID)
                         ppid = int(event.ParentProcessID)
@@ -629,6 +638,7 @@ class ProcessMonitor:
                         
                         self._async_fill_cmdline(pid, ppid, name)
             except Exception as e:
+                self.last_wmi_tick = 0.0
                 log_wmi(f"WMI 订阅断开或异常: {e}, {backoff}秒后重连...")
                 self.stop_event.wait(backoff)
                 backoff = min(backoff * 2, 30)
@@ -655,7 +665,8 @@ class ProcessMonitor:
             "ppid": ppid,
             "name": name,
             "cmdline": cmdline,
-            "time": datetime.now()
+            "time": datetime.now(),
+            "source": "wmi",
         }
         with self.lock:
             self.process_table[pid] = proc_info
@@ -911,28 +922,98 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
     # 说明：下面名为 SvcDoRun 的函数负责实现本模块中的一项具体功能。
     def SvcDoRun(self):
-        monitor = pipeline = None
+        from core.service_baseline import load_boot_baseline
+        from core.service_readiness import MAX_AGE_NS, ServiceReadiness
+
+        monitor = pipeline = guard = publisher = baseline = None
+        published_at = None
+        observation_start = time.time()
+
+        def current_policy():
+            try:
+                return load_boot_baseline().revision_id == baseline.revision_id
+            except Exception:
+                return False
+
+        def healthy():
+            if not self.is_running or pipeline is None or monitor is None:
+                return False
+            worker_tick, wmi_tick = pipeline.last_worker_tick, monitor.last_wmi_tick
+            now = time.monotonic()
+            return (pipeline.worker_thread.is_alive() and monitor.wmi_thread.is_alive()
+                    and 0 < worker_tick <= now <= worker_tick + 4
+                    and 0 < wmi_tick <= now <= wmi_tick + 4)
+
+        def can_enforce():
+            stamp = published_at
+            return (stamp is not None and 0 <= time.monotonic_ns() - stamp <= MAX_AGE_NS
+                    and current_policy() and healthy())
+
+        def audit(event):
+            servicemanager.LogInfoMsg('VirusWise command protection: ' + json.dumps(event, ensure_ascii=True))
+            return True
+
+        def process_created(info):
+            handler = guard
+            created = info.get('create_time')
+            if (handler is not None and info.get('source') == 'wmi' and created is not None
+                    and created >= observation_start and 0 <= time.time() - created <= 5):
+                handler.observe(info)
+            else:
+                observe_process_creation(info)
+
+        def clear_readiness():
+            nonlocal published_at
+            was_published = published_at is not None
+            published_at = None
+            if publisher is not None and was_published:
+                try:
+                    publisher.clear()
+                except Exception:
+                    # A failed delete cannot keep the short-lived signal fresh.
+                    pass
+            return was_published
+
         try:
             check_localsystem()
-            # SCM boot and unmarked manual starts have no baseline handoff.
-            # Never learn one here, read SYSTEM-profile defaults, or open service
-            # config/DB storage just to observe process creation.
-            try:
-                self.whitelist = _baseline_from_service_args(self.baseline_args)
-            except (ValueError, TypeError, OverflowError, RecursionError):
-                pass
+            if len(self.baseline_args) == 1:
+                # SCM starts (boot or Services UI) use only the published machine policy.
+                try:
+                    from core.service_command_guard import ServiceCommandGuard
+                    baseline = load_boot_baseline()
+                    self.whitelist = WhitelistGuard(baseline.entries)
+                    publisher = ServiceReadiness(baseline.revision_id)
+                    guard = ServiceCommandGuard(user_sid=baseline.user_sid, sources=baseline.sources,
+                                                whitelist=self.whitelist, notify=audit, can_enforce=can_enforce)
+                except Exception:
+                    servicemanager.LogInfoMsg('VirusWise: no usable boot policy or enforcement backend.')
+            else:
+                # CLI test handoff cannot authorize enforcement of a different policy.
+                try:
+                    self.whitelist = _baseline_from_service_args(self.baseline_args)
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    pass
 
-            pipeline = TwoTierPipeline(observe_process_creation)
-            monitor = ProcessMonitor(lambda p: pipeline.push(0, "created", p))
+            pipeline = TwoTierPipeline(process_created)
+            monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p))
             monitor.start()
 
-            if self.is_running:
-                detail = ("Baseline validated; enforcement backend unavailable."
-                          if self.whitelist is not None else "No valid service baseline.")
-                servicemanager.LogInfoMsg("VirusWise: observation workers started; defense not ready. " + detail)
-
             while self.is_running:
-                if win32event.WaitForSingleObject(self.stop_event, 5000) == win32event.WAIT_OBJECT_0:
+                if guard is not None and not current_policy():
+                    clear_readiness()
+                    guard.close()
+                    guard = None  # Changing the baseline requires the next service start.
+                    servicemanager.LogInfoMsg('VirusWise: boot policy changed; observation only until restart.')
+                if guard is not None and healthy():
+                    try:
+                        if published_at is None:
+                            servicemanager.LogInfoMsg('VirusWise: PowerShell enforcement initialized for the authorized account.')
+                        published_at = publisher.publish()
+                    except Exception:
+                        clear_readiness()
+                elif clear_readiness():
+                    servicemanager.LogInfoMsg('VirusWise: event source unhealthy; defense not ready.')
+                if win32event.WaitForSingleObject(self.stop_event, 1000) == win32event.WAIT_OBJECT_0:
                     break
         except Exception:
             try:
@@ -942,7 +1023,12 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             raise
         finally:
             self.is_running = False
-            _stop_workers((monitor, pipeline))
+            clear_readiness()
+            try:
+                if guard is not None:
+                    guard.close()
+            finally:
+                _stop_workers((monitor, pipeline))
 
 
 # 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。
@@ -950,7 +1036,7 @@ def run_service_host():
     """Host the service under SCM, independently of GUI/source/frozen startup.
 
     StartService arguments arrive in ServiceFramework.__init__, not sys.argv.
-    A valid baseline handoff does not enable enforcement. Unmarked starts are observation-only.
+    Only a separately published machine policy enables enforcement for an unmarked SCM start.
     A direct interactive invocation fails in StartServiceCtrlDispatcher.
     """
     servicemanager.Initialize()

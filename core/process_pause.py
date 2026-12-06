@@ -10,7 +10,7 @@ import math
 import os
 import ntpath
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 DEFAULT_PAUSE_SECONDS = 30.0
 
@@ -67,17 +67,22 @@ def _is_standard_target(token, security):
     return True
 
 
+def _token_identity(token, security):
+    user, _ = security.GetTokenInformation(token, security.TokenUser)
+    session = security.GetTokenInformation(token, security.TokenSessionId)
+    logon = security.GetTokenInformation(token, security.TokenStatistics)['AuthenticationId']
+    return security.ConvertSidToStringSid(user), session, logon
+
+
 @contextmanager
-def verified_pause_handle(pid, *, expected_creation, expected_image):
-    """Open and pin only the same user's non-elevated, interactive process."""
+def _open_process_instance(pid, *, expected_creation, expected_image):
+    """Pin kernel process identity; callers still must verify target tokens."""
     if (os.name != 'nt' or type(pid) is not int or pid <= 4 or pid == os.getpid()
             or type(expected_creation) not in (int, float) or not math.isfinite(expected_creation)
             or not isinstance(expected_image, str) or not ntpath.isabs(expected_image)):
         raise PauseUnavailable('Missing verified interactive process identity')
     from ctypes import wintypes as w
     import win32api
-    import win32security as security
-
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     get_times = kernel.GetProcessTimes
     get_times.argtypes = [w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)]
@@ -86,15 +91,10 @@ def verified_pause_handle(pid, *, expected_creation, expected_image):
     get_image.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
     get_image.restype = w.BOOL
 
-    def owner(token):
-        user, _ = security.GetTokenInformation(token, security.TokenUser)
-        session = security.GetTokenInformation(token, security.TokenSessionId)
-        logon = security.GetTokenInformation(token, security.TokenStatistics)['AuthenticationId']
-        return security.ConvertSidToStringSid(user), session, logon
-
-    process = mine = candidate = None
+    # Query, synchronize, and retain the rights needed by the state handle.
+    process = win32api.OpenProcess(0x00101A00, False, pid)
     try:
-        process = win32api.OpenProcess(0x00101A00, False, pid)  # synchronize, query, suspend/resume, set information
+        handle = int(process)
         handle = int(process)
         stamps = [w.FILETIME() for _ in range(4)]
         if not get_times(handle, *(ctypes.byref(stamp) for stamp in stamps)):
@@ -109,18 +109,32 @@ def verified_pause_handle(pid, *, expected_creation, expected_image):
             raise ctypes.WinError(ctypes.get_last_error())
         if ntpath.normcase(image.value) != ntpath.normcase(expected_image):
             raise PauseUnavailable('Process image changed')
-        mine = security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)
-        candidate = security.OpenProcessToken(process, security.TOKEN_QUERY)
-        identity = owner(candidate)
-        if identity != owner(mine) or not identity[1]:
-            raise PauseUnavailable('Process is outside the current interactive logon session')
-        if not _is_standard_target(candidate, security):
-            raise PauseUnavailable('Process does not have an ordinary medium-integrity token')
-        yield handle
+        yield process
     finally:
-        for owned in (candidate, mine, process):
-            if owned is not None:
-                owned.Close()
+        process.Close()
+
+
+@contextmanager
+def verified_pause_handle(pid, *, expected_creation, expected_image):
+    """Open and pin only the same user's non-elevated, interactive process."""
+    if os.name != 'nt':
+        raise PauseUnavailable('Missing verified interactive process identity')
+    import win32api
+    import win32security as security
+
+    with _open_process_instance(pid, expected_creation=expected_creation,
+                                expected_image=expected_image) as process:
+        with ExitStack() as tokens:
+            mine = security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)
+            tokens.callback(mine.Close)
+            candidate = security.OpenProcessToken(process, security.TOKEN_QUERY)
+            tokens.callback(candidate.Close)
+            identity = _token_identity(candidate, security)
+            if identity != _token_identity(mine, security) or not identity[1]:
+                raise PauseUnavailable('Process is outside the current interactive logon session')
+            if not _is_standard_target(candidate, security):
+                raise PauseUnavailable('Process does not have an ordinary medium-integrity token')
+            yield int(process)
 
 
 def read_handle_arguments(verified_handle):

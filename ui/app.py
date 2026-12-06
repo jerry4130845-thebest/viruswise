@@ -778,7 +778,7 @@ class VirusWiseApp(ctk.CTk):
         service_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(service_frame, text=t("Windows 防御服务"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
         self.service_status = ctk.CTkLabel(
-            service_frame, text=t("当前服务仅观察，运行不代表防御就绪。手动启停请使用 Windows 服务管理器；卸载前请先停止。"),
+            service_frame, text=t("运行不代表防护就绪。开机防护需要管理员发布白名单；手动启停请使用 Windows 服务管理器。"),
             wraplength=660, justify="left")
         self.service_status.pack(anchor="w", padx=5, pady=5)
         self.service_live_status = ctk.CTkLabel(service_frame, text="", wraplength=660, justify="left")
@@ -794,6 +794,13 @@ class VirusWiseApp(ctk.CTk):
         self.manual_service_btn = ctk.CTkButton(
             service_buttons, text=t("改为手动启动"), command=lambda: self._manage_windows_service("set_manual"))
         self.manual_service_btn.pack(side="left", padx=5)
+
+        baseline_buttons = ctk.CTkFrame(service_frame)
+        baseline_buttons.pack(fill="x", pady=5)
+        ctk.CTkButton(baseline_buttons, text=t("发布开机白名单"),
+                      command=lambda: self._manage_boot_baseline(False)).pack(side="left", padx=5)
+        ctk.CTkButton(baseline_buttons, text=t("撤销开机白名单"),
+                      command=lambda: self._manage_boot_baseline(True)).pack(side="left", padx=5)
 
         wl_frame = ctk.CTkFrame(frame)
         wl_frame.pack(fill="x", padx=10, pady=5)
@@ -838,6 +845,58 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 record processes for 30 seconds 的函数负责实现本模块中的一项具体功能。
     def record_processes_for_30_seconds(self):
         record_processes_for_30_seconds()
+
+    def _manage_boot_baseline(self, revoke):
+        import ctypes
+        import pywintypes
+        from core.service_baseline import BootBaselineError, publish_boot_baseline, revoke_boot_baseline
+
+        caption = t("开机防护白名单")
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            messagebox.showwarning(caption, t("请用要保护的账号以管理员身份打开 VirusWise。"), parent=self)
+            return
+        try:
+            if revoke:
+                if not messagebox.askyesno(caption, t("撤销开机白名单？后台服务会退回观察，不会停止。"),
+                                           parent=self, default="no"):
+                    return
+                changed = revoke_boot_baseline()
+                message = t("已撤销开机白名单。" if changed else "没有已发布的开机白名单。")
+            else:
+                import win32api
+                import win32security
+                from core.command_protection import CommandProtection
+
+                token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+                try:
+                    sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+                    user_sid = win32security.ConvertSidToStringSid(sid)
+                finally:
+                    token.Close()
+                account, domain, _ = win32security.LookupAccountSid(None, sid)
+                rows = load_whitelist(strict=True, require_hashes=True)
+                entries = [{'name': row['name'], 'hash': row['hash'].lower()} for row in rows if row.get('hash')]
+                value = simpledialog.askstring(caption, t("输入要监测的 HTTP(S) 来源，多个用逗号分隔；不带路径。"), parent=self)
+                if not value:
+                    return
+                sources = tuple(part.strip() for part in value.split(','))
+                if len(value) > 4096 or any(not item for item in sources) or not CommandProtection(sources).enabled:
+                    raise ValueError('Invalid origin list')
+                if not messagebox.askyesno(caption, t(
+                        "账号：{account}\n来源：{sources}\n白名单：当前桌面白名单中的 {count} 条哈希。\n\n"
+                        "仅在你已检查这份白名单时发布。哈希命中将豁免暂停。"
+                        "新版服务下次启动时加载，不会自动重启服务。",
+                        account=domain + "/" + account, sources=", ".join(sources), count=len(entries)),
+                        parent=self, default="no"):
+                    return
+                publish_boot_baseline(entries, sources, user_sid)
+                message = t("开机白名单已发布；新版服务下次启动加载。")
+        except (BootBaselineError, OSError, ValueError, RuntimeError, pywintypes.error) as exc:
+            messagebox.showwarning(caption, t("操作未完成（{code}）。", code=getattr(exc, 'code', 'invalid_or_denied')),
+                                   parent=self)
+            return
+        main_log(message)
+        messagebox.showinfo(caption, message, parent=self)
 
     def _service_install_wizard(self):
         from core.defense_control import service_install_options, startup_delay_hint, DefenseControlError
@@ -885,7 +944,7 @@ class VirusWiseApp(ctk.CTk):
         startup = {"manual": t("手动"), "automatic": t("开机自动"),
                    "delayed": t("开机自动（系统管理的延迟）")}[mode]
         if not messagebox.askyesno(t("确认创建服务"), t(
-                "启动方式：{startup}\n命令行启停：{cli}\n\n只注册服务，本次不启动。当前仅观察，不提供开机防御。",
+                "启动方式：{startup}\n命令行启停：{cli}\n\n只注册服务，本次不启动。要启用开机防护，还需发布开机白名单。",
                 startup=startup, cli=t("开启") if cli_enabled else t("关闭")), parent=self, default="no"):
             return None
         return service_install_options(mode, cli_enabled)
@@ -1010,7 +1069,7 @@ class VirusWiseApp(ctk.CTk):
             code = result.get('code')
             state = result.get('service_state')
             if result.get('ready') is True and state == 'running':
-                message = '服务已准备好'
+                message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
             elif state == 'running':
                 message = '服务正在运行 · 防护尚未就绪'
             elif state == 'start_pending':
