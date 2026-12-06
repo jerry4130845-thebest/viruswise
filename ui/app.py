@@ -29,7 +29,7 @@ from utils.fake_log import is_fake_log
 from utils.logging import main_log, scan_log, update_progress
 from core.notifier import notifier
 from core.scoring import ProcessAnalyzer, ProcessScoreTracker
-from core.active_defense import ActiveDefense
+from core.active_defense import ActiveDefense, GuiWhitelistError
 from ui.i18n import LANGUAGE_CONFIG_KEY, LANGUAGE_NAMES, normalize_locale, set_locale, t
 from ui.theme import THEME_PRESETS, apply_startup_theme
 from ui.tool_icons import tool_icon
@@ -37,7 +37,6 @@ from core.disk_health import ProcessWriteSampler, query_physical_disks
 from core.temp_cleanup import apply_cleanup, preview_cleanup
 from core.active_defense import TEMPORARY_ALLOWED, SUSPENDED_PROCS, suspended_lock, alerted_processes, alert_lock
 from core.active_defense import ad_queue
-import core.active_defense as admod
 
 
 BASE_URL = "https://www.virustotal.com/api/v3"
@@ -56,8 +55,8 @@ def record_processes_for_30_seconds():
     app = getattr(sys, 'app', None)
     if app is None or getattr(app, '_closing', False):
         return
-    if getattr(app, '_record_cancel', None) is not None:
-        main_log('白名单记录已在进行中')
+    if app.ad_restarting or getattr(app, '_record_cancel', None) is not None:
+        main_log('主动防御正在切换或白名单记录已在进行中')
         return
     try:
         recording_guard()
@@ -67,7 +66,6 @@ def record_processes_for_30_seconds():
         return
     cancel = threading.Event()
     app._record_cancel = cancel
-    ad_was_running = bool(app.ad and app.ad.running)
     if app.ad is not None:
         try:
 
@@ -94,14 +92,11 @@ def record_processes_for_30_seconds():
                     main_log(f"未记录：{result['error_count']} 个进程")
                 if hasattr(app, 'refresh_whitelist_display'):
                     app.refresh_whitelist_display()
-                if (ad_was_running and not getattr(app, '_closing', False)
-                        and admod.ACTIVE_DEFENSE_ENABLED and admod.WATCHDOG_AVAILABLE):
-                    try:
-                        app.ad = admod.ActiveDefense()
-                        app.ad.start(admod.MONITOR_DIRS)
-                        main_log("GUI主动防御已恢复")
-                    except Exception as exc:
-                        main_log(f"主动防御恢复失败: {exc}")
+                if not app._closing and app.config['ad_enabled']:
+                    if app._ad_start_timer is not None:
+                        app.after_cancel(app._ad_start_timer)
+                        app._ad_start_timer = None
+                    app._apply_ad_settings()
             else:
                 main_log(f"白名单记录失败，未更新成功时间，防御不自动恢复: {result.get('code')}")
         finally:
@@ -184,12 +179,13 @@ class VirusWiseApp(ctk.CTk):
         self.ad = None
         self.scanning = False
         self.ad_restarting = False
+        self._ad_apply_results = queue.SimpleQueue()
+        self._ad_result_lock = threading.Lock()
+        self._ad_start_timer = None
+        self._ad_deletions = deque()
         self.alert_cooldown = {}
         self._rick_cleanup_done = False
         self._rick_popups = []
-        admod.ACTIVE_DEFENSE_ENABLED = self.config['ad_enabled']
-        admod.MONITOR_DIRS = self.config['monitor_dirs'].copy()
-
         self._build_ui()
         self._start_timers()
         self._start_clamav_setup("discover")
@@ -198,20 +194,8 @@ class VirusWiseApp(ctk.CTk):
         if on_ready is not None:
             self.after_idle(on_ready)
 
-        watchdog_available = admod.WATCHDOG_AVAILABLE
-        if admod.ACTIVE_DEFENSE_ENABLED and watchdog_available:
-            self.after(1000, self._delayed_start_active_defense)
-        elif admod.ACTIVE_DEFENSE_ENABLED and not watchdog_available:
-            main_log("警告: 当前防御核心尚未实现 GUI 目录监控，GUI 主动防御未启动")
-            # 说明：下面名为 warn unavailable defense 的函数负责实现本模块中的一项具体功能。
-            def warn_unavailable_defense():
-                if not self._closing:
-                    messagebox.showwarning(t("主动防御未启动"), t("当前防御核心尚未实现 GUI 目录监控。\n这不是 watchdog 安装检测结果；安装依赖不能解除此限制。"), parent=self)
-
-            if on_ready is None:
-                warn_unavailable_defense()
-            else:
-                self.after_idle(warn_unavailable_defense)
+        if self.config['ad_enabled']:
+            self._ad_start_timer = self.after(1000, self._delayed_start_active_defense)
 
     # 说明：下面名为 build ui 的函数负责实现本模块中的一项具体功能。
     def _build_ui(self):
@@ -743,7 +727,7 @@ class VirusWiseApp(ctk.CTk):
 
         protection_row = ctk.CTkFrame(ad_frame)
         protection_row.pack(fill="x", pady=5)
-        self.delete_var = ctk.CTkCheckBox(protection_row, text=t("删除保护"))
+        self.delete_var = ctk.CTkCheckBox(protection_row, text=t("监控删除"))
         self.delete_var.pack(side="left", padx=5)
         if self.config.get('delete_protection'): self.delete_var.select()
 
@@ -754,7 +738,7 @@ class VirusWiseApp(ctk.CTk):
         self.threshold_var.pack(side="left", padx=5)
         self.threshold_var.insert(0, str(self.config.get('batch_delete_threshold', 5)))
 
-        self.modify_var = ctk.CTkCheckBox(protection_row, text=t("修改保护"))
+        self.modify_var = ctk.CTkCheckBox(protection_row, text=t("监控修改"))
         self.modify_var.pack(side="left", padx=5)
         if self.config.get('modify_protection'): self.modify_var.select()
 
@@ -1271,55 +1255,84 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 save ad 的函数负责实现本模块中的一项具体功能。
     def save_ad(self):
-        if self.ad_restarting:
-            messagebox.showinfo(t("提示"), t("主动防御正在重启中，请稍后..."))
+        if self._closing or self.ad_restarting:
             return
-        self.config['ad_enabled'] = self.ad_enabled_var.get()
-        self.config['delete_protection'] = self.delete_var.get()
-        try: self.config['batch_delete_threshold'] = int(self.threshold_var.get())
-        except: pass
-        self.config['modify_protection'] = self.modify_var.get()
-        self.config['monitor_dirs'] = [self.dir_listbox.get(i) for i in range(self.dir_listbox.size())]
-        self.config['wl_by_name'] = self.wl_name_var.get()
-        self.config['wl_by_hash'] = self.wl_hash_var.get()
-        if self.config['ad_enabled'] and not self.config.get('ad_warned_on_enable', False):
-            self.config['ad_warned_on_enable'] = True
-            save_config(self.config)
-            messagebox.showinfo(t("提示"), t("最好先进行白名单记录，否则会出现奇奇怪怪的误报"))
-        else:
-            save_config(self.config)
-            messagebox.showinfo(t("成功"), t("主动防御设置已保存"))
+        if getattr(self, '_record_cancel', None) is not None:
+            messagebox.showwarning(t("提示"), t("请等白名单记录结束后再保存。"), parent=self)
+            return
+        settings = dict(self.config, ad_enabled=bool(self.ad_enabled_var.get()),
+                        delete_protection=bool(self.delete_var.get()),
+                        modify_protection=bool(self.modify_var.get()),
+                        monitor_dirs=list(self.dir_listbox.get(0, "end")),
+                        wl_by_name=bool(self.wl_name_var.get()), wl_by_hash=bool(self.wl_hash_var.get()))
+        try:
+            threshold = int(self.threshold_var.get())
+            if threshold > 0:
+                settings['batch_delete_threshold'] = threshold
+        except ValueError:
+            pass
+        if not save_config(settings):
+            messagebox.showerror(t("错误"), t("主动防御设置保存失败。"), parent=self)
+            return
+        self.config.update(settings)
+        if self._ad_start_timer is not None:
+            self.after_cancel(self._ad_start_timer)
+            self._ad_start_timer = None
+        self._apply_ad_settings(show_result=True)
 
-        admod.ACTIVE_DEFENSE_ENABLED = self.config['ad_enabled']
-        admod.MONITOR_DIRS = self.config['monitor_dirs'].copy()
-
-        old_ad = self.ad
-        self.ad = None
+    def _apply_ad_settings(self, *, show_result=False):
+        if self._closing or self.ad_restarting:
+            return
+        options = self.config.copy()
+        previous = self.ad
+        self._ad_deletions.clear()
         self.ad_restarting = True
 
-        # 说明：下面名为 restart 的函数负责实现本模块中的一项具体功能。
-        def restart():
-            if old_ad and old_ad.running: old_ad.stop()
+        def apply():
+            current = previous
+            error = None
+            stopping = current is not None
             try:
-                self.after(0, self._start_new_ad)
-            except RuntimeError:
-                pass
-        threading.Thread(target=restart, daemon=True).start()
+                if stopping:
+                    current.stop()
+                    current = None
+                stopping = False
+                if options['ad_enabled'] and not self._closing:
+                    if not options['monitor_dirs']:
+                        raise ValueError(t("请先添加至少一个监控目录。"))
+                    if not (options['modify_protection'] or options['delete_protection']):
+                        raise ValueError(t("请至少启用一种文件监控。"))
+                    current = ActiveDefense()
+                    current.start(options['monitor_dirs'], delete_protection=options['delete_protection'],
+                                  modify_protection=options['modify_protection'])
+            except GuiWhitelistError as exc:
+                error = t("白名单缺失或无效，请先完成30秒白名单记录。") + f"\n{exc}"
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            with self._ad_result_lock:
+                if not self._closing:
+                    self._ad_apply_results.put((current, error, stopping, show_result))
+                    return
+            if current is not None:
+                current.stop()
 
-    # 说明：下面名为 start new ad 的函数负责实现本模块中的一项具体功能。
-    def _start_new_ad(self):
-        try:
-            if admod.ACTIVE_DEFENSE_ENABLED and admod.WATCHDOG_AVAILABLE:
-                self.ad = ActiveDefense(); self.ad.start(admod.MONITOR_DIRS)
-                main_log("主动防御已更新并启动")
-            else:
-                self.ad = None; main_log("主动防御已停止")
-            if self.ad: self.ad.refresh_whitelist()
-        except Exception as e:
-            main_log(f"主动防御启动失败: {e}")
-            self.ad = None
+        threading.Thread(target=apply, daemon=True).start()
+
+    def _finish_ad_settings(self, current, error, stopping, show_result):
+        self.ad = current
         self.ad_restarting = False
-        messagebox.showinfo(t("成功"), t("主动防御设置已保存"))
+        if self._closing:
+            return
+        if error is not None:
+            title = t("主动防御未能停止") if stopping else t("主动防御未启动")
+            main_log(f"{title}: {error}")
+            messagebox.showwarning(title, (t("主动防御设置已保存") + "\n" if show_result else "") + error,
+                                   parent=self)
+            return
+        status = t("目录监控已启动（仅记录，不自动拦截）。") if current else t("主动防御已停止")
+        main_log(status)
+        if show_result:
+            messagebox.showinfo(t("成功"), t("主动防御设置已保存") + "\n" + status, parent=self)
 
     # 说明：下面名为 save theme 的函数负责实现本模块中的一项具体功能。
     def save_theme(self):
@@ -1699,15 +1712,47 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 check ad queue 的函数负责实现本模块中的一项具体功能。
     def _check_ad_queue(self):
-        while not ad_queue.empty():
+        try:
+            result = self._ad_apply_results.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self._finish_ad_settings(*result)
+        if self._closing:
+            return
+        for _ in range(50):
             try:
                 msg = ad_queue.get_nowait()
-                if msg[0] == 'alert': self.show_suspicious_alert(msg[1])
-                elif msg[0] == 'scoring_alert': self.show_scoring_alert(msg[1])
-                elif msg[0] == 'viral_alert': self.show_viral_alert(msg[1])
-                elif msg[0] == 'protection_alert': self.show_protection_alert(msg[1])
-            except queue.Empty: break
-        self.ad_check_timer = self.after(100, self._check_ad_queue)
+            except queue.Empty:
+                break
+            if isinstance(msg, dict):
+                if not self.ad_restarting and msg.get('source') is self.ad and self.ad is not None:
+                    self._log_ad_file_event(msg)
+            elif msg[0] == 'alert': self.show_suspicious_alert(msg[1])
+            elif msg[0] == 'scoring_alert': self.show_scoring_alert(msg[1])
+            elif msg[0] == 'viral_alert': self.show_viral_alert(msg[1])
+            elif msg[0] == 'protection_alert': self.show_protection_alert(msg[1])
+        if not self._closing:
+            self.ad_check_timer = self.after(100, self._check_ad_queue)
+
+    def _log_ad_file_event(self, msg):
+        path = msg['path']
+        if msg['type'] == 'file_monitor_error':
+            text = "目录监控已中断：{path} — {error}" if msg['fatal'] else "目录监控异常：{path} — {error}"
+            main_log(t(text, path=path, error=msg['detail']))
+        elif msg['event'] == 'deleted':
+            main_log(t("检测到删除：{path}", path=path))
+            now = time.monotonic()
+            deletions = self._ad_deletions
+            while deletions and now - deletions[0] > 5:
+                deletions.popleft()
+            deletions.append(now)
+            threshold = self.config['batch_delete_threshold']
+            if len(deletions) >= threshold:
+                main_log(t("检测到批量删除（{count} 项）：{path}", count=len(deletions), path=path))
+                deletions.clear()
+        elif msg['event'] == 'modified':
+            main_log(t("检测到修改：{path}", path=path))
 
     # 说明：下面名为 start suspended refresh 的函数负责实现本模块中的一项具体功能。
     def _start_suspended_refresh(self):
@@ -1772,27 +1817,9 @@ class VirusWiseApp(ctk.CTk):
 
     # 说明：下面名为 delayed start active defense 的函数负责实现本模块中的一项具体功能。
     def _delayed_start_active_defense(self):
-        """延迟启动主动防御，避免阻塞UI初始化"""
-        try:
-            if not self.ad or not self.ad.running:
-                whitelist = load_whitelist()
-                if not whitelist:
-
-                    # 说明：下面名为 check whitelist 的函数负责实现本模块中的一项具体功能。
-                    def check_whitelist():
-                        if messagebox.askyesno(t("白名单记录"), t("白名单为空，是否开始30秒进程记录？")):
-                            record_processes_for_30_seconds()
-                        else:
-                            main_log("跳过白名单记录")
-                    threading.Thread(target=check_whitelist, daemon=True).start()
-                else:
-                    self.ad = ActiveDefense()
-                    self.ad.start(admod.MONITOR_DIRS)
-            else:
-                self.ad = ActiveDefense()
-                self.ad.start(admod.MONITOR_DIRS)
-        except Exception as e:
-            main_log(f"延迟启动主动防御失败: {e}")
+        self._ad_start_timer = None
+        if self.config['ad_enabled'] and getattr(self, '_record_cancel', None) is None:
+            self._apply_ad_settings()
 
     # 说明：下面名为 post scan event 的函数负责实现本模块中的一项具体功能。
     def _post_scan_event(self, scan_id, kind, payload, cancel=None):
@@ -2578,7 +2605,13 @@ class VirusWiseApp(ctk.CTk):
                     self._close_prompt_open = False
                 if not confirmed:
                     return
-        self._closing = True
+        with self._ad_result_lock:
+            self._closing = True
+            try:
+                self.ad = self._ad_apply_results.get_nowait()[0]
+                self.ad_restarting = False
+            except queue.Empty:
+                pass
         self._stop_disk_health()
         if self._cleanup_job is not None:
             self._cleanup_job.set()
@@ -2599,7 +2632,8 @@ class VirusWiseApp(ctk.CTk):
         self.proc_btn.configure(state="disabled")
         self._cleanup_all_rick_popups()
         for timer in (getattr(self, 'ad_check_timer', None),
-                      getattr(self, 'suspended_timer_id', None), self._scan_ui_timer, self._service_ui_timer,
+                      getattr(self, 'suspended_timer_id', None), self._ad_start_timer,
+                      self._scan_ui_timer, self._service_ui_timer,
                       self._update_timer, self._update_poll_timer, self._update_install_timer):
             if timer is not None:
                 self.after_cancel(timer)
@@ -2607,8 +2641,7 @@ class VirusWiseApp(ctk.CTk):
         self._update_poll_timer = None
         self._update_install_timer = None
 
-        if self.ad and self.ad.running:
-
+        if self.ad and not self.ad_restarting:
             threading.Thread(target=self.ad.stop, daemon=True).start()
         self._wait_for_scan_workers(time.monotonic() + 5)
 

@@ -25,6 +25,13 @@ import win32process
 import psutil
 import pythoncom
 import win32com.client
+import pywintypes
+import winerror
+
+try:
+    import win32file
+except ImportError:
+    win32file = None
 
 
 alerted_processes = set()
@@ -37,7 +44,11 @@ MONITOR_DIRS = []
 
 
 
-WATCHDOG_AVAILABLE = False
+GUI_FILE_MONITOR_AVAILABLE = win32file is not None
+# Compatibility with older callers; the backend does not use watchdog.
+WATCHDOG_AVAILABLE = GUI_FILE_MONITOR_AVAILABLE
+_file_queue_lock = threading.Lock()
+_FILE_QUEUE_LIMIT = 512
 
 # 说明：下面名为 WhitelistGuard 的类负责实现本模块中的一项具体功能。
 class WhitelistGuard:
@@ -147,6 +158,127 @@ def _stop_workers(workers):
         raise RuntimeError("Defense shutdown incomplete; database left open") from failures[0]
 
 
+class _DirectoryWatch:
+    """One recursive Win32 notification stream; no PID or enforcement."""
+
+    # ReadDirectoryChangesW action codes are not exported by win32con.
+    _REMOVED = 2
+    _MODIFIED = 3
+
+    def __init__(self, root, source, watch_delete, watch_modify):
+        self.root = root
+        self.source = source
+        self.actions = {}
+        self.mask = 0
+        if watch_delete:
+            self.actions[self._REMOVED] = "deleted"
+            self.mask |= win32con.FILE_NOTIFY_CHANGE_FILE_NAME
+        if watch_modify:
+            self.actions[self._MODIFIED] = "modified"
+            self.mask |= win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_SIZE
+        self.stop_event = threading.Event()
+        self.ready = threading.Event()
+        self.failure = None
+        self.running = False
+        self._loss_reported = False
+        self.thread = threading.Thread(target=self._watch, name="VirusWise directory watch", daemon=True)
+
+    def start(self):
+        self.thread.start()
+        if not self.ready.wait(5):
+            raise TimeoutError(f"Directory monitor did not start: {self.root}")
+        if self.failure is not None:
+            raise RuntimeError(f"Cannot watch {self.root}: {self.failure}") from self.failure
+
+    def stop(self):
+        self.stop_event.set()
+        _join_threads((self.thread,))
+
+    def _emit_error(self, detail, *, fatal=False):
+        # A fatal report must not be dropped behind a burst of path events.
+        ad_queue.put({"type": "file_monitor_error", "path": self.root, "root": self.root,
+                      "detail": detail, "fatal": fatal, "source": self.source})
+
+    def _emit_change(self, action, relative_path):
+        event = self.actions.get(action)
+        if event is None or self.stop_event.is_set():
+            return
+        path = os.path.join(self.root, relative_path)
+        # Directory metadata can appear as a modification under LAST_WRITE.
+        if event == "modified" and os.path.isdir(path):
+            return
+        with _file_queue_lock:
+            if ad_queue.qsize() < _FILE_QUEUE_LIMIT:
+                self._loss_reported = False
+                ad_queue.put({"type": "file_event", "event": event, "path": path,
+                              "root": self.root, "source": self.source})
+            elif not self._loss_reported:
+                self._loss_reported = True
+                self._emit_error("File event queue full; some changes were not reported.")
+
+    def _watch(self):
+        directory = io_event = None
+        pending = False
+        try:
+            directory = win32file.CreateFile(
+                self.root, con.FILE_LIST_DIRECTORY,
+                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+                None, win32con.OPEN_EXISTING,
+                win32con.FILE_FLAG_BACKUP_SEMANTICS | win32con.FILE_FLAG_OVERLAPPED, None,
+            )
+            io_event = win32event.CreateEvent(None, True, False, None)
+            overlapped = pywintypes.OVERLAPPED()
+            overlapped.hEvent = io_event
+            buffer = win32file.AllocateReadBuffer(64 * 1024)
+            while not self.stop_event.is_set():
+                win32event.ResetEvent(io_event)
+                win32file.ReadDirectoryChangesW(directory, buffer, True, self.mask, overlapped)
+                pending = True
+                self.running = True
+                self.ready.set()
+                while win32event.WaitForSingleObject(io_event, 100) == win32event.WAIT_TIMEOUT:
+                    if self.stop_event.is_set():
+                        return
+                pending = False
+                try:
+                    size = win32file.GetOverlappedResult(directory, overlapped, False)
+                except pywintypes.error as exc:
+                    if exc.winerror != winerror.ERROR_NOTIFY_ENUM_DIR:
+                        raise
+                    size = 0
+                if not size:
+                    self._emit_error("Windows file notification buffer overflowed; some changes were not reported.")
+                    continue
+                for action, relative_path in win32file.FILE_NOTIFY_INFORMATION(buffer, size):
+                    self._emit_change(action, relative_path)
+        except Exception as exc:
+            self.failure = exc
+            if self.ready.is_set() and not self.stop_event.is_set():
+                self._emit_error(str(exc), fatal=True)
+        finally:
+            self.running = False
+            self.ready.set()
+            try:
+                if pending:
+                    # CancelIo only cancels I/O issued by this thread. Keep the
+                    # overlapped object and buffer alive until completion.
+                    win32file.CancelIo(directory)
+                    try:
+                        win32file.GetOverlappedResult(directory, overlapped, True)
+                    except pywintypes.error as exc:
+                        if exc.winerror != winerror.ERROR_OPERATION_ABORTED:
+                            raise
+            finally:
+                if directory is not None:
+                    directory.Close()
+                if io_event is not None:
+                    io_event.Close()
+
+
+class GuiWhitelistError(RuntimeError):
+    """The GUI cannot start without a valid hashed whitelist."""
+
+
 # 说明：下面名为 ActiveDefense 的类负责实现本模块中的一项具体功能。
 class ActiveDefense:
     # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
@@ -154,49 +286,53 @@ class ActiveDefense:
         self.running = False
         self.monitor = None
         self.pipeline = None
-        self.attribution = None
-        self.db_conn = None
         self.whitelist = None
+        self.directory_watches = []
 
     # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
-    def start(self, monitor_dirs=None):
+    def start(self, monitor_dirs=None, *, delete_protection=True, modify_protection=True):
         if self.running:
             return
-        if self.db_conn is not None:
+        if self.monitor is not None or self.pipeline is not None or self.directory_watches:
             raise RuntimeError("Previous defense shutdown is incomplete")
+        if not GUI_FILE_MONITOR_AVAILABLE:
+            raise RuntimeError("Windows directory monitoring is unavailable")
+        if not (delete_protection or modify_protection):
+            raise ValueError("Select at least one file activity to monitor")
+        roots = {}
+        for directory in monitor_dirs if monitor_dirs is not None else MONITOR_DIRS:
+            if not os.path.isabs(directory) or not os.path.isdir(directory):
+                raise ValueError(f"Invalid monitor directory: {directory}")
+            root = os.path.normpath(directory)
+            roots.setdefault(os.path.normcase(root), root)
+        if not roots:
+            raise ValueError("Select at least one directory to monitor")
 
-
-        self.refresh_whitelist()
         try:
-            init_service_environment()
-            config = verify_or_create_config()
-            self.db_conn = init_db()
-
-            scoring = ScoringEngine(self.db_conn, config, self.whitelist)
-            self.attribution = AttributionEngine()
-
-            # 说明：下面名为 handle event 的函数负责实现本模块中的一项具体功能。
-            def handle_event(proc_info):
-                observe_process_creation(proc_info)
-
-            self.pipeline = TwoTierPipeline(handle_event)
+            self.refresh_whitelist()
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+            raise GuiWhitelistError(str(exc)) from exc
+        try:
+            # GUI observations need neither privileged service storage nor scoring.
+            self.pipeline = TwoTierPipeline(observe_process_creation)
             self.monitor = ProcessMonitor(lambda p: self.pipeline.push(0, "created", p))
             self.monitor.start()
+            for root in roots.values():
+                watch = _DirectoryWatch(root, self, delete_protection, modify_protection)
+                self.directory_watches.append(watch)
+                watch.start()
             self.running = True
-            log_wmi("ActiveDefense 进程观察已启动；文件行为监控未实现，当前不执行自动阻断。")
+            log_wmi("ActiveDefense 进程观察和 GUI 目录监控已启动；不执行自动阻断。")
         except Exception:
-
-            self.running = True
             self.stop()
             raise
 
     # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self):
         self.running = False
-        _stop_workers((self.monitor, self.attribution, self.pipeline))
-        if self.db_conn is not None:
-            self.db_conn.close()
-            self.db_conn = None
+        _stop_workers((*self.directory_watches, self.monitor, self.pipeline))
+        self.directory_watches.clear()
+        self.monitor = self.pipeline = None
         log_wmi("ActiveDefense 已停止。")
 
     # 说明：下面名为 refresh whitelist 的函数负责实现本模块中的一项具体功能。
