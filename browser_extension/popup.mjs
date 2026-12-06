@@ -123,7 +123,8 @@ let renderedDownloads = '';
 
 const downloadReasons = {
   host_disconnected: '本机助手未连接或未注册',
-  protected_scratch_unavailable: '现有 ClamAV 扫描器不支持普通权限的本机助手，请在 VirusWise 中手动扫描',
+  protected_scratch_unavailable: '本机助手未能准备扫描工作目录',
+  elevated_host: '本机助手不能以管理员身份运行，请用普通权限打开浏览器',
   file_size_limit: '文件超过 1 GiB 上限',
   clamav_unavailable: '没有找到可用的本机 ClamAV 引擎或病毒库',
   target_changed: '文件已变化，请手动扫描',
@@ -167,7 +168,10 @@ async function refreshDownloads() {
       const status = document.createElement('p');
       status.textContent = ({ queued: '等待扫描', scanning: '正在扫描…',
         confirm: '有压缩包，扫描可能较慢', threat: '发现威胁 · 建议先不要打开',
-        clean: '未发现已知威胁' })[row.status] ?? ('未扫描完成：' + downloadReason(row.reason));
+        clean: 'ClamAV 未命中', not_flagged: 'ClamAV 未命中' })[row.status] ?? ('未扫描完成：' + downloadReason(row.reason));
+      if (row.cached && row.status === 'not_flagged') status.textContent += '（缓存）';
+      if (row.macro === 'present') status.textContent += ' · 检测到 Word 宏，不代表恶意';
+      if (row.macro === 'unknown') status.textContent += ' · Word 宏状态未知';
       entry.append(name, status);
       if (row.status === 'confirm') {
         for (const accept of [true, false]) {

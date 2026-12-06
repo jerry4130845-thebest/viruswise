@@ -105,6 +105,8 @@ class _Service:
             raise DefenseControlError('dependency_missing', 'pywin32 is required for service control', 3) from exc
         self.api = win32service
         access = win32service.SERVICE_QUERY_STATUS
+        if self.action in ('start', 'stop'):
+            access |= win32service.SERVICE_QUERY_CONFIG
         if self.action == 'start':
             access |= win32service.SERVICE_START
         elif self.action == 'stop':
@@ -158,7 +160,67 @@ def service_command():
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         args.append(os.path.join(root, 'main.py'))
     args.append('--service')
-    return subprocess.list2cmdline(args)
+    if any(c in args[0] for c in '"%\r\n'):
+        raise DefenseControlError('invalid_deployment', 'Executable path is unsafe for SCM expansion')
+    return '"' + args[0] + '" ' + subprocess.list2cmdline(args[1:])
+
+
+def _validate_service_deployment():
+    """Do not register a LocalSystem host from writable source or package paths."""
+    from pathlib import Path
+    import stat
+    import win32file
+    import win32security as security
+
+    def reject():
+        raise DefenseControlError('invalid_deployment',
+                                  'Install the frozen onedir package on a fixed local disk in an administrator-owned protected directory')
+
+    if not getattr(sys, 'frozen', False):
+        reject()
+    exe = Path(sys.executable).absolute()
+    root = exe.parent
+    if (len(exe.drive) != 2 or exe.drive[1] != ':'
+            or win32file.GetDriveType(exe.anchor) != 3
+            or not exe.is_file() or not (root / '_internal').is_dir()):
+        reject()
+    trusted = {'S-1-5-18', 'S-1-5-32-544',
+               'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'}
+    flags = security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
+    # Owners can rewrite DACLs; mutation ACEs for other principals are rejected.
+    # Ancestors may permit creating siblings, but must not permit rename/delete
+    # of this path through DELETE_CHILD or changing ancestor ACLs/attributes.
+    def check(path, package):
+        info = path.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            reject()
+        sd = security.GetNamedSecurityInfo(str(path), security.SE_FILE_OBJECT, flags)
+        dacl = sd.GetSecurityDescriptorDacl()
+        if dacl is None or security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) not in trusted:
+            reject()
+        # GENERIC_WRITE/ALL, DELETE/WRITE_DAC/WRITE_OWNER, DELETE_CHILD,
+        # WRITE_EA/ATTRIBUTES. ADD_FILE/ADD_SUBDIRECTORY (WRITE/APPEND on
+        # files) are also dangerous inside the package (DLL search paths).
+        mutation = 0x500D0150 | (0x00000006 if package else 0)
+        for index in range(dacl.GetAceCount()):
+            (ace_type, ace_flags), mask, *details = dacl.GetAce(index)
+            if ace_flags & 0x08:  # INHERIT_ONLY; descendants are checked directly.
+                continue
+            if ace_type not in (0, 1):
+                reject()  # Do not guess about compound/callback/object ACEs.
+            if ace_type == 0 and mask & mutation and security.ConvertSidToStringSid(details[0]) not in trusted:
+                reject()
+
+    def on_walk_error(exc):
+        raise exc
+
+    for parent in reversed(root.parents):
+        check(parent, False)
+    check(root, True)
+    for directory, folders, files in os.walk(root, onerror=on_walk_error, followlinks=False):
+        for name in folders + files:
+            check(Path(directory, name), True)
+
 
 
 # 说明：下面名为 deployment api 的函数负责实现本模块中的一项具体功能。
@@ -214,18 +276,58 @@ class _DeploymentHandles:
             raise failure
 
 
-# 说明：下面名为 check deployment 的函数负责实现本模块中的一项具体功能。
-def _check_deployment(api, handle, command):
+CLI_POLICY_PREFIX = 'VirusWise service policy v1; CLI='
+DELETE_ACCESS = 0x00010000
+
+
+def service_install_options(mode='manual', cli_enabled=True, delay_seconds=None):
+    if mode not in ('manual', 'automatic', 'delayed') or type(cli_enabled) is not bool:
+        raise DefenseControlError('invalid_service_options', 'Invalid startup mode or CLI choice', 2)
+    if delay_seconds is not None:
+        if mode != 'delayed' or type(delay_seconds) is not int or not 1 <= delay_seconds <= 3600:
+            raise DefenseControlError('invalid_delay', 'Custom delay must be a whole number from 1 to 3600', 2)
+        raise DefenseControlError('custom_delay_unavailable',
+                                  'Windows cannot reliably distinguish an unmarked manual start from a boot start; use Windows-managed delay', 3)
+    return dict(mode=mode, cli_enabled=cli_enabled)
+
+
+def _deployment_config(api, handle, command):
     config = api.QueryServiceConfig(handle)
-
-
-    if (config[0] != api.SERVICE_WIN32_OWN_PROCESS
-            or config[1] != api.SERVICE_DEMAND_START
-            or config[3] != command
+    # Accept the old list2cmdline form only for cleanup/control of this deployment.
+    legacy = command
+    if command.startswith('"'):
+        exe, rest = command[1:].split('"', 1)
+        if not any(c.isspace() for c in exe):
+            legacy = exe + rest
+    if (config[0] != api.SERVICE_WIN32_OWN_PROCESS or config[3] not in (command, legacy)
             or str(config[7]).casefold() != 'localsystem'):
         raise DefenseControlError('deployment_mismatch',
                                   'Existing service belongs to a different deployment or configuration',
                                   next_action='Review the existing service manually; its configuration was not changed')
+    return config
+
+
+def _startup_mode(api, handle, start_type):
+    if start_type == api.SERVICE_AUTO_START:
+        delayed = api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DELAYED_AUTO_START_INFO)
+        return 'delayed' if delayed else 'automatic'
+    if start_type == api.SERVICE_DEMAND_START:
+        return 'manual'
+    return 'disabled' if start_type == api.SERVICE_DISABLED else 'unknown'
+
+
+def _cli_enabled(api, handle):
+    # SCM requires SERVICE_CHANGE_CONFIG to publish this fixed, non-executable value.
+    # Legacy (missing description) retains prior behavior; invalid metadata fails closed.
+    description = api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION)
+    return description in (None, '', CLI_POLICY_PREFIX + 'on')
+
+
+def _require_cli(service):
+    _deployment_config(service.api, service.handle, service_command())
+    if not _cli_enabled(service.api, service.handle):
+        raise DefenseControlError('cli_control_disabled', 'Service CLI start/stop is disabled by installation policy', 4)
+
 
 
 # 说明：下面名为 pending delete 的函数负责实现本模块中的一项具体功能。
@@ -243,16 +345,14 @@ def _deployment_failure(exc):
 
 
 # 说明：下面名为 install 的函数负责实现本模块中的一项具体功能。
-def install(allow_system_effects=False):
-    """Register this deployment without starting it or changing an existing service.
-
-    install_requested records possible CreateService effects, including interrupted
-    submissions. SCM access checks are authoritative; no automatic elevation occurs.
-    """
+def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, delay_seconds=None):
+    """Register this deployment, never start it or reconfigure an existing service."""
     requested = False
+    rollback = None
     try:
         if allow_system_effects is not True:
             raise DefenseControlError('authorization_required', 'Install requires allow_system_effects=True', 4)
+        options = service_install_options(mode, cli_enabled, delay_seconds)
         api = _deployment_api()
         command = service_command()
         with _DeploymentHandles(api) as handles:
@@ -263,26 +363,80 @@ def install(allow_system_effects=False):
             except Exception as exc:
                 if _winerror(exc) != 1060:
                     raise
-                requested = True
+            else:
+                _deployment_config(api, handle, command)
+                return _result(True, 'already_installed', install_requested=False)
+
+            _validate_service_deployment()
+            requested = True
+            try:
+                handle = handles.own(api.CreateService(
+                    manager, SERVICE_NAME, SERVICE_NAME, api.SERVICE_QUERY_CONFIG |
+                    api.SERVICE_CHANGE_CONFIG | DELETE_ACCESS,
+                    api.SERVICE_WIN32_OWN_PROCESS, api.SERVICE_DISABLED,
+                    api.SERVICE_ERROR_NORMAL, command, None, 0, None, None, None))
+            except Exception as exc:
+                if _winerror(exc) != 1073:
+                    raise
+                handle = handles.own(api.OpenService(manager, SERVICE_NAME, api.SERVICE_QUERY_CONFIG))
+                _deployment_config(api, handle, command)
+                return _result(True, 'already_installed', install_requested=False)
+
+            try:
+                policy = CLI_POLICY_PREFIX + ('on' if cli_enabled else 'off')
+                api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION, policy)
+                if api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION) != policy:
+                    raise DefenseControlError('service_error', 'Could not verify service CLI policy')
+                start_type = api.SERVICE_DEMAND_START if mode == 'manual' else api.SERVICE_AUTO_START
+                _change_start_type(api, handle, start_type)
+                if mode == 'delayed':
+                    api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DELAYED_AUTO_START_INFO, True)
+                actual = _deployment_config(api, handle, command)[1]
+                if _startup_mode(api, handle, actual) != mode:
+                    raise DefenseControlError('service_error', 'Could not verify service startup mode')
+            except (Exception, KeyboardInterrupt):
+                # Only the handle returned by our successful CreateService is deletable here.
                 try:
-                    handle = handles.own(api.CreateService(
-                        manager, SERVICE_NAME, SERVICE_NAME, api.SERVICE_QUERY_CONFIG,
-                        api.SERVICE_WIN32_OWN_PROCESS, api.SERVICE_DEMAND_START,
-                        api.SERVICE_ERROR_NORMAL, command, None, 0, None, None, None))
-                except Exception as create_error:
-                    if _winerror(create_error) != 1073:
-                        raise
-                    handle = handles.own(api.OpenService(manager, SERVICE_NAME, api.SERVICE_QUERY_CONFIG))
-                    _check_deployment(api, handle, command)
-                    return _result(True, 'already_installed', install_requested=requested)
-                _check_deployment(api, handle, command)
-                return _result(True, 'installed', install_requested=True)
-            _check_deployment(api, handle, command)
-            return _result(True, 'already_installed', install_requested=False)
+                    api.DeleteService(handle)
+                    rollback = 'delete_requested'
+                except (Exception, KeyboardInterrupt):
+                    rollback = 'unconfirmed'
+                raise
+        return _result(True, 'installed', install_requested=True, startup_mode=options['mode'],
+                       cli_enabled=options['cli_enabled'])
     except (Exception, KeyboardInterrupt) as exc:
         result = _deployment_failure(exc)
         result['install_requested'] = requested
+        if rollback is not None:
+            result['rollback'] = rollback
+            result['next_action'] = 'Verify the service no longer exists before retrying installation'
         return result
+
+
+def _change_start_type(api, handle, start_type):
+    no_change = api.SERVICE_NO_CHANGE
+    api.ChangeServiceConfig(handle, no_change, start_type, no_change,
+                            None, None, 0, None, None, None, None)
+
+
+def set_manual(allow_system_effects=False):
+    """Administrator GUI operation; does not start or stop a service."""
+    try:
+        if allow_system_effects is not True:
+            raise DefenseControlError('authorization_required', 'Startup change requires explicit consent', 4)
+        api = _deployment_api()
+        with _DeploymentHandles(api) as handles:
+            manager = handles.own(api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT))
+            handle = handles.own(api.OpenService(manager, SERVICE_NAME,
+                                                 api.SERVICE_QUERY_CONFIG | api.SERVICE_CHANGE_CONFIG))
+            config = _deployment_config(api, handle, service_command())
+            if config[1] != api.SERVICE_DEMAND_START:
+                _change_start_type(api, handle, api.SERVICE_DEMAND_START)
+            if api.QueryServiceConfig(handle)[1] != api.SERVICE_DEMAND_START:
+                raise DefenseControlError('service_error', 'Could not confirm manual startup mode')
+        return _result(True, 'manual_configured', startup_mode='manual')
+    except (Exception, KeyboardInterrupt) as exc:
+        return _deployment_failure(exc)
 
 
 # 说明：下面名为 uninstall 的函数负责实现本模块中的一项具体功能。
@@ -304,7 +458,7 @@ def uninstall(allow_system_effects=False):
 
             access = api.SERVICE_QUERY_CONFIG | api.SERVICE_QUERY_STATUS | 0x00010000
             handle = handles.own(api.OpenService(manager, SERVICE_NAME, access))
-            _check_deployment(api, handle, command)
+            _deployment_config(api, handle, command)
             if api.QueryServiceStatusEx(handle)['CurrentState'] != api.SERVICE_STOPPED:
                 raise DefenseControlError('service_busy', 'Uninstall requires a stopped service',
                                           next_action='Explicitly stop defense before uninstalling; no stop was requested')
@@ -384,9 +538,18 @@ def status():
     try:
         with _Service() as service:
             info = service.query()
+            try:
+                handle = service.api.OpenService(service.manager, SERVICE_NAME, service.api.SERVICE_QUERY_CONFIG)
+                with _DeploymentHandles(service.api) as handles:
+                    handles.own(handle)
+                    start_type = _deployment_config(service.api, handle, service_command())[1]
+                    info.update(startup_mode=_startup_mode(service.api, handle, start_type),
+                                cli_enabled=_cli_enabled(service.api, handle))
+            except Exception:
+                info.update(startup_mode='unknown', cli_enabled=None)
         baseline = _baseline_summary(_baseline())
         return _result(True, 'readiness_unconfirmed' if info['service_state'] == 'running' else 'status',
-                       **info, baseline=baseline, readiness='unconfirmed')
+                       **info, baseline=baseline, baseline_source='caller_profile', readiness='unconfirmed')
     except Exception as exc:
         return _failure(exc)
 
@@ -407,6 +570,7 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
         deadline = _deadline(timeout)
         _check(cancel_event, deadline)
         with _Service('start') as service:
+            _require_cli(service)
             info = service.query()
             baseline = _baseline()
             state = info['service_state']
@@ -482,6 +646,7 @@ def stop(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fal
         deadline = _deadline(timeout)
         _check(cancel_event, deadline)
         with _Service('stop') as service:
+            _require_cli(service)
             info = service.query()
             if info['service_state'] == 'stopped':
                 return _result(True, 'already_stopped', **info, stop_requested=False)

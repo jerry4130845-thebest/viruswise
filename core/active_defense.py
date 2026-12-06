@@ -401,15 +401,13 @@ def init_service_environment():
 
 # 说明：下面名为 check localsystem 的函数负责实现本模块中的一项具体功能。
 def check_localsystem():
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
     try:
-        user = win32security.GetUserName()
-        if "SYSTEM" not in user.upper():
-            print(f"错误: 当前用户为 {user}，必须以 LocalSystem (SYSTEM) 运行！")
-            sys.exit(1)
-    except Exception as e:
-        print(f"校验 LocalSystem 失败: {e}")
-        sys.exit(1)
-
+        user, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        if win32security.ConvertSidToStringSid(user) != 'S-1-5-18':
+            raise PermissionError('Windows service must run as LocalSystem')
+    finally:
+        token.Close()
 
 
 # 说明：下面名为 verify or create config 的函数负责实现本模块中的一项具体功能。
@@ -581,7 +579,15 @@ class ProcessMonitor:
                 backoff = 1
                 
                 while self.running:
-                    event = watcher.NextEvent(1000)
+                    try:
+                        event = watcher.NextEvent(1000)
+                    except pywintypes.com_error as exc:
+                        # SWbemEventSource wraps wbemErrTimedOut in EXCEPINFO.
+                        status = exc.excepinfo[5] if exc.excepinfo else None
+                        if any(isinstance(code, int) and (code & 0xFFFFFFFF) == 0x80043001
+                               for code in (exc.hresult, status)):
+                            continue
+                        raise
                     if event:
                         pid = int(event.ProcessID)
                         ppid = int(event.ParentProcessID)
@@ -864,43 +870,36 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
     # 说明：下面名为 SvcStop 的函数负责实现本模块中的一项具体功能。
     def SvcStop(self):
+        self.is_running = False
         self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
         win32event.SetEvent(self.stop_event)
-        self.is_running = False
 
     # 说明：下面名为 SvcDoRun 的函数负责实现本模块中的一项具体功能。
     def SvcDoRun(self):
-        monitor = attribution = pipeline = db_conn = None
+        monitor = pipeline = None
         try:
             check_localsystem()
+            # SCM boot and unmarked manual starts have no baseline handoff.
+            # Never learn one here, read SYSTEM-profile defaults, or open service
+            # config/DB storage just to observe process creation.
+            try:
+                self.whitelist = _baseline_from_service_args(self.baseline_args)
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                pass
 
-
-            self.whitelist = _baseline_from_service_args(self.baseline_args)
-            init_service_environment()
-            config = verify_or_create_config()
-            db_conn = init_db()
-            
-            scoring = ScoringEngine(db_conn, config, self.whitelist)
-            attribution = AttributionEngine()
-            
-            # 说明：下面名为 handle event 的函数负责实现本模块中的一项具体功能。
-            def handle_event(proc_info):
-                observe_process_creation(proc_info)
-
-            pipeline = TwoTierPipeline(handle_event)
+            pipeline = TwoTierPipeline(observe_process_creation)
             monitor = ProcessMonitor(lambda p: pipeline.push(0, "created", p))
             monitor.start()
 
-            log_wmi("VirusWise 服务以 LocalSystem 运行；当前仅观察进程创建，文件行为监控未实现，不代表防御已就绪。")
+            if self.is_running:
+                detail = ("Baseline validated; enforcement backend unavailable."
+                          if self.whitelist is not None else "No valid service baseline.")
+                servicemanager.LogInfoMsg("VirusWise: observation workers started; defense not ready. " + detail)
 
             while self.is_running:
-                rc = win32event.WaitForSingleObject(self.stop_event, 5000)
-                if rc == win32event.WAIT_OBJECT_0:
+                if win32event.WaitForSingleObject(self.stop_event, 5000) == win32event.WAIT_OBJECT_0:
                     break
-
         except Exception:
-
-
             try:
                 servicemanager.LogErrorMsg(traceback.format_exc())
             except Exception:
@@ -908,9 +907,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             raise
         finally:
             self.is_running = False
-            _stop_workers((monitor, attribution, pipeline))
-            if db_conn is not None:
-                db_conn.close()
+            _stop_workers((monitor, pipeline))
 
 
 # 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。
@@ -918,7 +915,7 @@ def run_service_host():
     """Host the service under SCM, independently of GUI/source/frozen startup.
 
     StartService arguments arrive in ServiceFramework.__init__, not sys.argv.
-    The baseline handoff is validated by SvcDoRun before any workers/storage.
+    A valid baseline handoff does not enable enforcement. Unmarked starts are observation-only.
     A direct interactive invocation fails in StartServiceCtrlDispatcher.
     """
     servicemanager.Initialize()
@@ -930,4 +927,4 @@ if __name__ == '__main__':
     if len(sys.argv) == 1:
         run_service_host()
     else:
-        win32serviceutil.HandleCommandLine(VirusWiseService)
+        raise SystemExit('Use VirusWise service settings or the defense CLI; legacy service commands are unsupported')

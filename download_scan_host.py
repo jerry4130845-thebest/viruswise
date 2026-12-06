@@ -18,6 +18,7 @@ from contextlib import ExitStack
 
 from core import clamav
 from core import clamav_deploy
+from core.prescan_cache import ScanCache, content_hash, key_for, macro_hint
 
 
 _LENGTH = struct.Struct("<I")
@@ -102,8 +103,7 @@ def _binding(win, handle, volume):
 
 
 def _has_scan_privilege(win):
-    # Query the current token only. Never elevate or alter Program Files ACLs.
-    # The existing scanner needs admin-owned scratch under Program Files.
+    # Do not accept browser requests in an elevated token.
     is_admin = win.shell.IsUserAnAdmin
     is_admin.argtypes = ()
     is_admin.restype = win.w.BOOL
@@ -131,7 +131,7 @@ def _installation(win, check, locks):
                 check()
                 with ExitStack() as database_locks:
                     try:
-                        clamav._trusted_databases(win, root, folder, database_locks, check)
+                        databases, metadata = clamav._trusted_databases(win, root, folder, database_locks, check)
                     except clamav._Stop as exc:
                         if exc.issue not in ("missing_database", "invalid_database"):
                             raise
@@ -140,13 +140,18 @@ def _installation(win, check, locks):
                         continue
                     locks.enter_context(candidate.pop_all())
                     locks.enter_context(database_locks.pop_all())
-                    return root, engine, folder
+                    sources = [ntpath.join(engine, "clamscan.exe"), *databases]
+                    identity = [(ntpath.normcase(name), info.st_ino, info.st_mtime_ns, info.st_size)
+                                for name in sources for info in [os.stat(clamav._windows_path(name))]]
+                    return root, engine, folder, [clamav._ENGINE_VERSION, metadata, identity]
     raise _Unavailable("clamav_unavailable")
 
 
 class _Host:
     def __init__(self):
         self.pending = {}
+        self.observations = ScanCache()
+        self.recent = {}
 
     def _expire(self):
         now = time.monotonic()
@@ -202,8 +207,8 @@ class _Host:
             win = clamav._Windows()
             if not win.x64():
                 return _unavailable("unsupported_platform")
-            if not _has_scan_privilege(win):
-                return _unavailable("protected_scratch_unavailable")
+            if _has_scan_privilege(win):
+                return _unavailable("elevated_host")
             with ExitStack() as locks:
                 if ping:
                     self._ready(win, check, locks)
@@ -227,15 +232,30 @@ class _Host:
                 check()
                 if _binding(win, h, volume) != initial or win.volume(drive) != volume:
                     return _unavailable("target_changed")
+                macro = macro_hint(clamav._windows_path(canonical), check)
                 if archive and token is None:
-                    return self._confirm(requested, initial)
+                    answer = self._confirm(requested, initial)
+                    return dict(answer, macro=macro) if macro else answer
                 if token is not None and time.monotonic() >= pending[2]:
                     return _unavailable("confirmation_required")
-                result = self._scan(canonical, installed, deadline, cancel_event, confirmed=token is not None)
+                key = key_for(content_hash(clamav._windows_path(canonical), check), installed[3], token is not None)
+                saved = self.recent.get(key)
+                if saved is not None and time.monotonic() - saved < 300:
+                    response = {"status": "not_flagged", "cached": True}
+                else:
+                    result = self._scan(canonical, installed, deadline, cancel_event, confirmed=token is not None)
+                    response = _scan_response(result)
                 check()
                 if _binding(win, h, volume) != initial or win.volume(drive) != volume:
                     return _unavailable("target_changed")
-                return _scan_response(result)
+                if macro:
+                    response["macro"] = macro
+                if response["status"] == "not_flagged" and not response.get("cached"):
+                    if len(self.recent) >= 128:
+                        self.recent.pop(next(iter(self.recent)))
+                    self.recent[key] = time.monotonic()
+                self.observations.record(key, response)
+                return response
         except _Unavailable as exc:
             return _unavailable(str(exc))
         except clamav._Stop as exc:
@@ -249,9 +269,10 @@ class _Host:
 
     @staticmethod
     def _scan(path, installation, deadline, cancel_event, *, confirmed):
-        _, engine, database = installation
+        _, engine, database, _ = installation
         return clamav.scan_clamav(path, engine_dir=engine, database_dir=database, deadline=deadline,
-                                  cancel_event=cancel_event, authorize_archives=(lambda: True) if confirmed else None)
+                                  cancel_event=cancel_event, authorize_archives=(lambda: True) if confirmed else None,
+                                  interactive=True)
 
 
 def _scan_response(result):
@@ -262,7 +283,7 @@ def _scan_response(result):
             and not result["threats"] and result["exit_code"] == 0
             and stats["expected_files"] == stats["confirmed_files"] == stats["scanned_files"] == 1
             and stats["skipped_files"] == stats["hit_files"] == stats["errors"] == 0):
-        return {"status": "clean"}
+        return {"status": "not_flagged"}
     reason = next((r for r in _SCAN_REASONS if r in result["issues"]), "incomplete_coverage")
     return _unavailable(reason)
 

@@ -457,7 +457,7 @@ class _Windows:
                                                            self.c.sizeof(flags)))
 
     @contextmanager
-    def extraction_scratch(self, check, issues):
+    def extraction_scratch(self, check, issues, *, interactive=False):
         local = self.known_folder("f1b32785-6fba-4fcf-9d55-7b8e7f157091")  # FOLDERID_LocalAppData
         parent = _path(ntpath.join(local, "Temp"))
         name = "VirusWise-ClamAV-" + uuid.uuid4().hex
@@ -474,7 +474,16 @@ class _Windows:
             self.require(k.GetVolumeInformationByHandleW(h, None, 0, None, None, None, fs, len(fs)))
             if fs.value != "NTFS":
                 raise ValueError("extraction scratch must be on NTFS")
-            with self.security_attributes("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") as attrs:
+            descriptor = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            if interactive:
+                import win32api, win32con, win32security
+                with win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY) as token:
+                    sid = win32security.ConvertSidToStringSid(win32security.GetTokenInformation(token, win32security.TokenUser)[0])
+                    elevated = win32security.GetTokenInformation(token, win32security.TokenElevation)
+                if elevated or not re.fullmatch(r"S-1-5-21(?:-[0-9]+){4}", sid):
+                    raise ValueError("interactive scratch requires a non-elevated user")
+                descriptor = f"O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})"
+            with self.security_attributes(descriptor) as attrs:
                 sd = c.cast(attrs, c.POINTER(self.Security)).contents.descriptor
                 root = dirs.enter_context(self._scratch_entry(h, name, descriptor=sd))
             guid = c.create_unicode_buffer(1024)
@@ -482,7 +491,8 @@ class _Windows:
             # deletion of the still-empty root uses the root handle alone.
             guid_path = None
             try:
-                self.check_acl(root)
+                if not interactive:
+                    self.check_acl(root)
                 actual = c.create_unicode_buffer(1024)
                 n = k.GetFinalPathNameByHandleW(root, actual, len(actual), 2)
                 self.require(0 < n < len(actual))
@@ -1351,7 +1361,7 @@ class _Scan:
 
 
 def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None,
-                scope=None, on_progress=None, authorize_archives=None):
+                scope=None, on_progress=None, authorize_archives=None, interactive=False):
     """Offline scan of default file streams using verified clamscan batches.
 
     Deadline covers inventory and every child. The rolling physical-ID cache
@@ -1405,11 +1415,15 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
             stage = "setup_error"
             scan.progress("loading")
             with ExitStack() as scratch_space:
-                scratch = scratch_space.enter_context(win.scratch(root))
+                if interactive and scope is not None:
+                    return finish("unavailable", "setup_error")
+                scratch = scratch_space.enter_context(
+                    win.extraction_scratch(check, scan.issues, interactive=True) if interactive else win.scratch(root))
                 extraction = None
                 if consent:
                     try:
-                        extraction = scratch_space.enter_context(win.extraction_scratch(check, scan.issues))
+                        extraction = scratch_space.enter_context(
+                            win.extraction_scratch(check, scan.issues, interactive=interactive))
                     except (OSError, ValueError):
                         scan.issues.add("archive_setup_error")  # keep scanning eligible non-archives
                 with open(ntpath.join(scratch, "openssl.cnf"), "xb"):

@@ -26,6 +26,7 @@ def _parser():
         prog="viruswise", add_help=False, allow_abbrev=False,
         description="VirusWise diagnostics, explicitly authorized scans and installed-service control.",
         epilog=("Doctor success is not engine health. Service readiness is not proven protection. "
+                "Installation policy can disable defense start/stop without disabling status. "
                 "Tests and GUI instance control are not implemented. Default output is JSON."),
     )
     parser.add_argument("command", nargs="?", metavar="{capabilities,doctor,scan,defense}")
@@ -87,8 +88,9 @@ def _outcome(response, result):
             "code": result.get("code") or {3: "CAPABILITY_UNAVAILABLE", 4: "AUTHORIZATION_REQUIRED",
                      5: "EXECUTION_FAILED", 6: "RESULT_UNCONFIRMED", 124: "OPERATION_TIMEOUT",
                      130: "CANCELLED"}.get(exit_code, "EXECUTION_FAILED"),
-            "message": "The operation did not produce a fully confirmed result.",
-            "next_action": "Inspect result evidence and limitations before retrying; do not infer protection or file safety.",
+            "message": result.get("error") or "The operation did not produce a fully confirmed result.",
+            "next_action": result.get("next_action") or (
+                "Inspect result evidence and limitations before retrying; do not infer protection or file safety."),
         }]
     return exit_code
 

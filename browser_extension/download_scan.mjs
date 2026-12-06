@@ -174,6 +174,8 @@ async function enqueue(id) {
 function applyResult(job, path, answer) {
   const { row } = job;
   const reason = typeof answer?.reason === 'string' && /^[a-z_]{1,60}$/.test(answer.reason) ? answer.reason : '';
+  row.macro = ['present', 'not_detected', 'unknown'].includes(answer?.macro) ? answer.macro : null;
+  row.cached = answer?.cached === true;
   if (answer?.status === 'confirm' && typeof answer.token === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(answer.token) && port) {
     const timer = setTimeout(() => {
       pending.delete(row.id);
@@ -183,8 +185,8 @@ function applyResult(job, path, answer) {
     }, Math.min(300000, Number.isSafeInteger(answer.expiresInMs) && answer.expiresInMs > 0 ? answer.expiresInMs : 120000));
     pending.set(row.id, { row, path, token: answer.token, timer, port });
     update(row, 'confirm');
-  } else if (answer?.status === 'clean' || answer?.status === 'threat') {
-    update(row, answer.status);
+  } else if (['clean', 'not_flagged', 'threat'].includes(answer?.status)) {
+    update(row, answer.status === 'clean' ? 'not_flagged' : answer.status);
   } else {
     update(row, 'unavailable', reason || 'invalid_response');
   }

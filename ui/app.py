@@ -6,7 +6,7 @@ if PROJECT_ROOT not in sys.path:
 import math
 import webbrowser
 import tkinter as tk
-from tkinter import messagebox, filedialog, ttk
+from tkinter import messagebox, filedialog, simpledialog, ttk
 from types import SimpleNamespace, MappingProxyType
 from collections import deque
 from uuid import uuid4
@@ -750,7 +750,7 @@ class VirusWiseApp(ctk.CTk):
         service_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(service_frame, text=t("Windows 防御服务"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
         self.service_status = ctk.CTkLabel(
-            service_frame, text=t("安装后需手动启动；卸载前请先停止服务。"),
+            service_frame, text=t("当前服务仅观察，运行不代表防御就绪。手动启停请使用 Windows 服务管理器；卸载前请先停止。"),
             wraplength=660, justify="left")
         self.service_status.pack(anchor="w", padx=5, pady=5)
         service_buttons = ctk.CTkFrame(service_frame)
@@ -761,6 +761,9 @@ class VirusWiseApp(ctk.CTk):
         self.uninstall_service_btn = ctk.CTkButton(
             service_buttons, text=t("卸载服务"), command=lambda: self._manage_windows_service("uninstall"))
         self.uninstall_service_btn.pack(side="left", padx=5)
+        self.manual_service_btn = ctk.CTkButton(
+            service_buttons, text=t("改为手动启动"), command=lambda: self._manage_windows_service("set_manual"))
+        self.manual_service_btn.pack(side="left", padx=5)
 
         wl_frame = ctk.CTkFrame(frame)
         wl_frame.pack(fill="x", padx=10, pady=5)
@@ -806,27 +809,74 @@ class VirusWiseApp(ctk.CTk):
     def record_processes_for_30_seconds(self):
         record_processes_for_30_seconds()
 
+    def _service_install_wizard(self):
+        from core.defense_control import service_install_options, DefenseControlError
+
+        def ask(step, text, **kw):
+            return messagebox.askyesnocancel(t("创建 Windows 服务 · 步骤 {step}/4", step=step),
+                                             t(text), parent=self, **kw)
+
+        automatic = ask(1, "添加开机自动启动？\n选择“否”保留手动启动。")
+        if automatic is None:
+            return None
+        mode = "manual"
+        if automatic:
+            delayed = ask(2, "添加延迟启动？\n选择“否”由 Windows 在开机时正常自动启动。")
+            if delayed is None:
+                return None
+            mode = "delayed" if delayed else "automatic"
+            if delayed:
+                while True:
+                    native = ask(3, "使用 Windows 管理的延迟（推荐，时长由系统决定）？\n选择“否”输入自定义时长。")
+                    if native is None:
+                        return None
+                    if native:
+                        break
+                    seconds = simpledialog.askinteger(t("自定义延迟"), t("请输入 1–3600 秒："),
+                                                      parent=self, minvalue=1, maxvalue=3600)
+                    if seconds is None:
+                        return None
+                    try:
+                        service_install_options(mode, delay_seconds=seconds)
+                    except DefenseControlError:
+                        messagebox.showwarning(t("无法使用自定义延迟"),
+                                               t("Windows 无法可靠区分开机启动和未标记的手动启动。请选择系统管理的延迟，或取消；没有创建服务。"),
+                                               parent=self)
+        cli_enabled = ask(4, "添加命令行启停功能？（推荐开启）\n选择“否”仍可查询状态；不会改变 Windows 管理员的服务权限。", default="yes")
+        if cli_enabled is None:
+            return None
+        startup = {"manual": t("手动"), "automatic": t("开机自动"),
+                   "delayed": t("开机自动（系统管理的延迟）")}[mode]
+        if not messagebox.askyesno(t("确认创建服务"), t(
+                "启动方式：{startup}\n命令行启停：{cli}\n\n只注册服务，本次不启动。当前仅观察，不提供开机防御。",
+                startup=startup, cli=t("开启") if cli_enabled else t("关闭")), parent=self, default="no"):
+            return None
+        return service_install_options(mode, cli_enabled)
+
     # 说明：下面名为 manage windows service 的函数负责实现本模块中的一项具体功能。
     def _manage_windows_service(self, action):
-        if action not in ("install", "uninstall") or self._closing or self._service_busy:
+        if action not in ("install", "uninstall", "set_manual") or self._closing or self._service_busy:
             return
-        label = t("安装") if action == "install" else t("卸载")
-        prompt = (t("是否安装当前程序的 Windows 防御服务？\n仅注册服务，不会自动启动或确认防御就绪。")
-                  if action == "install" else
-                  t("是否卸载当前程序的 Windows 防御服务？\n服务必须已停止；本操作不会替你停止服务。"))
-
+        label = t({"install": "安装", "uninstall": "卸载", "set_manual": "设置手动启动"}[action])
         self._service_busy = True
-        self.install_service_btn.configure(state="disabled")
-        self.uninstall_service_btn.configure(state="disabled")
+        for button in (self.install_service_btn, self.uninstall_service_btn, self.manual_service_btn):
+            button.configure(state="disabled")
         confirmed = False
+        options = {}
         try:
-            confirmed = messagebox.askyesno(t("确认{label}服务", label=label), prompt, parent=self)
+            if action == "install":
+                options = self._service_install_wizard()
+                confirmed = options is not None
+            else:
+                prompt = (t("是否改为手动启动？不会启动或停止当前服务。") if action == "set_manual" else
+                          t("是否卸载当前程序的 Windows 防御服务？\n服务必须已停止；本操作不会替你停止服务。"))
+                confirmed = messagebox.askyesno(t("确认{label}服务", label=label), prompt, parent=self, default="no")
         finally:
             if not confirmed or self._closing:
                 self._service_busy = False
                 if not self._closing:
-                    self.install_service_btn.configure(state="normal")
-                    self.uninstall_service_btn.configure(state="normal")
+                    for button in (self.install_service_btn, self.uninstall_service_btn, self.manual_service_btn):
+                        button.configure(state="normal")
         if not confirmed or self._closing:
             return
         self.service_status.configure(text=t("正在{label}服务，请等待；不会自动启动或停止服务。", label=label))
@@ -837,8 +887,8 @@ class VirusWiseApp(ctk.CTk):
 
             try:
                 from core import defense_control
-                operation = defense_control.install if action == "install" else defense_control.uninstall
-                result = operation(allow_system_effects=True)
+                operation = getattr(defense_control, action)
+                result = operation(allow_system_effects=True, **options)
                 if not isinstance(result, dict):
                     raise ValueError("Invalid service controller result")
             except Exception as exc:
@@ -871,17 +921,19 @@ class VirusWiseApp(ctk.CTk):
             return
         self.install_service_btn.configure(state="normal")
         self.uninstall_service_btn.configure(state="normal")
-        label = "安装" if action == "install" else "卸载"
+        self.manual_service_btn.configure(state="normal")
+        label = {"install": "安装", "uninstall": "卸载", "set_manual": "设置手动启动"}[action]
         code = str(result.get("code", "unknown"))
         successes = {
             "install": {"installed": "服务已安装 · 未启动",
                         "already_installed": "当前程序的服务已经安装，本次未修改或启动服务。"},
             "uninstall": {"uninstalled": "服务已卸载；本次没有自动停止任何服务。"},
+            "set_manual": {"manual_configured": "已改为手动启动；未启动或停止服务。"},
         }
         failures = {
             "not_installed": "未找到已安装的防御服务，无需卸载。",
             "authorization_required": "服务操作未获得明确授权，未执行。",
-            "invalid_deployment": "当前程序路径或部署形式不适合注册服务，请检查程序安装位置。",
+            "invalid_deployment": "服务需要安装在本机固定磁盘、由管理员拥有和保护的正式 onedir 发布目录。",
             "access_denied": "权限不足，无法完成操作。请以管理员身份重新打开 VirusWise。",
             "service_busy": "服务尚未停止，拒绝卸载。请先明确停止服务后再试；本次未请求停止。",
             "deployment_mismatch": "同名服务不属于当前程序路径或配置，未擅自修改。请先核对已有服务。",
@@ -895,7 +947,7 @@ class VirusWiseApp(ctk.CTk):
         confirmed = message is not None
         if not confirmed:
             message = failures.get(code)
-        display_label = t("安装") if action == "install" else t("卸载")
+        display_label = t(label)
         if message is None:
             message = f"未能确认{label}完成（代码：{code}）。请检查服务状态，不要把它视为成功。"
             display_message = t("未能确认{label}完成（代码：{code}）。请检查服务状态，不要把它视为成功。", label=display_label, code=code)
