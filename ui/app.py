@@ -154,6 +154,10 @@ class VirusWiseApp(ctk.CTk):
         self._scan_ui_timer = None
         self._service_ui_timer = None
         self._service_busy = False
+        self._service_probe_timer = None
+        self._service_probe_running = False
+        self._service_probe_results = queue.SimpleQueue()
+        self._service_observed = None
         self._cleanup_preview = None
         self._cleanup_job = None
         self._cleanup_timer = None
@@ -183,6 +187,13 @@ class VirusWiseApp(ctk.CTk):
         self._ad_result_lock = threading.Lock()
         self._ad_start_timer = None
         self._ad_deletions = deque()
+        self._folder_prescan = None
+        self._folder_scan_events = queue.SimpleQueue()
+        self._prescan_last_hit = None
+        self._prescan_archive = None
+        self._prescan_archive_busy = False
+        self._prescan_isolation_busy = False
+        self._prescan_isolation_events = queue.SimpleQueue()
         self.alert_cooldown = {}
         self._rick_cleanup_done = False
         self._rick_popups = []
@@ -746,6 +757,23 @@ class VirusWiseApp(ctk.CTk):
         ad_btn_row.pack(fill="x", pady=10)
         ctk.CTkButton(ad_btn_row, text=t("保存主动防御设置"), command=self.save_ad).pack(side="left", padx=5)
 
+        prescan_row = ctk.CTkFrame(frame)
+        prescan_row.pack(fill="x", padx=10, pady=5)
+        ctk.CTkButton(prescan_row, text=t("选择目录预扫"), command=self._choose_folder_prescan).pack(side="left", padx=5)
+        ctk.CTkButton(prescan_row, text=t("停止目录预扫"), command=self._stop_folder_prescan).pack(side="left", padx=5)
+        self._prescan_isolation_btn = ctk.CTkButton(prescan_row, text=t("查看最近一次命中"),
+                                                    command=self._review_prescan_hit, state="disabled")
+        self._prescan_isolation_btn.pack(side="left", padx=5)
+        self._prescan_archive_btn = ctk.CTkButton(prescan_row, text=t("确认扫描最近压缩文档"),
+                                                  command=self._review_prescan_archive, state="disabled")
+        self._prescan_archive_btn.pack(side="left", padx=5)
+
+        command_row = ctk.CTkFrame(frame)
+        command_row.pack(fill="x", padx=10, pady=5)
+        ctk.CTkButton(command_row, text=t("设置命令规则观察"), command=self._configure_command_audit).pack(side="left", padx=5)
+        ctk.CTkButton(command_row, text=t("停止命令规则观察"), command=self._stop_command_audit).pack(side="left", padx=5)
+        ctk.CTkButton(command_row, text=t("恢复命令进程"), command=self._resume_command_pause).pack(side="left", padx=5)
+
         service_frame = ctk.CTkFrame(frame)
         service_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(service_frame, text=t("Windows 防御服务"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
@@ -753,6 +781,8 @@ class VirusWiseApp(ctk.CTk):
             service_frame, text=t("当前服务仅观察，运行不代表防御就绪。手动启停请使用 Windows 服务管理器；卸载前请先停止。"),
             wraplength=660, justify="left")
         self.service_status.pack(anchor="w", padx=5, pady=5)
+        self.service_live_status = ctk.CTkLabel(service_frame, text="", wraplength=660, justify="left")
+        self.service_live_status.pack(anchor="w", padx=5)
         service_buttons = ctk.CTkFrame(service_frame)
         service_buttons.pack(fill="x", pady=5)
         self.install_service_btn = ctk.CTkButton(
@@ -810,7 +840,7 @@ class VirusWiseApp(ctk.CTk):
         record_processes_for_30_seconds()
 
     def _service_install_wizard(self):
-        from core.defense_control import service_install_options, DefenseControlError
+        from core.defense_control import service_install_options, startup_delay_hint, DefenseControlError
 
         def ask(step, text, **kw):
             return messagebox.askyesnocancel(t("创建 Windows 服务 · 步骤 {step}/4", step=step),
@@ -821,7 +851,14 @@ class VirusWiseApp(ctk.CTk):
             return None
         mode = "manual"
         if automatic:
-            delayed = ask(2, "添加延迟启动？\n选择“否”由 Windows 在开机时正常自动启动。")
+            count = startup_delay_hint()
+            prompt = t("添加延迟启动？\n选择“否”由 Windows 在开机时正常自动启动。")
+            if count is not None:
+                prompt += "\n" + t("检测到 {count} 个 Run 注册项（不代表全部自启动程序）。", count=count)
+            if count is None or count >= 5:
+                prompt += "\n" + t("建议使用延迟启动；可以按需关闭。")
+            delayed = messagebox.askyesnocancel(t("创建 Windows 服务 · 步骤 {step}/4", step=2),
+                                                 prompt, parent=self)
             if delayed is None:
                 return None
             mode = "delayed" if delayed else "automatic"
@@ -960,6 +997,54 @@ class VirusWiseApp(ctk.CTk):
         main_log(f"服务{label}结果 [{code}]: {message}; {result.get('error', '')}")
         dialog = messagebox.showinfo if confirmed else messagebox.showwarning
         dialog(t("服务{label}结果", label=display_label), display_message, parent=self)
+
+    def _poll_service_live_status(self):
+        if self._closing:
+            return
+        try:
+            result = self._service_probe_results.get_nowait()
+        except queue.Empty:
+            result = None
+        if result is not None:
+            self._service_probe_running = False
+            code = result.get('code')
+            state = result.get('service_state')
+            if result.get('ready') is True and state == 'running':
+                message = '服务已准备好'
+            elif state == 'running':
+                message = '服务正在运行 · 防护尚未就绪'
+            elif state == 'start_pending':
+                message = 'Windows 防御服务正在启动'
+            elif state == 'stopped' and result.get('startup_mode') == 'delayed':
+                message = '服务未运行 · 已设置延迟自启'
+            elif state == 'stopped':
+                message = 'Windows 防御服务已停止'
+            elif code == 'not_installed':
+                message = '未安装 Windows 防御服务'
+            else:
+                message = '无法确认 Windows 防御服务状态'
+            if message != self._service_observed:
+                self._service_observed = message
+                self.service_live_status.configure(text=t(message))
+                main_log(t(message))
+            delay = 5000
+        else:
+            delay = 200
+            if not self._service_probe_running and not self._service_busy:
+                self._service_probe_running = True
+
+                def read_status():
+                    try:
+                        from core.defense_control import status
+                        self._service_probe_results.put(status())
+                    except Exception:
+                        self._service_probe_results.put({'code': 'service_error'})
+
+                try:
+                    threading.Thread(target=read_status, daemon=True, name='VirusWise service status').start()
+                except RuntimeError:
+                    self._service_probe_results.put({'code': 'service_error'})
+        self._service_probe_timer = self.after(delay, self._poll_service_live_status)
 
     # 说明：下面名为 build tools page 的函数负责实现本模块中的一项具体功能。
     def _build_tools_page(self):
@@ -1761,6 +1846,7 @@ class VirusWiseApp(ctk.CTk):
         self._drain_scan_events()
         self._check_ad_queue()
         self._start_suspended_refresh()
+        self._poll_service_live_status()
 
     # 说明：下面名为 check ad queue 的函数负责实现本模块中的一项具体功能。
     def _check_ad_queue(self):
@@ -1772,6 +1858,7 @@ class VirusWiseApp(ctk.CTk):
             self._finish_ad_settings(*result)
         if self._closing:
             return
+        self._drain_folder_prescan()
         for _ in range(50):
             try:
                 msg = ad_queue.get_nowait()
@@ -1779,13 +1866,325 @@ class VirusWiseApp(ctk.CTk):
                 break
             if isinstance(msg, dict):
                 if not self.ad_restarting and msg.get('source') is self.ad and self.ad is not None:
-                    self._log_ad_file_event(msg)
+                    if msg.get('type') == 'command_audit':
+                        if self.ad.command_observer is msg.get('observer'):
+                            pause = msg.get('pause')
+                            if pause is not None and pause.active:
+                                notice = t("命令规则命中，已暂时挂起 PID {pid}；30 秒内自动恢复。", pid=msg['pid'])
+                                self._show_command_pause(msg['observer'], pause, notice)
+                            else:
+                                notice = t("命令规则观察命中：{rule}（PID {pid}，未挂起）",
+                                           rule=msg['rule'], pid=msg['pid'])
+                            main_log(notice)
+                            notifier.send(t("命令规则观察"), notice)
+                    else:
+                        self._log_ad_file_event(msg)
             elif msg[0] == 'alert': self.show_suspicious_alert(msg[1])
             elif msg[0] == 'scoring_alert': self.show_scoring_alert(msg[1])
             elif msg[0] == 'viral_alert': self.show_viral_alert(msg[1])
             elif msg[0] == 'protection_alert': self.show_protection_alert(msg[1])
         if not self._closing:
             self.ad_check_timer = self.after(100, self._check_ad_queue)
+
+    def _show_command_pause(self, observer, lease, notice):
+        if self._closing or not lease.active:
+            return
+        top = ctk.CTkToplevel(self)
+        top.title(t("命令进程已暂时挂起"))
+        top.transient(self)
+        ctk.CTkLabel(top, text=notice, wraplength=420, justify="left").pack(padx=18, pady=14)
+
+        def restore():
+            if not self._closing and self.ad is not None and self.ad.command_observer is observer:
+                if observer.resume(expected=lease):
+                    main_log(t("已恢复命令进程。"))
+            top.destroy()
+
+        ctk.CTkButton(top, text=t("立即恢复此进程"), command=restore).pack(padx=18, pady=(0, 14))
+
+        def refresh():
+            if not top.winfo_exists():
+                return
+            if self._closing or not lease.active:
+                top.destroy()
+            else:
+                self.after(250, refresh)
+
+        self.after(250, refresh)
+
+    def _configure_command_audit(self):
+        target = self.ad
+        if self._closing or self.ad_restarting or target is None or not target.running:
+            messagebox.showinfo(t("提示"), t("请先启动桌面主动防御。"), parent=self)
+            return
+        value = simpledialog.askstring(t("命令规则观察（本次会话）"),
+                                      t("输入 HTTP(S) 来源，多个用逗号分隔。之后可选择仅观察或短时挂起。"), parent=self)
+        if not value or self._closing or self.ad is not target or not target.running:
+            return
+        try:
+            from core.command_protection import CommandObserver
+            if len(value) > 4096:
+                raise ValueError('origin list too long')
+            pause_direct = messagebox.askyesno(t("临时挂起模式"),
+                t("本次会话对已核验的直接 PowerShell 命中启用短时挂起？选择否只记录。"),
+                parent=self, default="no")
+            if self._closing or self.ad is not target or not target.running:
+                return
+            observer = CommandObserver((part.strip() for part in value.split(',')),
+                                       pause_direct=pause_direct, whitelist=target.whitelist)
+            previous = target.command_observer
+            if previous is not None:
+                previous.close()
+            target.command_observer = observer
+        except ValueError:
+            messagebox.showwarning(t("提示"), t("来源格式无效，请输入不带路径的 HTTP(S) 来源。"), parent=self)
+            return
+        main_log(t("命令规则观察已开启，核验通过的直接 PowerShell 规则可短时挂起。" if pause_direct
+                   else "命令规则观察已开启，仅记录命中，不挂起。"))
+
+    def _resume_command_pause(self):
+        observer = self.ad.command_observer if self.ad is not None else None
+        if observer is not None and observer.resume():
+            main_log(t("已恢复命令进程。"))
+
+    def _stop_command_audit(self):
+        if self.ad is not None and self.ad.command_observer is not None:
+            observer = self.ad.command_observer
+            observer.close()
+            self.ad.command_observer = None
+            main_log(t("命令规则观察已停止。"))
+
+    def _choose_folder_prescan(self):
+        if self._closing:
+            return
+        if self._folder_prescan is not None:
+            messagebox.showinfo(t("提示"), t("请先停止当前目录预扫，等待后台退出。"), parent=self)
+            return
+        info = self._clamav_info or {}
+        if info.get('status') != 'ready' or self._clamav_job is not None or self.scanning:
+            messagebox.showinfo(t("提示"), t("请先准备 ClamAV 并结束当前扫描。"), parent=self)
+            return
+        root = filedialog.askdirectory(parent=self, mustexist=True)
+        if not root or self._closing:
+            return
+        state = SimpleNamespace(cancel=threading.Event(), worker=None, watcher=None)
+        self._folder_prescan = state
+        paths = (info['engine_dir'], info['database_dir'])
+
+        def run():
+            from core.active_defense import _DirectoryWatch
+            from core.folder_prescan import FolderPrescan
+            try:
+                state.worker = FolderPrescan(root, lambda path: self._prescan_file(path, paths, state.cancel))
+                if not state.cancel.is_set():
+                    state.watcher = _DirectoryWatch(root, state, False, False,
+                                                    on_candidate=state.worker.submit)
+                    state.watcher.start()
+                    self._folder_scan_events.put((state, 'started', None))
+                    while not state.cancel.wait(0.5) and state.watcher.running:
+                        pass
+                    if not state.cancel.is_set():
+                        self._folder_scan_events.put((state, 'error', '目录监听已停止'))
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                self._folder_scan_events.put((state, 'error', str(exc)))
+            finally:
+                state.cancel.set()
+                if state.watcher is not None:
+                    try:
+                        state.watcher.stop()
+                    except RuntimeError:
+                        pass
+                if state.worker is not None:
+                    state.worker.stop(wait=True)
+                self._folder_scan_events.put((state, 'stopped', None))
+
+        try:
+            threading.Thread(target=run, daemon=True, name='VirusWise folder prescan').start()
+        except RuntimeError:
+            self._folder_prescan = None
+            main_log(t("目录预扫未能启动"))
+
+    @staticmethod
+    def _prescan_file(path, paths, cancel, *, approval=None):
+        import ntpath
+        from contextlib import ExitStack
+        from core import clamav
+        from core.prescan_cache import content_hash, macro_hint
+        from utils.quarantine import _identity
+        from download_scan_host import _has_scan_privilege, _scan_response
+
+        deadline = time.monotonic() + 40
+
+        def check():
+            clamav._check(deadline, cancel)
+
+        try:
+            path = clamav._path(path)
+            win = clamav._Windows()
+            with ExitStack() as holds:
+                volume = clamav._dir_chain(win, ntpath.dirname(path), holds, check)
+                handle, info, canonical = win.lock(path, volume, holds, directory=False)
+                issue = clamav._eligible(info)
+                if issue:
+                    return {'status': 'unavailable', 'reason': issue}
+                hint = macro_hint(clamav._windows_path(canonical), check)
+                # Consent is bound to the exact scanned target, not just its name.
+                archive = clamav._archive_candidate(canonical, win.read_prefix(handle))
+                if archive or approval is not None:
+                    name = clamav._windows_path(canonical)
+                    identity = _identity(os.lstat(name))
+                    stamp = (canonical, content_hash(name, check), identity)
+                    if approval is None:
+                        return {'status': 'unavailable', 'reason': 'archive_confirmation_required',
+                                'macro': hint, 'archive': (stamp, paths)}
+                    if stamp != approval or not archive:
+                        return {'status': 'unavailable', 'reason': 'target_changed'}
+                result = clamav.scan_clamav(canonical, engine_dir=paths[0], database_dir=paths[1],
+                                            deadline=deadline, cancel_event=cancel,
+                                            authorize_archives=(lambda: True) if approval is not None else None,
+                                            interactive=not _has_scan_privilege(win))
+                response = dict(_scan_response(result), macro=hint)
+                if response["status"] == "threat":
+                    name = clamav._windows_path(canonical)
+                    initial = os.lstat(name)
+                    if initial.st_nlink == 1:
+                        digest = content_hash(name, check)
+                        if _identity(os.lstat(name)) == _identity(initial):
+                            response["target"] = (canonical, digest, _identity(initial))
+                return response
+        except (OSError, ValueError, clamav._Stop):
+            return {'status': 'unavailable', 'reason': 'target_unreadable'}
+
+    def _stop_folder_prescan(self):
+        if self._folder_prescan is not None:
+            self._folder_prescan.cancel.set()
+
+    def _review_prescan_archive(self):
+        candidate = self._prescan_archive
+        if self._closing or candidate is None or self._prescan_archive_busy:
+            return
+        owner, target, paths = candidate
+        if owner is not self._folder_prescan or owner.cancel.is_set():
+            return
+        if not messagebox.askyesno(t("确认扫描压缩文档"),
+                                   t("仅静态扫描，不运行宏。\n{path}", path=target[0]),
+                                   parent=self, default="no"):
+            return
+        if self._closing or candidate is not self._prescan_archive or owner.cancel.is_set():
+            return
+        self._prescan_archive = None
+        self._prescan_archive_busy = True
+        self._prescan_archive_btn.configure(state="disabled")
+
+        def run():
+            try:
+                result = self._prescan_file(target[0], paths, owner.cancel, approval=target)
+            except Exception:
+                result = {'reason': 'scan_failed'}
+            self._folder_scan_events.put((owner, 'archive_done', (os.path.basename(target[0]), result)))
+
+        try:
+            worker = threading.Thread(target=run, daemon=True, name='VirusWise approved archive scan')
+            worker.start()
+            self._scan_workers.add(worker)
+        except RuntimeError:
+            self._folder_scan_events.put((owner, 'archive_done', (os.path.basename(target[0]), {'reason': 'scan_failed'})))
+
+    def _review_prescan_hit(self):
+        target = self._prescan_last_hit
+        if target is None or self._prescan_isolation_busy or self._closing:
+            return
+        path, digest, identity = target
+        if not messagebox.askyesno(t("确认隔离"), t("ClamAV 命中此文件，要隔离吗？\n{path}", path=path),
+                                   parent=self, default="no") or self._closing:
+            return
+        if self._prescan_last_hit is target:
+            self._prescan_last_hit = None
+        self._prescan_isolation_busy = True
+        self._prescan_isolation_btn.configure(state="disabled")
+
+        def run():
+            import ntpath
+            from contextlib import ExitStack
+            from core import clamav
+            try:
+                win = clamav._Windows()
+                with ExitStack() as parents:
+                    clamav._dir_chain(win, ntpath.dirname(path), parents, lambda: None)
+                    result = quarantine(clamav._windows_path(path), expected_sha256=digest,
+                                        expected_identity=identity)
+            except (OSError, ValueError):
+                result = {"status": "failed"}
+            self._prescan_isolation_events.put(result)
+
+        try:
+            threading.Thread(target=run, daemon=True, name='VirusWise prescan isolation').start()
+        except RuntimeError:
+            if self._prescan_last_hit is None:
+                self._prescan_last_hit = target
+            self._prescan_isolation_events.put({'status': 'failed'})
+
+    def _drain_folder_prescan(self):
+        try:
+            outcome = self._prescan_isolation_events.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self._prescan_isolation_busy = False
+            self._prescan_isolation_btn.configure(state="normal" if self._prescan_last_hit else "disabled")
+            label = {"isolated": "预扫命中文件已隔离", "copied_not_removed": "隔离区已保存副本，原文件仍保留"}
+            main_log(t(label.get(outcome.get("status"), "预扫隔离失败，未确认移除原文件")))
+        while True:
+            try:
+                owner, event, detail = self._folder_scan_events.get_nowait()
+            except queue.Empty:
+                break
+            if event == 'archive_done':
+                self._prescan_archive_busy = False
+                if owner is self._folder_prescan and not owner.cancel.is_set():
+                    name, report = detail
+                    self._render_prescan_result(owner, name, report)
+                self._prescan_archive_btn.configure(state="normal" if self._prescan_archive else "disabled")
+                continue
+            if owner is not self._folder_prescan:
+                continue
+            if event == 'started':
+                main_log(t("已启动所选目录的 ClamAV 后台预扫"))
+            elif event == 'error':
+                main_log(t("目录预扫不可用：{error}", error=detail))
+            elif event == 'stopped':
+                main_log(t("目录预扫已停止"))
+                self._folder_prescan = None
+                self._prescan_archive = None
+                self._prescan_archive_btn.configure(state="disabled")
+        state = self._folder_prescan
+        if state is None or state.worker is None or state.cancel.is_set():
+            return
+        for _ in range(20):
+            try:
+                result = state.worker.results.get_nowait()
+            except queue.Empty:
+                break
+            report = result.value or {'reason': result.error}
+            self._render_prescan_result(state, result.relative_path, report)
+
+    def _render_prescan_result(self, state, name, report):
+        status = report.get('status')
+        if status == 'threat' and report.get('target'):
+            self._prescan_last_hit = report['target']
+            if not self._prescan_isolation_busy:
+                self._prescan_isolation_btn.configure(state="normal")
+        label = {'threat': 'ClamAV 命中 · 建议先不要打开', 'not_flagged': 'ClamAV 未命中'}.get(status, '未完成扫描')
+        why = report.get('reason')
+        if why == 'archive_confirmation_required':
+            label = '压缩包等待确认扫描'
+            why = None
+            if report.get('archive'):
+                self._prescan_archive = (state, *report['archive'])
+                if not self._prescan_archive_busy:
+                    self._prescan_archive_btn.configure(state="normal")
+        macro = {'present': ' · 检测到 Word 宏，不代表恶意', 'unknown': ' · Word 宏状态未知'}.get(report.get('macro'))
+        main_log(f"{t(label)}: {name}{t(macro) if macro else ''}{' · ' + str(why) if why else ''}")
 
     def _log_ad_file_event(self, msg):
         path = msg['path']
@@ -2665,6 +3064,7 @@ class VirusWiseApp(ctk.CTk):
             except queue.Empty:
                 pass
         self._stop_disk_health()
+        self._stop_folder_prescan()
         if self._cleanup_job is not None:
             self._cleanup_job.set()
         if self._cleanup_timer is not None:
@@ -2685,7 +3085,7 @@ class VirusWiseApp(ctk.CTk):
         self._cleanup_all_rick_popups()
         for timer in (getattr(self, 'ad_check_timer', None),
                       getattr(self, 'suspended_timer_id', None), self._ad_start_timer,
-                      self._scan_ui_timer, self._service_ui_timer,
+                      self._scan_ui_timer, self._service_ui_timer, self._service_probe_timer,
                       self._update_timer, self._update_poll_timer, self._update_install_timer):
             if timer is not None:
                 self.after_cancel(timer)

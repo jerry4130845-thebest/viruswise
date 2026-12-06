@@ -184,3 +184,143 @@ class CommandProtection:
         if origin not in self._origins:
             return CommandDecision("no_match")
         return CommandDecision("match", rule_id)
+
+
+class CommandObserver:
+    """Observe a GUI session; only an explicit mode can request bounded pauses."""
+
+    def __init__(self, origins, *, pause_direct=False, whitelist=None):
+        import threading
+        import time
+        self._pause_direct = bool(pause_direct)
+        self._whitelist = whitelist
+        self._lock = threading.Lock()
+        self._closed = False
+        self._lease = None
+        self._policy = CommandProtection(origins)
+        self._started = time.time()
+        self._seen = {}
+
+    @staticmethod
+    def _system_image(path, *, windows):
+        import ntpath
+        path = ntpath.normcase(path)
+        basename = ntpath.basename(path)
+        allowed = {
+            'cmd.exe': ('System32', 'cmd.exe'),
+            'curl.exe': ('System32', 'curl.exe'),
+            'powershell.exe': ('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        }
+        parts = allowed.get(basename)
+        if parts is None or path != ntpath.normcase(ntpath.join(windows, *parts)):
+            return None
+        return basename
+
+    @staticmethod
+    def _pin_image(win, path, stack):
+        import ntpath
+        from core import clamav
+        volume = clamav._dir_chain(win, ntpath.dirname(path), stack, lambda: None, trusted=True)
+        # Windows servicing may hard-link allowlisted inbox binaries to WinSxS.
+        # The pinned file and its protected canonical path still require ACL checks.
+        _, _, canonical = win.lock(path, volume, stack, directory=False, trusted=True,
+                                    require_single_link=False)
+        if ntpath.normcase(canonical) != ntpath.normcase(path):
+            raise ValueError('image path changed')
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._lease is not None:
+                self._lease.close()
+                self._lease = None
+
+    def resume(self, *, expected=None):
+        with self._lock:
+            if self._lease is not None and self._lease.active and (expected is None or self._lease is expected):
+                self._lease.close()
+                self._lease = None
+                return True
+            return False
+
+    def _try_pause(self, *, info, exe, args, rule):
+        import time
+        from core.process_pause import ProcessPause, read_handle_arguments, verified_pause_handle
+
+        if not self._pause_direct or rule != 'powershell_quiet_literal_download' or self._whitelist is None:
+            return None
+        pid, created = info['pid'], info['create_time']
+        if not 0 <= time.time() - created <= 2:
+            return None
+        with self._lock:
+            if self._closed or (self._lease is not None and self._lease.active):
+                return None
+            try:
+                with verified_pause_handle(pid, expected_creation=created, expected_image=exe) as handle:
+                    if self._whitelist.allows(info) or not 0 <= time.time() - created <= 2:
+                        return None
+                    fresh = read_handle_arguments(handle)
+                    if tuple(args) != fresh:
+                        return None
+                    decision = self._policy.evaluate('powershell.exe', fresh[1:], image_verified=True)
+                    if (decision.status != 'match' or decision.rule_id != rule
+                            or not 0 <= time.time() - created <= 2):
+                        return None
+                    self._lease = ProcessPause(handle, expected_pid=pid)
+                    return self._lease
+            except (OSError, ValueError, RuntimeError, ImportError):
+                return None
+
+    def observe(self, info):
+        import ntpath
+        import os
+        from contextlib import ExitStack
+        import psutil
+        from core.clamav import _Windows
+
+        pid, created = info.get('pid'), info.get('create_time')
+        if (os.name != 'nt' or type(pid) is not int or pid <= 4 or pid == os.getpid()
+                or type(created) not in (int, float) or not created >= self._started
+                or (pid, created) in self._seen
+                or str(info.get('name')).lower() not in {'powershell.exe', 'curl.exe'}):
+            return None
+        try:
+            process = psutil.Process(pid)
+            if process.create_time() != created:
+                return None
+            exe = process.exe()
+            win = _Windows()
+            windows = win.windows_dir()
+            name = self._system_image(exe, windows=windows)
+            if name not in {'powershell.exe', 'curl.exe'}:
+                return None
+            with ExitStack() as handles:
+                self._pin_image(win, exe, handles)
+                parent_name = None
+                if name == 'curl.exe':
+                    ppid = process.ppid()
+                    if not ppid or ppid != info.get('ppid'):
+                        return None
+                    parent = psutil.Process(ppid)
+                    parent_created, parent_exe = parent.create_time(), parent.exe()
+                    parent_name = self._system_image(parent_exe, windows=windows)
+                    if parent_name not in {'cmd.exe', 'powershell.exe'} or parent_created >= created:
+                        return None
+                    self._pin_image(win, parent_exe, handles)
+                    if psutil.Process(ppid).create_time() != parent_created or process.ppid() != ppid:
+                        return None
+                args = process.cmdline()
+                current = psutil.Process(pid)
+                if current.create_time() != created or ntpath.normcase(current.exe()) != ntpath.normcase(exe):
+                    return None
+                decision = self._policy.evaluate(name, args[1:], image_verified=True,
+                                                 verified_parent_shell=parent_name)
+                pause = self._try_pause(info=info, exe=exe, args=args, rule=decision.rule_id)
+        except (OSError, ValueError, psutil.Error):
+            return None
+        if decision.status != 'match':
+            return None
+        if len(self._seen) >= 128:
+            self._seen.pop(next(iter(self._seen)))
+        self._seen[(pid, created)] = True
+        return decision.rule_id, pause

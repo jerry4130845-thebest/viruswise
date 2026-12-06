@@ -233,7 +233,7 @@ downloadTest.addEventListener('click', async () => {
   downloadFeedback.textContent = '正在连接本机助手…';
   try {
     const answer = await chrome.runtime.sendMessage({ type: 'downloads_ping' });
-    downloadFeedback.textContent = answer?.status === 'ready' ? '本机助手已连接。' : downloadReason(answer?.reason);
+    downloadFeedback.textContent = answer?.status === 'ready' ? '本机助手已连接，扫描环境预检通过。' : downloadReason(answer?.reason);
   } catch { downloadFeedback.textContent = '未能连接本机助手。'; }
   finally { downloadBusy = false; void refreshDownloads(); }
 });

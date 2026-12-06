@@ -95,7 +95,8 @@ def _delete_open_source(source, may_delete):
     dispose.restype = wintypes.BOOL
     info = FileDispositionInfo(1)
 
-    if not dispose(msvcrt.get_osfhandle(source.fileno()), 3,
+    # FILE_INFO_BY_HANDLE_CLASS: 3 is FileRenameInfo, 4 is FileDispositionInfo.
+    if not dispose(msvcrt.get_osfhandle(source.fileno()), 4,
                    ctypes.byref(info), ctypes.sizeof(info)):
         raise ctypes.WinError(ctypes.get_last_error())
 
@@ -120,10 +121,11 @@ def _verify_archive(path, metadata):
 
 
 # 说明：下面名为 quarantine 的函数负责实现本模块中的一项具体功能。
-def quarantine(path, expected_sha256=None):
+def quarantine(path, expected_sha256=None, *, expected_identity=None):
     """Return status/id/source_path/archive_path/error, not a boolean.
 
-    An optional expected SHA-256 binds the scanned content to the locked copy.
+    Expected SHA-256 binds scanned content; expected_identity also requires
+    the same single-link file instance.
     Existing ZIPs are never overwritten. A failed operation never deletes the
     source; once published, its archive is retained even if removal fails.
     Non-Windows platforms deliberately return copied_not_removed. On Windows,
@@ -154,6 +156,8 @@ def quarantine(path, expected_sha256=None):
             raise ValueError("Source is already inside the quarantine directory")
         before = os.lstat(source_path)
         _require_regular(before)
+        if expected_identity is not None and (_identity(before) != expected_identity or before.st_nlink != 1):
+            raise ValueError("Source identity no longer matches the scan; source retained")
         source, may_delete = _open_source(source_path)
         with source:
             opened = os.fstat(source.fileno())

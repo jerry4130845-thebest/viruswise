@@ -8,6 +8,7 @@ import stat
 import struct
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from utils.config import config_path
@@ -86,6 +87,30 @@ def key_for(digest, engine_identity, confirmed):
     return hashlib.sha256(key.encode('utf-8')).hexdigest()
 
 
+@contextmanager
+def _writer(path):
+    if os.name != 'nt':
+        yield
+        return
+    import pywintypes
+    import win32event
+    name = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(path)))).hexdigest()
+    try:
+        mutex = win32event.CreateMutex(None, False, 'Local\\VirusWisePrescan-' + name)
+        try:
+            result = win32event.WaitForSingleObject(mutex, 1000)
+            if result not in (0, 0x80):
+                raise TimeoutError('Scan history is busy')
+            try:
+                yield
+            finally:
+                win32event.ReleaseMutex(mutex)
+        finally:
+            mutex.Close()
+    except pywintypes.error as exc:
+        raise OSError('Scan history lock is unavailable') from exc
+
+
 class ScanCache:
     def __init__(self, path=None):
         self.path = Path(path) if path is not None else Path(config_path()).with_name('cache')
@@ -124,13 +149,9 @@ class ScanCache:
         return row is not None and row['status'] == 'not_flagged'
 
     def record(self, key, response):
-        now = time.time()
         status = response.get('status')
         if status not in _STATES:
             return
-        rows = self._load(now)
-        rows[key] = {'at': now, 'status': status, 'macro': response.get('macro'), 'reason': response.get('reason')}
-        rows = dict(sorted(rows.items(), key=lambda entry: entry[1]['at'], reverse=True)[:_LIMIT])
         target = None
         try:
             folder = self.path.parent
@@ -139,13 +160,19 @@ class ScanCache:
                 info = parent.lstat()
                 if not stat.S_ISDIR(info.st_mode) or not self._ordinary(info):
                     return
-            if self.path.exists() and not self._ordinary(self.path.lstat()):
-                return
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, prefix='.vw-cache-', delete=False) as stream:
-                target = stream.name
-                json.dump(rows, stream, separators=(',', ':'))
-            os.replace(target, self.path)
-            target = None
+            with _writer(self.path):
+                if self.path.exists() and not self._ordinary(self.path.lstat()):
+                    return
+                now = time.time()
+                rows = self._load(now)
+                rows[key] = {'at': now, 'status': status, 'macro': response.get('macro'),
+                             'reason': response.get('reason')}
+                rows = dict(sorted(rows.items(), key=lambda entry: entry[1]['at'], reverse=True)[:_LIMIT])
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, prefix='.vw-cache-', delete=False) as stream:
+                    target = stream.name
+                    json.dump(rows, stream, separators=(',', ':'))
+                os.replace(target, self.path)
+                target = None
         except OSError:
             pass
         finally:

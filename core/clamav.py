@@ -304,7 +304,7 @@ class _Windows:
         return buf.raw[:n.value]
 
     def lock(self, path, volume, stack, *, trusted=False, directory=None, data=True,
-             publish_parent=False):
+             publish_parent=False, require_single_link=True):
         # OPEN_REPARSE_POINT, BACKUP_SEMANTICS, OPEN_NO_RECALL. Never share DELETE;
         # never share writes for payload files. Parent handles are kept open.
         if publish_parent and not (trusted and directory is True):
@@ -333,7 +333,7 @@ class _Windows:
                 if fs.value != "NTFS":
                     raise ValueError("trusted paths must be on NTFS")
             if trusted:
-                if not is_dir and i.links != 1:
+                if not is_dir and require_single_link and i.links != 1:
                     raise ValueError("trusted file has multiple links")
                 self.check_acl(h, root=len(path) == 3)
         except BaseException:
@@ -477,9 +477,12 @@ class _Windows:
             descriptor = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
             if interactive:
                 import win32api, win32con, win32security
-                with win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY) as token:
+                token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+                try:
                     sid = win32security.ConvertSidToStringSid(win32security.GetTokenInformation(token, win32security.TokenUser)[0])
                     elevated = win32security.GetTokenInformation(token, win32security.TokenElevation)
+                finally:
+                    token.Close()
                 if elevated or not re.fullmatch(r"S-1-5-21(?:-[0-9]+){4}", sid):
                     raise ValueError("interactive scratch requires a non-elevated user")
                 descriptor = f"O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})"

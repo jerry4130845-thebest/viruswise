@@ -280,6 +280,25 @@ CLI_POLICY_PREFIX = 'VirusWise service policy v1; CLI='
 DELETE_ACCESS = 0x00010000
 
 
+def startup_delay_hint():
+    """Count configured Run entries, not startup time or enabled apps."""
+    if os.name != 'nt':
+        return None
+    import winreg
+
+    count = 0
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r'Software\Microsoft\Windows\CurrentVersion\Run',
+                                0, winreg.KEY_QUERY_VALUE) as key:
+                count += winreg.QueryInfoKey(key)[1]
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return count
+
+
 def service_install_options(mode='manual', cli_enabled=True, delay_seconds=None):
     if mode not in ('manual', 'automatic', 'delayed') or type(cli_enabled) is not bool:
         raise DefenseControlError('invalid_service_options', 'Invalid startup mode or CLI choice', 2)

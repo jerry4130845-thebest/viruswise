@@ -165,11 +165,15 @@ class _DirectoryWatch:
     _REMOVED = 2
     _MODIFIED = 3
 
-    def __init__(self, root, source, watch_delete, watch_modify):
+    def __init__(self, root, source, watch_delete, watch_modify, *, on_candidate=None):
         self.root = root
         self.source = source
         self.actions = {}
         self.mask = 0
+        self.on_candidate = on_candidate
+        if on_candidate is not None:
+            self.mask |= (win32con.FILE_NOTIFY_CHANGE_FILE_NAME |
+                          win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_SIZE)
         if watch_delete:
             self.actions[self._REMOVED] = "deleted"
             self.mask |= win32con.FILE_NOTIFY_CHANGE_FILE_NAME
@@ -200,6 +204,10 @@ class _DirectoryWatch:
                       "detail": detail, "fatal": fatal, "source": self.source})
 
     def _emit_change(self, action, relative_path):
+        if self.stop_event.is_set():
+            return
+        if self.on_candidate is not None and action in (1, 3, 5):
+            self.on_candidate(relative_path, {1: "created", 3: "modified", 5: "renamed-into"}[action])
         event = self.actions.get(action)
         if event is None or self.stop_event.is_set():
             return
@@ -288,6 +296,7 @@ class ActiveDefense:
         self.pipeline = None
         self.whitelist = None
         self.directory_watches = []
+        self.command_observer = None
 
     # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
     def start(self, monitor_dirs=None, *, delete_protection=True, modify_protection=True):
@@ -314,8 +323,9 @@ class ActiveDefense:
             raise GuiWhitelistError(str(exc)) from exc
         try:
             # GUI observations need neither privileged service storage nor scoring.
-            self.pipeline = TwoTierPipeline(observe_process_creation)
-            self.monitor = ProcessMonitor(lambda p: self.pipeline.push(0, "created", p))
+            self.pipeline = TwoTierPipeline(self._observe_gui_process)
+            self.monitor = ProcessMonitor(lambda p: self.pipeline.push(0, "created", p),
+                                          fast_poll=lambda: self.command_observer is not None)
             self.monitor.start()
             for root in roots.values():
                 watch = _DirectoryWatch(root, self, delete_protection, modify_protection)
@@ -327,10 +337,33 @@ class ActiveDefense:
             self.stop()
             raise
 
+    def _observe_gui_process(self, info):
+        observe_process_creation(info)
+        observer = self.command_observer
+        if observer is None or not self.running:
+            return
+        matched = observer.observe(info)
+        if matched is None:
+            return
+        rule, pause = matched
+        if self.running and self.command_observer is observer:
+            with _file_queue_lock:
+                if ad_queue.qsize() < _FILE_QUEUE_LIMIT:
+                    ad_queue.put({'type': 'command_audit', 'source': self, 'observer': observer,
+                                  'rule': rule, 'pid': info['pid'], 'pause': pause})
+                    return
+        if pause is not None:
+            pause.close()
+
     # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self):
         self.running = False
-        _stop_workers((*self.directory_watches, self.monitor, self.pipeline))
+        observer, self.command_observer = self.command_observer, None
+        try:
+            if observer is not None:
+                observer.close()
+        finally:
+            _stop_workers((*self.directory_watches, self.monitor, self.pipeline))
         self.directory_watches.clear()
         self.monitor = self.pipeline = None
         log_wmi("ActiveDefense 已停止。")
@@ -552,8 +585,9 @@ class TwoTierPipeline:
 # 说明：下面名为 ProcessMonitor 的类负责实现本模块中的一项具体功能。
 class ProcessMonitor:
     # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
-    def __init__(self, event_callback):
+    def __init__(self, event_callback, *, fast_poll=None):
         self.event_callback = event_callback
+        self._fast_poll = fast_poll
         self.process_table = {}
         self.lock = threading.Lock()
         self.running = True
@@ -663,7 +697,8 @@ class ProcessMonitor:
                         pass
             except Exception as e:
                 log_wmi(f"轮询兜底异常: {e}")
-            self.stop_event.wait(2)
+            # Only the opt-in desktop command observer needs the short cadence.
+            self.stop_event.wait(0.25 if self._fast_poll is not None and self._fast_poll() else 2)
 
     # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self, timeout=5.0):

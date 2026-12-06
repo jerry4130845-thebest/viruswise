@@ -1,10 +1,11 @@
 """Windows Native Messaging host for local, read-only VirusWise download scans.
 
 The browser's native-host manifest must allowlist the exact extension origin.
-This module never registers a host, installs ClamAV, or consumes CLI arguments
-as requests. A browser must send one request at a time on a persistent port.
+This module never registers a host, installs ClamAV, or consumes file paths from CLI arguments. A browser must
+send one request at a time on a persistent port.
 """
 
+import io
 import json
 import ntpath
 import os
@@ -12,9 +13,11 @@ import re
 import secrets
 import struct
 import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack
+from pathlib import Path
 
 from core import clamav
 from core import clamav_deploy
@@ -148,9 +151,9 @@ def _installation(win, check, locks):
 
 
 class _Host:
-    def __init__(self):
+    def __init__(self, *, cache_path=None):
         self.pending = {}
-        self.observations = ScanCache()
+        self.observations = ScanCache(cache_path)
         self.recent = {}
 
     def _expire(self):
@@ -212,8 +215,10 @@ class _Host:
             with ExitStack() as locks:
                 if ping:
                     self._ready(win, check, locks)
+                    if not self._scratch_ready(win, check):
+                        return _unavailable("protected_scratch_unavailable")
                     check()
-                    return {"status": "ready"}
+                    return {"status": "ready", "scope": "preflight"}
                 try:
                     drive = path[:3]
                     volume = clamav._dir_chain(win, ntpath.dirname(path), locks, check)
@@ -254,8 +259,10 @@ class _Host:
                     if len(self.recent) >= 128:
                         self.recent.pop(next(iter(self.recent)))
                     self.recent[key] = time.monotonic()
-                self.observations.record(key, response)
-                return response
+            # The record is keyed by the scanned bytes, not the live path. Release
+            # the scan directory pins before writing the independent cache file.
+            self.observations.record(key, response)
+            return response
         except _Unavailable as exc:
             return _unavailable(str(exc))
         except clamav._Stop as exc:
@@ -266,6 +273,19 @@ class _Host:
     @staticmethod
     def _ready(win, check, locks):
         return _installation(win, check, locks)
+
+    @staticmethod
+    def _scratch_ready(win, check):
+        # Probe the same least-privilege workspace used by real requests.
+        issues = set()
+        try:
+            with win.extraction_scratch(check, issues, interactive=True) as scratch:
+                with open(ntpath.join(scratch, "openssl.cnf"), "xb"):
+                    pass
+                check()
+        except (OSError, ValueError):
+            return False
+        return not issues
 
     @staticmethod
     def _scan(path, installation, deadline, cancel_event, *, confirmed):
@@ -288,8 +308,8 @@ def _scan_response(result):
     return _unavailable(reason)
 
 
-def serve(in_stream, out_stream):
-    host = _Host()
+def serve(in_stream, out_stream, *, cache_path=None):
+    host = _Host(cache_path=cache_path)
     try:
         while (payload := _read_frame(in_stream)) is not None:
             started = time.monotonic()
@@ -321,7 +341,36 @@ def serve(in_stream, out_stream):
     return 0
 
 
+def _self_test():
+    # No browser registration, caller-selected paths, or writes to the installed cache.
+    with tempfile.TemporaryDirectory(prefix='VirusWiseBridgeCheck-') as temporary:
+        directory = Path(temporary)
+        fixture = directory / 'benign.txt'
+        sample = b'VirusWise native messaging benign self-test fixture.\n'
+        fixture.write_bytes(sample)
+        request, response = io.BytesIO(), io.BytesIO()
+        _write_frame(request, {'op': 'ping'})
+        for _ in range(2):
+            _write_frame(request, {'op': 'scan', 'path': str(fixture)})
+        request.seek(0)
+        code = serve(request, response, cache_path=directory / 'cache')
+        response.seek(0)
+        replies = []
+        while (frame := _read_frame(response)) is not None:
+            replies.append(json.loads(frame))
+        intact = fixture.is_file() and fixture.read_bytes() == sample
+        passed = (code == 0 and len(replies) == 3 and intact
+                  and replies[0].get('status') == 'ready'
+                  and replies[1].get('status') == replies[2].get('status') == 'not_flagged'
+                  and not replies[1].get('cached') and replies[2].get('cached') is True
+                  and (directory / 'cache').is_file())
+        print(json.dumps({'ok': passed, 'host_exit': code, 'fixture_intact': intact, 'replies': replies}))
+        return 0 if passed else 1
+
+
 def main():
+    if sys.argv[1:] == ['--self-test']:
+        return _self_test()
     if os.name == "nt":
         import msvcrt
         msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
