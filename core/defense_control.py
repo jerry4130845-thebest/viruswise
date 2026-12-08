@@ -16,6 +16,7 @@ that is another reason SCM RUNNING alone cannot prove protection.
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -277,6 +278,9 @@ class _DeploymentHandles:
 
 
 CLI_POLICY_PREFIX = 'VirusWise service policy v1; CLI='
+_DELAY_POLICY_SUFFIX = '; ProtectionDelaySeconds='
+DEFAULT_PROTECTION_DELAY_SECONDS = 60
+MAX_PROTECTION_DELAY_SECONDS = 3600
 DELETE_ACCESS = 0x00010000
 
 
@@ -300,8 +304,14 @@ def startup_delay_hint():
 
 
 def service_install_options(mode='manual', cli_enabled=True, delay_seconds=None):
-    if mode not in ('manual', 'automatic', 'delayed') or type(cli_enabled) is not bool:
+    if mode not in ('manual', 'automatic', 'delayed', 'protection_delay') or type(cli_enabled) is not bool:
         raise DefenseControlError('invalid_service_options', 'Invalid startup mode or CLI choice', 2)
+    if mode == 'protection_delay':
+        if delay_seconds is None:
+            delay_seconds = DEFAULT_PROTECTION_DELAY_SECONDS
+        if type(delay_seconds) is not int or not 1 <= delay_seconds <= MAX_PROTECTION_DELAY_SECONDS:
+            raise DefenseControlError('invalid_delay', 'Protection delay must be a whole number from 1 to 3600', 2)
+        return dict(mode=mode, cli_enabled=cli_enabled, delay_seconds=delay_seconds)
     if delay_seconds is not None:
         if mode != 'delayed' or type(delay_seconds) is not int or not 1 <= delay_seconds <= 3600:
             raise DefenseControlError('invalid_delay', 'Custom delay must be a whole number from 1 to 3600', 2)
@@ -335,11 +345,42 @@ def _startup_mode(api, handle, start_type):
     return 'disabled' if start_type == api.SERVICE_DISABLED else 'unknown'
 
 
-def _cli_enabled(api, handle):
-    # SCM requires SERVICE_CHANGE_CONFIG to publish this fixed, non-executable value.
-    # Legacy (missing description) retains prior behavior; invalid metadata fails closed.
+def _read_service_policy(api, handle):
+    # SCM requires SERVICE_CHANGE_CONFIG to publish this non-executable metadata.
+    # Match only the exact policy form and at most four ASCII digits.
     description = api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION)
-    return description in (None, '', CLI_POLICY_PREFIX + 'on')
+    if description in (None, ''):
+        return True, None
+    if isinstance(description, str):
+        match = re.fullmatch(re.escape(CLI_POLICY_PREFIX) + r'(on|off)(?:'
+                             + re.escape(_DELAY_POLICY_SUFFIX) + r'([1-9][0-9]{0,3}))?', description)
+        if match:
+            seconds = int(match[2]) if match[2] else None
+            if seconds is None or seconds <= MAX_PROTECTION_DELAY_SECONDS:
+                return match[1] == 'on', seconds
+    return False, None  # Unknown metadata does not authorize CLI or opt in to delay.
+
+
+def _startup_policy(api, handle, start_type):
+    mode = _startup_mode(api, handle, start_type)
+    cli_enabled, seconds = _read_service_policy(api, handle)
+    if mode == 'automatic' and seconds is not None:
+        return dict(startup_mode='protection_delay', cli_enabled=cli_enabled, delay_seconds=seconds)
+    return dict(startup_mode=mode, cli_enabled=cli_enabled)
+
+
+def installed_protection_delay():
+    """Read this deployment's opted-in delay, not a GUI/profile or start argument."""
+    api = _deployment_api()
+    with _DeploymentHandles(api) as handles:
+        manager = handles.own(api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT))
+        handle = handles.own(api.OpenService(manager, SERVICE_NAME, api.SERVICE_QUERY_CONFIG))
+        start_type = _deployment_config(api, handle, service_command())[1]
+        return _startup_policy(api, handle, start_type).get('delay_seconds')
+
+
+def _cli_enabled(api, handle):
+    return _read_service_policy(api, handle)[0]
 
 
 def _require_cli(service):
@@ -403,6 +444,8 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
 
             try:
                 policy = CLI_POLICY_PREFIX + ('on' if cli_enabled else 'off')
+                if 'delay_seconds' in options:
+                    policy += _DELAY_POLICY_SUFFIX + str(options['delay_seconds'])
                 api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION, policy)
                 if api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION) != policy:
                     raise DefenseControlError('service_error', 'Could not verify service CLI policy')
@@ -411,7 +454,8 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
                 if mode == 'delayed':
                     api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DELAYED_AUTO_START_INFO, True)
                 actual = _deployment_config(api, handle, command)[1]
-                if _startup_mode(api, handle, actual) != mode:
+                verified = _startup_policy(api, handle, actual)
+                if verified != dict(startup_mode=mode, **{k: v for k, v in options.items() if k != 'mode'}):
                     raise DefenseControlError('service_error', 'Could not verify service startup mode')
             except (Exception, KeyboardInterrupt):
                 # Only the handle returned by our successful CreateService is deletable here.
@@ -421,8 +465,7 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
                 except (Exception, KeyboardInterrupt):
                     rollback = 'unconfirmed'
                 raise
-        return _result(True, 'installed', install_requested=True, startup_mode=options['mode'],
-                       cli_enabled=options['cli_enabled'])
+        return _result(True, 'installed', install_requested=True, **verified)
     except (Exception, KeyboardInterrupt) as exc:
         result = _deployment_failure(exc)
         result['install_requested'] = requested
@@ -453,6 +496,12 @@ def set_manual(allow_system_effects=False):
                 _change_start_type(api, handle, api.SERVICE_DEMAND_START)
             if api.QueryServiceConfig(handle)[1] != api.SERVICE_DEMAND_START:
                 raise DefenseControlError('service_error', 'Could not confirm manual startup mode')
+            cli_enabled, seconds = _read_service_policy(api, handle)
+            if seconds is not None:
+                policy = CLI_POLICY_PREFIX + ('on' if cli_enabled else 'off')
+                api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION, policy)
+                if api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION) != policy:
+                    raise DefenseControlError('service_error', 'Could not clear installed protection delay')
         return _result(True, 'manual_configured', startup_mode='manual')
     except (Exception, KeyboardInterrupt) as exc:
         return _deployment_failure(exc)
@@ -562,8 +611,7 @@ def status():
                 with _DeploymentHandles(service.api) as handles:
                     handles.own(handle)
                     start_type = _deployment_config(service.api, handle, service_command())[1]
-                    info.update(startup_mode=_startup_mode(service.api, handle, start_type),
-                                cli_enabled=_cli_enabled(service.api, handle))
+                    info.update(_startup_policy(service.api, handle, start_type))
             except Exception:
                 info.update(startup_mode='unknown', cli_enabled=None)
             if info['service_state'] == 'running':
@@ -576,6 +624,23 @@ def status():
                                        baseline={'valid': True, 'snapshot_id': snapshot.snapshot_id},
                                        baseline_source='protected_boot', readiness='powershell')
                     info.update(latest)
+                elif info.get('startup_mode') == 'protection_delay':
+                    from core.service_readiness import boot_uptime_ms, read_delay_waiting_snapshot
+                    seconds = info['delay_seconds']
+                    waiting = read_delay_waiting_snapshot(info['process_id'], seconds)
+                    if waiting is not None:
+                        latest = service.query()
+                        info_matches = (latest['service_state'] == 'running'
+                                        and latest['process_id'] == info['process_id'])
+                        info.update(latest)
+                        try:
+                            still_waiting = info_matches and boot_uptime_ms() < seconds * 1000
+                        except Exception:
+                            still_waiting = False
+                        if still_waiting:
+                            return _result(True, 'readiness_unconfirmed', **info, readiness='delay_waiting',
+                                           baseline={'valid': True, 'snapshot_id': waiting.snapshot_id},
+                                           baseline_source='protected_boot')
         baseline = _baseline_summary(_baseline())
         return _result(True, 'readiness_unconfirmed' if info['service_state'] == 'running' else 'status',
                        **info, baseline=baseline, baseline_source='caller_profile', readiness='unconfirmed')

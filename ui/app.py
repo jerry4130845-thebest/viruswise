@@ -899,7 +899,7 @@ class VirusWiseApp(ctk.CTk):
         messagebox.showinfo(caption, message, parent=self)
 
     def _service_install_wizard(self):
-        from core.defense_control import service_install_options, startup_delay_hint, DefenseControlError
+        from core.defense_control import service_install_options, startup_delay_hint
 
         def ask(step, text, **kw):
             return messagebox.askyesnocancel(t("创建 Windows 服务 · 步骤 {step}/4", step=step),
@@ -909,9 +909,10 @@ class VirusWiseApp(ctk.CTk):
         if automatic is None:
             return None
         mode = "manual"
+        seconds = None
         if automatic:
             count = startup_delay_hint()
-            prompt = t("添加延迟启动？\n选择“否”由 Windows 在开机时正常自动启动。")
+            prompt = t("添加开机延迟？\n选择“否”立即启动服务并初始化防护。")
             if count is not None:
                 prompt += "\n" + t("检测到 {count} 个 Run 注册项（不代表全部自启动程序）。", count=count)
             if count is None or count >= 5:
@@ -922,32 +923,26 @@ class VirusWiseApp(ctk.CTk):
                 return None
             mode = "delayed" if delayed else "automatic"
             if delayed:
-                while True:
-                    native = ask(3, "使用 Windows 管理的延迟（推荐，时长由系统决定）？\n选择“否”输入自定义时长。")
-                    if native is None:
-                        return None
-                    if native:
-                        break
-                    seconds = simpledialog.askinteger(t("自定义延迟"), t("请输入 1–3600 秒："),
-                                                      parent=self, minvalue=1, maxvalue=3600)
+                custom = ask(3, "让服务先启动，防护等到开机后指定时间再生效？\n选择“是”设置时长（推荐 60 秒）；选择“否”使用 Windows 管理的服务延迟。", default="yes")
+                if custom is None:
+                    return None
+                if custom:
+                    mode = "protection_delay"
+                    seconds = simpledialog.askinteger(t("开机防护延迟"), t("从 Windows 开机算起，等待多少秒（1–3600）？"),
+                                                      parent=self, initialvalue=60, minvalue=1, maxvalue=3600)
                     if seconds is None:
                         return None
-                    try:
-                        service_install_options(mode, delay_seconds=seconds)
-                    except DefenseControlError:
-                        messagebox.showwarning(t("无法使用自定义延迟"),
-                                               t("Windows 无法可靠区分开机启动和未标记的手动启动。请选择系统管理的延迟，或取消；没有创建服务。"),
-                                               parent=self)
         cli_enabled = ask(4, "添加命令行启停功能？（推荐开启）\n选择“否”仍可查询状态；不会改变 Windows 管理员的服务权限。", default="yes")
         if cli_enabled is None:
             return None
         startup = {"manual": t("手动"), "automatic": t("开机自动"),
-                   "delayed": t("开机自动（系统管理的延迟）")}[mode]
+                   "delayed": t("开机自动（Windows 管理的延迟）"),
+                   "protection_delay": t("服务开机启动 · 防护等到开机后 {seconds} 秒", seconds=seconds)}[mode]
         if not messagebox.askyesno(t("确认创建服务"), t(
                 "启动方式：{startup}\n命令行启停：{cli}\n\n只注册服务，本次不启动。要启用开机防护，还需发布开机白名单。",
                 startup=startup, cli=t("开启") if cli_enabled else t("关闭")), parent=self, default="no"):
             return None
-        return service_install_options(mode, cli_enabled)
+        return service_install_options(mode, cli_enabled, delay_seconds=seconds)
 
     # 说明：下面名为 manage windows service 的函数负责实现本模块中的一项具体功能。
     def _manage_windows_service(self, action):
@@ -1070,6 +1065,8 @@ class VirusWiseApp(ctk.CTk):
             state = result.get('service_state')
             if result.get('ready') is True and state == 'running':
                 message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
+            elif state == 'running' and result.get('readiness') == 'delay_waiting':
+                message = '服务已延迟-等待中'
             elif state == 'running':
                 message = '服务正在运行 · 防护尚未就绪'
             elif state == 'start_pending':
@@ -2717,6 +2714,35 @@ class VirusWiseApp(ctk.CTk):
             "ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。 受保护的临时目录未能完全清理。": t("ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。 受保护的临时目录未能完全清理。"),
         }.get(message, message)
 
+    @staticmethod
+    def _clamav_failure_log(diagnostic):
+        stages = {
+            'engine_version': '检查引擎版本', 'freshclam_download': '下载官方病毒库',
+            'database_load': '验证并加载病毒库', 'filesystem': '访问文件', 'setup': '准备 ClamAV',
+        }
+        reasons = {
+            'output_limit': '子进程输出超过 2 MiB，操作已中止',
+            'timeout': '操作超时', 'launch_failed': '无法启动 ClamAV 验证进程',
+            'unexpected_version': '引擎版本检查未通过',
+            'validation_failed': '官方病毒库验签或加载未通过',
+            'nonzero_exit': 'FreshClam 返回失败，未能取得官方病毒库',
+            'PermissionError': '文件或目录访问被拒绝', 'FileNotFoundError': '未找到所需文件或目录',
+            'missing_database': '缺少完整的官方病毒库或对应签名',
+        }
+        stage = stages.get(diagnostic.get('stage'), '阶段未确定')
+        reason = reasons.get(diagnostic.get('reason'))
+        if reason is None:
+            if diagnostic.get('winerror') in (39, 112) or diagnostic.get('errno') == 28:
+                reason = '磁盘空间不足'
+            elif diagnostic.get('winerror') in (32, 33):
+                reason = '文件正在被其他进程使用'
+            elif diagnostic.get('winerror') == 5:
+                reason = '文件或目录访问被拒绝'
+            else:
+                reason = '未能确定具体原因'
+        detail = ' · '.join(f"{key}={value}" for key, value in diagnostic.items())
+        return f"[ClamAV] 准备失败 · {stage}：{reason}" + (f" · {detail}" if detail else '')
+
     def _drain_clamav_events(self):
         # Worker events are independent of the selected scan and never call Tk.
         for _ in range(30):
@@ -2729,6 +2755,7 @@ class VirusWiseApp(ctk.CTk):
             if kind == 'progress':
                 if not cancel.is_set():
                     self._clamav_message = self._clamav_setup_display(str(data))
+                    main_log(f"[ClamAV] {self._clamav_message}")
             else:
                 operation = self._clamav_job[1]
                 self._clamav_job = None
@@ -2736,6 +2763,8 @@ class VirusWiseApp(ctk.CTk):
                         (data['status'] == 'database_missing' and (self._clamav_info or {}).get('status') != 'ready')):
                     self._clamav_info = data
                 self._clamav_message = data.get('ui_message') or self._clamav_setup_display(data.get('message', ''))
+                if operation != 'discover' and data['status'] not in ('ready', 'cancelled'):
+                    main_log(self._clamav_failure_log(data.get('diagnostic') or {}))
                 if data['status'] != 'ready' and (self._clamav_info or {}).get('status') == 'ready':
                     self._clamav_message += t(" 原 ClamAV 位置仍可用。")
             self._refresh_clamav_panel()

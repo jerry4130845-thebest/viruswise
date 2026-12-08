@@ -29,6 +29,9 @@ _RELEASE_SIZE = 225800047
 _RELEASE_SHA256 = "90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4"
 _CERT_SHA256 = "60200e4b4b1b1b7257bb4550487aeb142034341f3300a8526e77a3134a940e9d"
 _CACHE = "clamav-win-smoke-f135f2a7"
+_TEMP_CACHE = "VirusWise-ClamAV-ZIP"
+_TEMP_ZIP = "release.zip"
+_LOCAL_APP_DATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
 _MANAGED = "VirusWise-ClamAV"
 _CHUNK = 1024 * 1024
 _MAX_CVD = 256 * _CHUNK
@@ -83,7 +86,12 @@ def _failure(exc, engine=None, database=None, custom=False):
             text = "ClamAV 文件正在使用；请关闭相关进程后重试。"
         else:
             text = "ClamAV 操作失败；路径或文件无法安全访问。"
-    return _result(status, text, engine, database, custom)
+    result = _result(status, text, engine, database, custom)
+    result['diagnostic'] = getattr(exc, 'diagnostic', None) or _diagnostic(
+        'filesystem' if isinstance(exc, OSError) else 'setup',
+        getattr(exc, 'issue', type(exc).__name__),
+        winerror=getattr(exc, 'winerror', None), errno=getattr(exc, 'errno', None))
+    return result
 
 
 def _windows():
@@ -94,11 +102,49 @@ def _windows():
     raise _Problem("failed", "ClamAV 需要原生 Windows x64。")
 
 
-def _probe_check(code, stop):
+def _diagnostic(stage, reason, *, code=None, output=b'', winerror=None, errno=None):
+    # Do not log child-controlled text, including URLs, paths or terminal escapes.
+    # Retain only fixed hints detected in a bounded prefix and tail.
+    sample = (output[:32768] + b'\n' + output[-32768:]).lower()
+    hints = {
+        b'too many requests': 'rate_limit', b'forbidden': 'http_forbidden',
+        b'timed out': 'timeout', b'could not resolve': 'dns',
+        b'certificate': 'certificate', b'signature': 'signature',
+        b'access is denied': 'access_denied', b'permission denied': 'access_denied',
+        b'no such file': 'file_missing', b'failed to load': 'load_failed',
+    }
+    detail = dict(stage=stage, reason=reason)
+    for name, value in (('exit_code', code), ('winerror', winerror), ('errno', errno)):
+        if type(value) is int:
+            detail[name] = value
+    if output or reason == 'output_limit':
+        detail['captured_bytes'] = len(output)
+    matches = sorted({label for token, label in hints.items() if token in sample})
+    if matches:
+        detail['output_hints'] = ','.join(matches)
+    return detail
+
+
+def _annotate(exc, stage, reason, code=None, output=b''):
+    exc.diagnostic = _diagnostic(stage, reason, code=code, output=output)
+    return exc
+
+
+def _probe_check(code, stop, stage, output):
     if stop:
-        raise _cli._Stop("failed", stop)
+        raise _annotate(_cli._Stop("failed", stop), stage, stop, code, output)
     if code is None:
-        raise _Problem("failed", "ClamAV 无法启动安全验证进程。")
+        raise _annotate(_Problem("failed", "ClamAV 无法启动安全验证进程。"),
+                        stage, 'launch_failed', code, output)
+
+
+def _diagnostic_run(win, stage, *args):
+    try:
+        return win.run(*args)
+    except OSError as exc:
+        exc.diagnostic = _diagnostic(stage, type(exc).__name__, winerror=getattr(exc, 'winerror', None),
+                                     errno=exc.errno)
+        raise
 
 
 def _trusted_engine(win, root, engine, locks, check):
@@ -122,11 +168,13 @@ def _trusted_engine(win, root, engine, locks, check):
 
 
 def _probe_engine(win, exe, scratch, deadline, cancel_event):
-    code, output, stop = win.run(exe, ["--version", "--database=" + scratch], scratch, deadline, cancel_event)
-    _probe_check(code, stop)
+    code, output, stop = _diagnostic_run(win, 'engine_version', exe, ["--version", "--database=" + scratch],
+                                         scratch, deadline, cancel_event)
+    _probe_check(code, stop, 'engine_version', output)
     version = rb"ClamAV " + re.escape(_cli._ENGINE_VERSION.encode("ascii")) + rb"(?:/[^\r\n]*)?"
     if code != 0 or not re.fullmatch(version, output.strip()):
-        raise _Problem("failed", _cli._MESSAGES["incompatible_engine"])
+        raise _annotate(_Problem("failed", _cli._MESSAGES["incompatible_engine"]),
+                        'engine_version', 'unexpected_version', code, output)
 
 
 def _db_signature(db, version):
@@ -164,15 +212,15 @@ def _probe_database(win, root, exe, certs, database, scratch, deadline, cancel_e
         # explicit CVD must pass its detached signature and the real cl_load.
         args = [*_cli._SCAN_OPTIONS, "--fips-limits", "--cvdcertsdir=" + certs, "--tempdir=" + scratch,
                 "--file-list=" + manifest, *("--database=" + db for db in dbs)]
-        code, output, stop = win.run(exe, args, scratch, deadline, cancel_event)
-        _probe_check(code, stop)
+        code, output, stop = _diagnostic_run(win, 'database_load', exe, args, scratch, deadline, cancel_event)
+        _probe_check(code, stop, 'database_load', output)
         statistics = dict.fromkeys(_cli._SUMMARY.values())
         statistics["expected_files"] = 1
         issues = set()
         _, found, clean, version = _cli._analyse(output, [probe], issues, statistics)
         issues.discard("stale_database")  # Age is not integrity; scanning still reports it.
         if _cli._status(code, issues, statistics, found, clean, version)[0] != "completed" or code != 0:
-            raise _BadDatabase()
+            raise _annotate(_BadDatabase(), 'database_load', 'validation_failed', code, output)
         check()
 
 
@@ -198,13 +246,12 @@ def _inspect(win, root, engine, databases, deadline, cancel_event, custom):
                         _probe_database(win, root, exe, certs, folder, scratch, deadline, cancel_event)
                         return _result("ready", _READY, engine, folder, custom), True
                     except _BadDatabase as exc:
-                        status, message = exc.status, str(exc)
+                        failure = _failure(exc, engine, folder, custom)
                     except (ValueError, TypeError, OSError) as exc:
-                        status, message = "failed", _failure(exc)["message"]
-                    if selected is None or (selected[0] == "database_missing" and status == "failed"):
-                        selected = status, message, folder if isinstance(folder, str) else None
-        status, message, folder = selected or ("database_missing", _DB_MISSING, None)
-        return _result(status, message, engine, folder, custom), True
+                        failure = _failure(exc, engine, folder if isinstance(folder, str) else None, custom)
+                    if selected is None or (selected['status'] == "database_missing" and failure['status'] == "failed"):
+                        selected = failure
+        return selected or _result("database_missing", _DB_MISSING, engine, custom=custom), True
     except (_Problem, _cli._Stop, OSError, ValueError, TypeError) as exc:
         result = _failure(exc, engine if isinstance(engine, str) else None, custom=custom)
         return result, False
@@ -438,30 +485,186 @@ def _download(output, check, digest):
         stopped.set()
 
 
-def _verified_zip(win, stage, path, cache, check, progress):
-    if cache:
-        try:
-            with _source(win, ntpath.join(cache, _ZIP_NAME), check, _RELEASE_SIZE, _RELEASE_SIZE) as (source, size):
-                _progress(progress, "校验本机缓存的 ClamAV 发布 ZIP…")
-                digest = hashlib.sha256()
-                with stage.create(path) as output:
-                    _copy(lambda n: _read_source(source, n), output, size, check, digest)
-                if digest.hexdigest() == _RELEASE_SHA256:
-                    return
-                raise _BadSource("wrong archive digest")
-        except _BadSource:
-            if _exists(path):
-                os.unlink(_cli._windows_path(path))
+def _zip_entry(win, stack, parent, name, *, directory=False, disposition=1, access=1,
+               share=1):
+    """Pin one component. Never perform a writable open through a DOS path."""
+    c, w = win.c, win.w
+
+    class UnicodeName(c.Structure):
+        _fields_ = [("length", w.USHORT), ("capacity", w.USHORT), ("buffer", c.c_void_p)]
+
+    class Attributes(c.Structure):
+        _fields_ = [("length", w.ULONG), ("root", w.HANDLE), ("name", c.c_void_p),
+                    ("flags", w.ULONG), ("descriptor", c.c_void_p), ("qos", c.c_void_p)]
+
+    if not name or name in (".", "..") or any(part in name for part in ("\\", "/", ":", "\0")):
+        raise ValueError("invalid cache component")
+    encoded = name.encode("utf-16-le", "surrogatepass")
+    raw = c.create_string_buffer(encoded + b"\0\0")
+    un = UnicodeName(len(encoded), len(encoded) + 2, c.addressof(raw))
+    # OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE. Open (not follow) reparse
+    # points and do not recall offline file data. All names are single components.
+    attrs = Attributes(c.sizeof(Attributes), parent, c.addressof(un), 0x1040, None, None)
+    io, handle = (c.c_void_p * 2)(), w.HANDLE()
+    status = win.nt.NtCreateFile(c.byref(handle), 0x100080 | access, c.byref(attrs), io, None,
+                                 0, share, disposition, 0x200020 | (1 if directory else 0x400040), None, 0)
+    if status < 0:
+        raise c.WinError(win.nt.RtlNtStatusToDosError(status))
+    stack.callback(win.kernel.CloseHandle, handle.value)
+    info = win.info(handle)
+    if (win.kernel.GetFileType(handle) != 1 or bool(info.attributes & 0x10) != directory
+            or info.attributes & (0x400 | 0x1000 | 0x40000 | 0x400000)
+            or not directory and info.links != 1):
+        raise ValueError("unsafe cache entry")
+    return handle.value, info
+
+
+def _zip_parent(win, stack, path, check):
+    # Only open the fixed-volume drive root by path, then walk relative
+    # handles. Ancestor aliases and concurrent renames cannot redirect opens.
+    root = path[:3]
     check()
-    _progress(progress, "下载 Cisco 的固定版本 ClamAV ZIP…")
-    digest = hashlib.sha256()
+    handle, _, _ = win.lock(root, win.volume(root), stack, directory=True, data=False)
+    for name in path[3:].split("\\") if path[3:] else ():
+        check()
+        handle, _ = _zip_entry(win, stack, handle, name, directory=True)
+    return handle
+
+
+@contextmanager
+def _zip_source(win, path, check):
+    with ExitStack() as stack:
+        try:
+            parent = _zip_parent(win, stack, ntpath.dirname(path), check)
+            handle, info = _zip_entry(win, stack, parent, ntpath.basename(path))
+            if _cli._size(info) != _RELEASE_SIZE:
+                raise _BadSource("unexpected cache size")
+        except (OSError, ValueError) as exc:
+            raise _BadSource("cannot safely open ZIP cache") from exc
+        c = win.c
+        buf, got = c.create_string_buffer(_CHUNK), win.w.DWORD()
+
+        def read(n):
+            if not win.kernel.ReadFile(handle, buf, n, c.byref(got), None):
+                if c.get_last_error() == 38:  # ERROR_HANDLE_EOF
+                    return b""
+                raise _BadSource("cannot read ZIP cache")
+            return buf.raw[:got.value]
+
+        yield read
+
+
+def _cache_rename(win, handle, parent):
+    c, w = win.c, win.w
+
+    class Rename(c.Structure):
+        _fields_ = [("replace", w.BOOL), ("root", w.HANDLE), ("length", w.DWORD),
+                    ("name", c.c_wchar * len(_TEMP_ZIP))]
+
+    # Native FileRenameInformation accepts a directory handle as RootDirectory.
+    # The Win32 SetFileInformationByHandle wrapper does not. Never replace.
+    info = Rename(False, parent, len(_TEMP_ZIP.encode("utf-16-le")), _TEMP_ZIP)
+    rename = win.nt.NtSetInformationFile
+    rename.argtypes = (w.HANDLE, c.c_void_p, c.c_void_p, w.ULONG, c.c_int)
+    rename.restype = c.c_long
+    io = (c.c_void_p * 2)()
+    status = rename(handle, io, c.byref(info), c.sizeof(info), 10)
+    if status < 0:
+        raise c.WinError(win.nt.RtlNtStatusToDosError(status))
+
+
+def _retain_zip(win, path, cache_dir, check, progress):
     try:
-        with stage.create(path) as output:
-            _download(output, check, digest)
-    except _BadSource as exc:
-        raise _Problem("failed", "下载的 ClamAV ZIP 长度不符合固定发布版本。") from exc
-    if digest.hexdigest() != _RELEASE_SHA256:
-        raise _Problem("failed", "下载的 ClamAV ZIP SHA-256 不符合固定发布版本。")
+        with ExitStack() as stack:
+            parent = _zip_parent(win, stack, ntpath.dirname(cache_dir), check)
+            # Native rename opens this destination directory for write internally.
+            # Never share DELETE; the rename is still relative to this exact handle.
+            slot, _ = _zip_entry(win, stack, parent, _TEMP_CACHE, directory=True, disposition=3, share=3)
+            try:
+                # A pre-existing slot (valid or not) belongs to someone else
+                # from this operation's perspective. Do not write over it.
+                _zip_entry(win, stack, slot, _TEMP_ZIP, access=0)
+            except FileNotFoundError:
+                pass
+            else:
+                return
+
+            c, w = win.c, win.w
+            write_file = win.kernel.WriteFile
+            write_file.argtypes = (w.HANDLE, c.c_void_p, w.DWORD, c.c_void_p, c.c_void_p)
+            write_file.restype = w.BOOL
+            handle, _ = _zip_entry(win, stack, slot, "release.pending", disposition=2,
+                                   access=0x10002, share=0)  # FILE_CREATE, DELETE | FILE_WRITE_DATA
+            published = False
+            try:
+                _progress(progress, "保存已验证的 ClamAV 发布 ZIP 到临时缓存…")
+                count = w.DWORD()
+
+                class Pending:
+                    def write(self, chunk):
+                        win.require(write_file(handle, chunk, len(chunk), c.byref(count), None))
+                        if count.value != len(chunk):
+                            raise _BadSource("short cache write")
+
+                digest = hashlib.sha256()
+                with open(_cli._windows_path(path), "rb") as source:
+                    _copy(source.read, Pending(), _RELEASE_SIZE, check, digest)
+                if digest.hexdigest() != _RELEASE_SHA256:
+                    raise _BadSource("unexpected staging digest")
+                check()
+                _cache_rename(win, handle, slot)
+                published = True
+            finally:
+                if not published:
+                    # Clean up only this exact newly-created file; never unlink
+                    # by name in the user-owned directory. Do not mask cancellation.
+                    delete = c.c_ubyte(1)
+                    win.kernel.SetFileInformationByHandle(handle, 4, c.byref(delete), c.sizeof(delete))
+    except (OSError, ValueError, _BadSource):
+        _progress(progress, "未能保存 ClamAV ZIP 缓存；继续本次部署。")
+
+
+def _copy_cached_zip(win, stage, path, candidate, check, progress):
+    created = False
+    try:
+        with _zip_source(win, candidate, check) as read:
+            _progress(progress, "校验本机缓存的 ClamAV 发布 ZIP…")
+            digest = hashlib.sha256()
+            with stage.create(path) as output:
+                created = True
+                _copy(read, output, _RELEASE_SIZE, check, digest)
+            if digest.hexdigest() == _RELEASE_SHA256:
+                return True
+            raise _BadSource("wrong archive digest")
+    except _BadSource:
+        if created:
+            os.unlink(_cli._windows_path(path))  # Only our copy in protected staging.
+            _progress(progress, "ClamAV ZIP 缓存未通过校验；将尝试其他来源。")
+        return False
+
+
+def _verified_zip(win, stage, path, cache, check, progress):
+    check()
+    try:
+        temp_cache = _cli._path(ntpath.join(win.known_folder(_LOCAL_APP_DATA), "Temp", _TEMP_CACHE))
+    except (OSError, ValueError):
+        temp_cache = None
+    if temp_cache and _copy_cached_zip(win, stage, path, ntpath.join(temp_cache, _TEMP_ZIP), check, progress):
+        return
+    if not cache or not _copy_cached_zip(win, stage, path, ntpath.join(cache, _ZIP_NAME), check, progress):
+        check()
+        _progress(progress, "下载 Cisco 的固定版本 ClamAV ZIP…")
+        digest = hashlib.sha256()
+        try:
+            with stage.create(path) as output:
+                _download(output, check, digest)
+        except _BadSource as exc:
+            raise _Problem("failed", "下载的 ClamAV ZIP 长度不符合固定发布版本。") from exc
+        if digest.hexdigest() != _RELEASE_SHA256:
+            raise _Problem("failed", "下载的 ClamAV ZIP SHA-256 不符合固定发布版本。")
+    if temp_cache:
+        _retain_zip(win, path, temp_cache, check, progress)
+        check()
 
 
 def _zip_plan(archive, check):
@@ -567,11 +770,16 @@ def _freshclam(win, root, updater, work, scratch, deadline, cancel_event):
         with open(config, "xb") as stream:
             stream.write(b"DatabaseMirror database.clamav.net\nMaxAttempts 1\nConnectTimeout 10\n"
                          b"ReceiveTimeout 35\nScriptedUpdates no\nTestDatabases no\n")
-        args = ["--config-file=" + config, "--datadir=" + work, "--cvdcertsdir=" + certs, "--stdout"]
-        code, _, stop = win.run(exe, args, scratch, min(deadline, time.monotonic() + 240), cancel_event)
-        _probe_check(code, stop)
+        # Windows FreshClam can emit progress even when stdout is a pipe.
+        # Keep errors, but avoid spending the output budget on progress updates.
+        args = ["--config-file=" + config, "--datadir=" + work, "--cvdcertsdir=" + certs,
+                "--stdout", "--quiet"]
+        code, output, stop = _diagnostic_run(win, 'freshclam_download', exe, args, scratch,
+                                             min(deadline, time.monotonic() + 240), cancel_event)
+        _probe_check(code, stop, 'freshclam_download', output)
         if code != 0:
-            raise _Problem("failed", f"FreshClam 未能取得官方病毒库（退出码 {code}）；请检查网络后重试。")
+            raise _annotate(_Problem("failed", f"FreshClam 未能取得官方病毒库（退出码 {code}）；请检查网络后重试。"),
+                            'freshclam_download', 'nonzero_exit', code, output)
 
 
 def _cache_path(cache_root):
@@ -711,7 +919,8 @@ def deploy_clamav(*, cache_root=None, existing=None, cancel_event=None, progress
             return ready
         if cancel_event is not None and cancel_event.is_set():
             return _result("cancelled", "已取消 ClamAV 操作。", preserved_engine, custom=custom)
+        result = _failure(exc, preserved_engine, custom=custom)
         if isinstance(exc, _BadDatabase):
-            return _result("failed", str(exc), preserved_engine, custom=custom)
-        return _failure(exc, preserved_engine, custom=custom)
+            result['status'] = 'failed'
+        return result
 

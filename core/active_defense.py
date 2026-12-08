@@ -636,7 +636,13 @@ class ProcessMonitor:
                         ppid = int(event.ParentProcessID)
                         name = str(event.ProcessName)
                         
-                        self._async_fill_cmdline(pid, ppid, name)
+                        # Optional WMI event timestamp is for audit freshness only.
+                        # Missing data cannot interrupt PowerShell observation.
+                        try:
+                            event_filetime = int(event.TIME_CREATED)
+                        except (AttributeError, TypeError, ValueError, OverflowError, pywintypes.com_error):
+                            event_filetime = None
+                        self._async_fill_cmdline(pid, ppid, name, event_filetime=event_filetime)
             except Exception as e:
                 self.last_wmi_tick = 0.0
                 log_wmi(f"WMI 订阅断开或异常: {e}, {backoff}秒后重连...")
@@ -649,7 +655,7 @@ class ProcessMonitor:
                     pass
 
     # 说明：下面名为 async fill cmdline 的函数负责实现本模块中的一项具体功能。
-    def _async_fill_cmdline(self, pid, ppid, name):
+    def _async_fill_cmdline(self, pid, ppid, name, *, event_filetime=None):
         cmdline = "cmdline_unknown"
         created = None
         try:
@@ -667,6 +673,7 @@ class ProcessMonitor:
             "cmdline": cmdline,
             "time": datetime.now(),
             "source": "wmi",
+            "event_filetime": event_filetime,
         }
         with self.lock:
             self.process_table[pid] = proc_info
@@ -920,6 +927,66 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
         win32event.SetEvent(self.stop_event)
 
+    def _wait_for_protection_window(self, publisher, current_policy):
+        from core.defense_control import installed_protection_delay
+        from core.service_readiness import boot_uptime_ms
+
+        try:
+            seconds = installed_protection_delay()
+        except Exception:
+            servicemanager.LogInfoMsg('VirusWise: no verified protection delay configuration.')
+            return
+        if seconds is None:
+            return
+
+        deadline_ms = seconds * 1000
+        attempted_publish = False
+        try:
+            previous = None
+            while self.is_running:
+                now = boot_uptime_ms()
+                if previous is not None and now < previous:
+                    raise RuntimeError('Boot uptime went backwards during protection delay')
+                previous = now
+                remaining = deadline_ms - now
+                if remaining <= 0:
+                    return
+                if publisher is not None:
+                    if not current_policy():
+                        if attempted_publish:
+                            publisher.clear_delay_waiting()
+                            attempted_publish = False
+                        publisher = None
+                    else:
+                        first = not attempted_publish
+                        attempted_publish = True
+                        if not publisher.publish_delay_waiting(deadline_ms):
+                            return  # The boot window may expire while checking the baseline.
+                        if first:
+                            servicemanager.LogInfoMsg('VirusWise: waiting for the boot protection window.')
+                after_publish = boot_uptime_ms()
+                if after_publish < previous:
+                    raise RuntimeError('Boot uptime went backwards during protection delay')
+                previous = after_publish
+                remaining = deadline_ms - after_publish
+                if remaining <= 0:
+                    return
+                if not self.is_running:
+                    return
+                result = win32event.WaitForSingleObject(self.stop_event, min(1000, remaining))
+                if result == win32event.WAIT_OBJECT_0:
+                    return
+                if result != win32event.WAIT_TIMEOUT:
+                    raise RuntimeError('Protection delay wait failed')
+                # Switching to manual withdraws this deployment's opt-in.
+                if installed_protection_delay() != seconds:
+                    return
+        finally:
+            if attempted_publish:
+                # If clearing the marker fails, stop rather than initialize while a
+                # still-fresh marker could be read. Status gates on the live SCM instance.
+                publisher.clear_delay_waiting()
+
     # 说明：下面名为 SvcDoRun 的函数负责实现本模块中的一项具体功能。
     def SvcDoRun(self):
         from core.service_baseline import load_boot_baseline
@@ -927,7 +994,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
         monitor = pipeline = guard = publisher = baseline = None
         published_at = None
-        observation_start = time.time()
+        cmd_audit = None
 
         def current_policy():
             try:
@@ -959,6 +1026,10 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             if (handler is not None and info.get('source') == 'wmi' and created is not None
                     and created >= observation_start and 0 <= time.time() - created <= 5):
                 handler.observe(info)
+                cmd_handler = cmd_audit
+                if (cmd_handler is not None and str(info.get('name', '')).lower() == 'curl.exe'
+                        and can_enforce()):
+                    cmd_handler.observe(info)
             else:
                 observe_process_creation(info)
 
@@ -987,6 +1058,12 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                                                 whitelist=self.whitelist, notify=audit, can_enforce=can_enforce)
                 except Exception:
                     servicemanager.LogInfoMsg('VirusWise: no usable boot policy or enforcement backend.')
+                if guard is not None:
+                    try:
+                        from core.service_cmd_audit import ServiceCmdAudit
+                        cmd_audit = ServiceCmdAudit(user_sid=baseline.user_sid, sources=baseline.sources, notify=audit)
+                    except Exception:
+                        servicemanager.LogInfoMsg('VirusWise: CMD audit unavailable.')
             else:
                 # CLI test handoff cannot authorize enforcement of a different policy.
                 try:
@@ -994,6 +1071,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                 except (ValueError, TypeError, OverflowError, RecursionError):
                     pass
 
+            self._wait_for_protection_window(publisher if guard is not None else None, current_policy)
+            if not self.is_running:
+                return
+
+            observation_start = time.time()
             pipeline = TwoTierPipeline(process_created)
             monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p))
             monitor.start()
@@ -1002,6 +1084,9 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                 if guard is not None and not current_policy():
                     clear_readiness()
                     guard.close()
+                    if cmd_audit is not None:
+                        cmd_audit.close()
+                        cmd_audit = None
                     guard = None  # Changing the baseline requires the next service start.
                     servicemanager.LogInfoMsg('VirusWise: boot policy changed; observation only until restart.')
                 if guard is not None and healthy():
@@ -1028,7 +1113,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                 if guard is not None:
                     guard.close()
             finally:
-                _stop_workers((monitor, pipeline))
+                try:
+                    if cmd_audit is not None:
+                        cmd_audit.close()
+                finally:
+                    _stop_workers((monitor, pipeline))
 
 
 # 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。
