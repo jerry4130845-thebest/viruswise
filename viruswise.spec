@@ -92,10 +92,42 @@ exe = EXE(
 
     contents_directory="_internal",
 )
+# Independent native-messaging console bootloader, with its own script and PYZ.
+# Both executables use the same onedir runtime layout and distribution root.
+browser_host = Analysis(
+    [str(ROOT / "browser_host_bootstrap.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+)
+browser_pyz = PYZ(browser_host.pure)
+browser_exe = EXE(
+    browser_pyz,
+    browser_host.scripts,
+    [],
+    exclude_binaries=True,
+    name="VirusWiseBrowserHost",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    uac_admin=False,
+    contents_directory="_internal",
+)
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    browser_exe,
+    browser_host.binaries,
+    browser_host.datas,
     strip=False,
     upx=False,
     name="VirusWise",

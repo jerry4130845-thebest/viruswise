@@ -719,6 +719,18 @@ class VirusWiseApp(ctk.CTk):
         self.api_show_hide_btn.pack(side="left", padx=5)
         ctk.CTkButton(api_frame, text=t("保存API"), width=96, command=self.save_api_key).pack(side="left", padx=5)
 
+        extension_frame = ctk.CTkFrame(frame)
+        extension_frame.pack(fill="x", padx=10, pady=5)
+        ctk.CTkLabel(extension_frame, text=t("浏览器扩展"), font=("Arial", 13, "bold")).pack(anchor="w", padx=8)
+        extension_buttons = ctk.CTkFrame(extension_frame, fg_color="transparent")
+        extension_buttons.pack(fill="x", padx=8, pady=4)
+        ctk.CTkButton(extension_buttons, text=t("一键下载"), command=self._open_browser_extension_release).pack(side="left", padx=3)
+        ctk.CTkButton(extension_buttons, text=t("使用说明"), command=self._show_browser_extension_help).pack(side="left", padx=3)
+        self._extension_test_btn = ctk.CTkButton(extension_buttons, text=t("测试连接"), command=self._test_browser_extension)
+        self._extension_test_btn.pack(side="left", padx=3)
+        self._extension_status = ctk.CTkLabel(extension_frame, text="", wraplength=540, justify="left")
+        self._extension_status.pack(anchor="w", padx=8, pady=(0, 5))
+
         ad_frame = ctk.CTkFrame(frame)
         ad_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(ad_frame, text=t("主动防御设置"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
@@ -845,6 +857,112 @@ class VirusWiseApp(ctk.CTk):
     # 说明：下面名为 record processes for 30 seconds 的函数负责实现本模块中的一项具体功能。
     def record_processes_for_30_seconds(self):
         record_processes_for_30_seconds()
+
+    def _open_browser_extension_release(self):
+        from core.browser_extension_setup import RELEASE_URL
+
+        try:
+            if webbrowser.open(RELEASE_URL):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        messagebox.showwarning(t("无法打开浏览器"), RELEASE_URL, parent=self)
+
+    def _show_browser_extension_help(self):
+        messagebox.showinfo(t("浏览器扩展使用说明"), t(
+            "1. 点「一键下载」，在 GitHub 的 Assets 下载扩展 ZIP 并解压。\n"
+            "2. 到实际用来下载的浏览器加载扩展：ego lite 或 Chrome 打开 chrome://extensions/，"
+            "Edge 打开 edge://extensions/。开启开发者模式，加载包含 manifest.json 的解压目录。\n"
+            "3. 在桌面设置点「测试连接」，选择浏览器。如果缺助手，确认自动配置，再粘贴浏览器内的 VirusWise 扩展 ID。\n"
+            "4. 助手配好后，在扩展面板开启「下载完成后自动扫描」，再点「测试本机连接」。"
+            "此版只验证连接，下载扫描还没有接到桌面端。"), parent=self)
+
+    def _test_browser_extension(self):
+        from core.browser_extension_setup import BROWSERS, inspect_registration, setup_registration
+
+        if self._closing:
+            return
+        choice = simpledialog.askstring(t("测试浏览器扩展连接"), t(
+            "用哪个浏览器？请输入 ego、chrome 或 edge。\n"
+            "ego 代表 ego lite。取消不会改任何配置。"), initialvalue="ego", parent=self)
+        if choice is None:
+            return
+        browser = choice.strip().lower()
+        if browser not in BROWSERS:
+            self._extension_status.configure(text=t("请输入 ego、chrome 或 edge。"))
+            return
+        label = BROWSERS[browser]
+
+        def setup_if_missing(code):
+            if code != 'not_registered':
+                finish(code)
+                return
+            if not messagebox.askyesno(t("自动配置本机助手"), t(
+                    "未找到 {browser} 的本机助手。是否为当前 Windows 账户配置？不会覆盖已有注册。",
+                    browser=label), parent=self, default="no"):
+                finish(code)
+                return
+            extension_id = simpledialog.askstring(t("VirusWise 扩展 ID"), t(
+                "请从 {browser} 的扩展管理页，复制已安装的 VirusWise 扩展 ID。\n"
+                "只允许这个扩展连接。取消不会写入。", browser=label), parent=self)
+            if extension_id is None:
+                finish(code)
+                return
+            worker(lambda: setup_registration(browser, extension_id.strip()), finish, write=True)
+
+        def finish(code):
+            messages = {
+                'not_registered': "未找到本机助手注册。本次未配置。",
+                'manifest_missing': "已有注册，但助手清单不存在或不可用。没有擅自覆盖旧注册。",
+                'helper_missing': "已有注册，但助手程序不存在或位置不可用。没有擅自覆盖旧注册。",
+                'registered': "找到助手文件，尚未验证浏览器连接。请在扩展面板点「测试本机连接」。",
+                'configured': "本机助手已配置，尚未验证连接。请在扩展面板点「测试本机连接」。",
+                'already_configured': "本机助手已配置，尚未验证连接。请在扩展面板点「测试本机连接」。",
+                'package_missing': "这份程序没有可用的随包助手。源码版可以检查配置，自动配置需要含助手的 Windows 安装包。",
+                'unstable_location': "不能从临时目录注册。请把整份 VirusWise 移到固定的安装目录再试。",
+                'conflict': "发现已有或冲突的助手注册，未覆盖。",
+                'invalid_extension': "扩展 ID 格式不对。请从浏览器的扩展管理页复制 VirusWise 的 32 位 ID。",
+                'unsupported': "此处只能检查 Windows 上的本机助手。",
+            }
+            self._extension_status.configure(text=t(messages.get(code, "未能确认助手设置，请检查后重试。")))
+            self._extension_test_btn.configure(state="normal")
+
+        def worker(operation, completed, *, write=False):
+            replies = queue.Queue(maxsize=1)
+            self._extension_test_btn.configure(state="disabled")
+            self._extension_status.configure(text=t("正在配置本机助手…" if write else "正在检查本机助手设置…"))
+            deadline = time.monotonic() + 4
+
+            def run():
+                try:
+                    code = operation()
+                except Exception:
+                    code = 'unavailable'
+                replies.put_nowait(code)
+
+            def poll():
+                if self._closing:
+                    return
+                try:
+                    code = replies.get_nowait()
+                except queue.Empty:
+                    # Never enable the button while a confirmed write is still in progress.
+                    if not write and time.monotonic() >= deadline:
+                        finish('unavailable')
+                    else:
+                        self.after(100, poll)
+                else:
+                    completed(code)
+
+            try:
+                threading.Thread(target=run, daemon=True, name="VirusWise browser assistant setup").start()
+            except RuntimeError:
+                finish('unavailable')
+                return
+            self.after(100, poll)
+
+        worker(lambda: inspect_registration(browser), setup_if_missing)
+
 
     def _manage_boot_baseline(self, revoke):
         import ctypes
