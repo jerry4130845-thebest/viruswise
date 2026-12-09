@@ -24,7 +24,7 @@ body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 
 .vw-top { background: #f9fbff; color: var(--vw-ink); border-bottom: 1px solid var(--vw-border); }
 .vw-logo { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 14px; background: var(--vw-picked); color: #174377; }
 .vw-shell { display: flex; align-items: flex-start; width: 100%; min-height: calc(100vh - 65px); }
-.vw-nav { position: sticky; top: 80px; flex: 0 0 164px; padding: 18px 10px; gap: 6px; }
+.vw-nav { position: sticky; top: 80px; flex: 0 0 164px; min-height: calc(100vh - 80px); padding: 18px 10px; gap: 6px; }
 .vw-nav-btn { width: 100%; justify-content: flex-start; color: var(--vw-muted); text-align: left; }
 .vw-nav-btn .q-btn__content { justify-content: flex-start; }
 .vw-nav-active { background: var(--vw-picked); color: #143e74; font-weight: 650; }

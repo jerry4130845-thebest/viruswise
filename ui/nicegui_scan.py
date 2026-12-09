@@ -11,9 +11,9 @@ from uuid import uuid4
 from nicegui import app, ui
 from webview import FileDialog
 
-from core.clamav_deploy import discover_clamav
+from core.clamav_deploy import discover_clamav, validate_clamav
 from core.scanning import scan_path
-from utils.config import clamav_paths, load_config
+from utils.config import clamav_paths, load_config, save_clamav_paths
 from utils.logging import main_log
 
 
@@ -60,6 +60,25 @@ class _ScanTask:
             updates = self.installation, self.progress, self.consent
             self.installation = self.progress = self.consent = None
             return updates
+
+
+def _save_validated_paths(engine_dir, database_dir, cancel):
+    """Validate exactly the picked pair, then commit only against the saved snapshot."""
+    try:
+        saved = clamav_paths(load_config(strict=True))
+        result = validate_clamav(engine_dir, database_dir, cancel_event=cancel)
+        if cancel.is_set():
+            raise InterruptedError
+        if result['status'] != 'ready':
+            return result
+        if not save_clamav_paths(result['engine_dir'], result['database_dir'], custom=True,
+                                 expected=saved, cancel_event=cancel):
+            return dict(status='conflict', message='另一窗口修改了 ClamAV 位置，本次未保存，请重试。')
+        return result
+    except InterruptedError:
+        return dict(status='cancelled', message='已取消验证 ClamAV 位置。')
+    except Exception as exc:
+        return dict(status='failed', message=f'未能验证或保存 ClamAV 位置：{exc}')
 
 
 def _run_scan(task):
@@ -149,6 +168,7 @@ class ScanPage:
         self._workspace_available = workspace_available
         self._task = None
         self._worker = None
+        self._setup_worker = self._setup_cancel = None
         self._closing = self._picking = False
         self._archive_dialog = self._archive_request = None
         self._paths = []
@@ -162,6 +182,9 @@ class ScanPage:
                 else:
                     engine_status = f'ClamAV 手动扫描已禁用：{self._restricted_reason} 请重启并授予管理员权限。'
                 self._engine = ui.label(engine_status).classes('vw-muted break-all')
+                self._custom_paths = ui.button('设置引擎与病毒库位置', icon='settings',
+                                               on_click=self._configure_paths).props('outline')
+                self._custom_paths.set_visibility(self._restricted_reason is None)
                 self._mode = ui.select(_MODES, value='file', label='扫描范围',
                                        on_change=self._mode_changed).classes('w-48')
                 with ui.row().classes('items-center'):
@@ -212,7 +235,8 @@ class ScanPage:
         self._render_targets()
 
     def _controls(self):
-        idle = not (self._closing or self._picking or self._task)
+        idle = not (self._closing or self._picking or self.busy)
+        self._custom_paths.set_enabled(self._can_start())
         mode = self._mode.value
         self._mode.set_enabled(idle)
         self._pick_file.set_visibility(mode in ('file', 'custom'))
@@ -284,16 +308,59 @@ class ScanPage:
             if not self._closing:
                 self._render_targets()
 
+    async def _configure_paths(self):
+        if not self._can_start():
+            return
+        window = app.native.main_window
+        if window is None:
+            ui.notify('请在 VirusWise 桌面窗口里选择本机路径。', type='warning')
+            return
+        self._picking = True
+        self._controls()
+        try:
+            ui.notify('请选择包含 clamscan.exe 的引擎文件夹。')
+            engine = await window.create_file_dialog(FileDialog.FOLDER, allow_multiple=False)
+            if not engine or self._closing or not self._workspace_available():
+                return
+            ui.notify('请选择包含 ClamAV 病毒库的文件夹。')
+            database = await window.create_file_dialog(FileDialog.FOLDER, allow_multiple=False)
+            if not database or self._closing or not self._workspace_available():
+                return
+            self._engine.set_text('正在离线验证引擎和病毒库…')
+            self._setup_cancel = cancel = threading.Event()
+            self._setup_worker = asyncio.create_task(asyncio.to_thread(
+                _save_validated_paths, engine[0], database[0], cancel))
+            result = await asyncio.shield(self._setup_worker)
+            if self._closing:
+                return
+            if result['status'] == 'ready':
+                self._engine.set_text(f"已保存 · 引擎：{result['engine_dir']} · 病毒库：{result['database_dir']}")
+            else:
+                self._engine.set_text(result.get('message') or '未能验证 ClamAV 安装。')
+        except asyncio.CancelledError:
+            if self._setup_cancel is not None:
+                self._setup_cancel.set()
+                await asyncio.shield(self._setup_worker)
+            raise
+        except Exception:
+            if not self._closing:
+                ui.notify('无法设置 ClamAV 位置，请重试。', type='negative')
+        finally:
+            self._setup_worker = self._setup_cancel = None
+            self._picking = False
+            if not self._closing:
+                self._controls()
+
     @property
     def busy(self):
-        return self._task is not None
+        return self._task is not None or self._setup_worker is not None
 
     def refresh_controls(self):
         self._controls()
 
     def _can_start(self):
         return (self._restricted_reason is None and self._workspace_available()
-                and not (self._closing or self._task or self._picking))
+                and not (self._closing or self.busy or self._picking))
 
     def _start_clicked(self):
         if not self._can_start():
@@ -430,6 +497,9 @@ class ScanPage:
         self._closing = True
         self._timer.deactivate()
         task, worker = self._task, self._worker
+        setup_worker, setup_cancel = self._setup_worker, self._setup_cancel
+        if setup_cancel is not None:
+            setup_cancel.set()
         if task is not None:
             task.cancel.set()
         self._close_archive()
@@ -437,3 +507,5 @@ class ScanPage:
             # Cancelling a to_thread awaitable does not stop the actual scanner.
             await asyncio.shield(worker)
             self._task = self._worker = None
+        if setup_worker is not None:
+            await asyncio.shield(setup_worker)

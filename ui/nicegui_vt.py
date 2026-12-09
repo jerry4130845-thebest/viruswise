@@ -3,10 +3,12 @@
 import asyncio
 import os
 import re
+import stat
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from uuid import uuid4
 
 from nicegui import app, ui
@@ -14,7 +16,8 @@ from webview import FileDialog
 
 from core.scanning import MAX_UPLOAD_SIZE, ScanError, scan_path
 from utils.config import load_config
-from utils.quarantine import quarantine
+from ui.nicegui_settings import auto_quarantine_enabled
+from utils.quarantine import _identity, quarantine
 from utils.whitelist import load_whitelist
 
 
@@ -48,6 +51,7 @@ class _ScanTask:
     target: str
     folder: bool
     allow_upload: bool
+    auto_identity: tuple | None = None
     id: str = field(default_factory=lambda: uuid4().hex)
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -138,13 +142,39 @@ def _run_scan(task, key, sensitive):
     return ('cancelled' if task.cancel.is_set() else status), rows
 
 
-def _run_isolation(candidates, stop):
+def _automatic_identity(target):
+    """Only direct files in ordinary local user-document locations qualify."""
+    try:
+        path = Path(target)
+        home = Path.home().resolve(strict=True)
+        allowed = (home / 'Desktop', home / 'Downloads', home / 'Documents')
+        if not path.is_absolute() or not any(base in path.parents for base in allowed):
+            return None
+        if path.resolve(strict=True) != path or path.suffix.lower() in ('.zip', '.7z', '.rar', '.tar', '.gz'):
+            return None
+        entry = path.lstat()
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+                or any(getattr(node.lstat(), 'st_file_attributes', 0) & 0x400
+                       for node in (path, *path.parents))):
+            return None
+        return _identity(entry)
+    except (OSError, ValueError):
+        return None
+
+
+def _run_isolation(candidates, stop, *, identities=None):
     dispositions = {}
     for item_id, (path, digest) in candidates.items():
         if stop.is_set():
             break
         try:
-            result = quarantine(path, expected_sha256=digest)
+            if identities is None:
+                result = quarantine(path, expected_sha256=digest)
+            elif _automatic_identity(path) == identities[item_id]:
+                result = quarantine(path, expected_sha256=digest, expected_identity=identities[item_id])
+            else:
+                dispositions[item_id] = 'changed'
+                continue
             status = result.get('status')
             if status == 'failed' and result.get('error', '').startswith('Source SHA-256 no longer matches'):
                 status = 'changed'
@@ -334,7 +364,8 @@ class VirusTotalPage:
             self.refresh_key_status()
             ui.notify('请先在设置中配置 API 密钥。', type='warning')
             return
-        self._task = task = _ScanTask(*target, allow_upload=allow_upload)
+        identity = _automatic_identity(target[0]) if auto_quarantine_enabled(config) and not target[1] else None
+        self._task = task = _ScanTask(*target, allow_upload=allow_upload, auto_identity=identity)
         self._worker = asyncio.create_task(asyncio.to_thread(_run_scan, task, key, sensitive))
         self._results.clear()
         self._dispositions.clear()
@@ -373,6 +404,15 @@ class VirusTotalPage:
         if task is not None:
             status, rows = worker.result()
             self._finish_scan(task.id, status, rows)
+            if status == 'completed' and not task.cancel.is_set() and task.auto_identity is not None:
+                matches = {i: row.candidate for i, row in self._results.items()
+                           if self._eligible(i) and row.candidate[0] == task.target}
+                if matches and self._auto_still_enabled():
+                    identities = dict.fromkeys(matches, task.auto_identity)
+                    self._worker = asyncio.create_task(asyncio.to_thread(
+                        _run_isolation, matches, self._stop_isolation, identities=identities))
+                    self._isolation_status.set_text('正在复核扫描时的文件并自动隔离…')
+                    self._timer.activate()
         else:
             dispositions = worker.result()
             self._dispositions.update(dispositions)
@@ -381,6 +421,13 @@ class VirusTotalPage:
                 for status, count in Counter(dispositions.values()).items()))
             self._render_results()
         self._controls()
+
+    @staticmethod
+    def _auto_still_enabled():
+        try:
+            return auto_quarantine_enabled(load_config(strict=True))
+        except Exception:
+            return False
 
     def _finish_scan(self, task_id, status, rows):
         self._results = {f'{task_id}-{index}': row for index, row in enumerate(rows)}

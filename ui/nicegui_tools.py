@@ -8,8 +8,7 @@ from threading import Event
 from nicegui import ui
 
 from core import disk_health, temp_cleanup
-from utils import update_checker
-from versions import CURRENT_VERSION
+from ui import nicegui_legacy_tools
 
 
 _WINDOWS = sys.platform == 'win32'
@@ -56,21 +55,22 @@ class ToolsPage:
         self._page = 0
         self._disk_stop = None
         self._disk_busy = False
-        self._update_busy = False
+        self._tool_cancel = None
+        self._tool_dialog = None
         self._panels = {}
 
         with ui.card().classes('vw-card gap-3'):
             ui.label('工具与维护').classes('vw-title')
-            ui.label('清理临时文件、查看硬盘状态和检查版本。').classes('vw-muted')
+            ui.label('打开常用 Windows 工具、清理临时文件并查看硬盘状态。').classes('vw-muted')
             with ui.row().classes('w-full items-center gap-2 flex-wrap'):
                 self._nav = {}
                 for section, label, icon in (
                     ('overview', '小工具', 'build'), ('cleanup', '垃圾清理', 'cleaning_services'),
-                    ('disk', '硬盘健康', 'storage'), ('about', '关于与更新', 'info'),
+                    ('disk', '硬盘健康', 'storage'),
                 ):
                     self._nav[section] = _button(label, icon, lambda section=section: self._show(section), flat=True)
         for name, render in (('overview', self._render_overview), ('cleanup', self._render_cleanup),
-                             ('disk', self._render_disk), ('about', self._render_about)):
+                             ('disk', self._render_disk)):
             with ui.card().classes('vw-card gap-3') as self._panels[name]:
                 render()
         self._show('overview')
@@ -78,14 +78,83 @@ class ToolsPage:
 
     def _render_overview(self):
         ui.label('小工具').classes('text-lg font-semibold')
-        for label, reason in (
-            ('创建桌面快捷方式', '尚未接入新版，不会创建快捷方式。'),
-            ('打开隔离区文件夹', '尚未接入新版，请使用旧版工具。'),
-            ('管理自启动（Autoruns）', '尚未接入新版，不会下载或运行第三方程序。'),
+        if not _WINDOWS:
+            _status('这些小工具仅支持 Windows。')
+        elif self._restricted_reason is not None:
+            _status(f'当前为受限模式，不能运行这些小工具。{self._restricted_reason}')
+        self._tool_buttons = []
+        for label, icon, reason, callback in (
+            ('创建桌面快捷方式', 'add_to_desktop', '创建旧版桌面启动脚本；不会覆盖已有文件。',
+             lambda: self._start_tool(nicegui_legacy_tools.create_shortcut, '未能创建桌面启动脚本。')),
+            ('打开隔离区文件夹', 'folder_open', '只打开已存在的旧版隔离目录。',
+             lambda: self._start_tool(nicegui_legacy_tools.open_quarantine, '未能安全打开旧版隔离目录。')),
+            ('管理自启动（Autoruns）', 'rule', 'Microsoft Sysinternals 工具；如未缓存，将从微软下载，验证签名后才启动。',
+             self._confirm_autoruns),
         ):
             with ui.row().classes('w-full items-center gap-x-4 gap-y-1 flex-wrap'):
-                ui.label(label).classes('font-medium')
+                button = _button(label, icon, callback)
+                button.set_enabled(_WINDOWS and self._restricted_reason is None)
+                self._tool_buttons.append(button)
                 ui.label(reason).classes('vw-muted text-sm')
+        self._tool_status = _status('尚未运行。')
+
+    def _can_start_tool(self):
+        return (_WINDOWS and self._restricted_reason is None and self._in_section('overview')
+                and self._tool_cancel is None and self._tool_dialog is None)
+
+    def _close_tool_dialog(self):
+        dialog, self._tool_dialog = self._tool_dialog, None
+        if dialog is not None:
+            dialog.close()
+            dialog.delete()
+
+    def _confirm_autoruns(self):
+        if not self._can_start_tool():
+            return
+
+        def accept():
+            if self._tool_dialog is dialog:
+                self._close_tool_dialog()
+                self._start_tool(nicegui_legacy_tools.launch_autoruns, '无法核实或启动 Autoruns。请检查网络和系统权限。')
+
+        def cancel():
+            if self._tool_dialog is dialog:
+                self._close_tool_dialog()
+
+        with self._panels['overview']:
+            with ui.dialog().props('persistent') as dialog, ui.card().classes('vw-card gap-3'):
+                ui.label('启动 Microsoft Autoruns？').classes('text-lg font-semibold')
+                ui.label('将验证受保护缓存中的 Microsoft Sysinternals Autoruns；没有缓存时从微软下载。'
+                         '核实后以当前权限启动。VirusWise 不会替你更改自启动设置。').classes('break-words')
+                with ui.row().classes('justify-end w-full gap-2'):
+                    _button('取消', 'close', cancel, flat=True).props('autofocus')
+                    _button('继续', 'play_arrow', accept)
+        self._tool_dialog = dialog
+        dialog.open()
+
+    def _start_tool(self, work, fallback):
+        if not self._can_start_tool():
+            return
+        cancel = self._tool_cancel = Event()
+        for button in self._tool_buttons:
+            button.disable()
+        self._tool_status.set_text('正在处理…')
+        self._start_task(self._run_tool(work, fallback, cancel))
+
+    async def _run_tool(self, work, fallback, cancel):
+        try:
+            text = await asyncio.to_thread(work, cancel)
+        except nicegui_legacy_tools.ToolError as exc:
+            text = str(exc)
+        except Exception:
+            text = fallback
+        finally:
+            self._tool_cancel = None
+            if not self._closed:
+                for button in self._tool_buttons:
+                    button.set_enabled(_WINDOWS and self._restricted_reason is None)
+        if not self._closed:
+            self._tool_status.set_text(text)
 
     def _show(self, section):
         if not self._active or self._closed:
@@ -103,7 +172,11 @@ class ToolsPage:
         return not self._closed and self._active and self._section == section
 
     def _leave_section(self):
-        if self._section == 'disk':
+        if self._section == 'overview':
+            self._close_tool_dialog()
+            if self._tool_cancel is not None:
+                self._tool_cancel.set()
+        elif self._section == 'disk':
             self._stop_disk()
         elif self._section == 'cleanup':
             self._close_confirmation()
@@ -123,8 +196,7 @@ class ToolsPage:
             self._leave_section()
 
     def _disconnect(self):
-        if not self._closed:
-            self._leave_section()
+        self.set_active(False)
 
     def _start_task(self, work):
         task = asyncio.create_task(work)
@@ -342,56 +414,15 @@ class ToolsPage:
             except TimeoutError:
                 pass
 
-    def _render_about(self):
-        ui.label('关于 VirusWise').classes('text-lg font-semibold')
-        ui.label(f'当前版本：{CURRENT_VERSION}')
-        with ui.row().classes('items-center gap-4 flex-wrap'):
-            ui.link('GitHub 项目主页', f'https://github.com/{update_checker.REPOSITORY}', new_tab=True)
-            ui.link('B 站空间', 'https://space.bilibili.com/435616692', new_tab=True)
-        ui.separator()
-        ui.label('检查更新').classes('text-base font-semibold')
-        ui.label('仅在点击后向 GitHub 查询正式版本，不写入更新检查设置。'
-                 '自动检查、更新包下载及安装尚未接入新版。').classes('vw-muted text-sm')
-        self._update_button = _button('检查更新', 'update', self._start_update)
-        self._update_status = _status('尚未检查。')
-        self._release_link = ui.link('查看 GitHub 发布页', update_checker.RELEASES_URL, new_tab=True)
-
-    def _start_update(self):
-        if not self._in_section('about') or self._update_busy:
-            return
-        self._update_busy = True
-        self._update_button.disable()
-        self._update_status.set_text('正在检查…')
-        self._start_task(self._check_update())
-
-    async def _check_update(self):
-        try:
-            if self._closed:
-                return
-            # The public legacy wrapper persists last_update_check_at. Reuse only
-            # its release lookup/validation, never the settings or installer path.
-            result = await asyncio.to_thread(update_checker._fetch_latest_release)
-            if result.status == 'available':
-                text = f'发现新版本 {result.latest_version}。请在 GitHub 发布页查看详情。'
-            elif result.status == 'up_to_date':
-                text = '当前版本无需更新。'
-            else:
-                text = result.message or '无法判断是否有更新。'
-        except Exception:
-            text = '检查更新失败。请检查网络，或前往 GitHub 发布页查看。'
-        finally:
-            self._update_busy = False
-            if not self._closed:
-                self._update_button.enable()
-        if not self._closed:
-            self._update_status.set_text(text)
-
     async def shutdown(self) -> None:
         """Prevent new work, request cooperative cancellation and drain workers."""
         if not self._closed:
             self._closed = True
             self._active = False
             self._close_confirmation()
+            self._close_tool_dialog()
+            if self._tool_cancel is not None:
+                self._tool_cancel.set()
             self._preview = None
             if self._cleanup_cancel is not None:
                 self._cleanup_cancel.set()

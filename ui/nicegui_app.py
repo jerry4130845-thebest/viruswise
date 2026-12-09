@@ -5,6 +5,7 @@ from queue import Empty, SimpleQueue
 
 from nicegui import app, ui
 
+from ui.nicegui_about import AboutPanel
 from ui.nicegui_defense import DefensePage
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
@@ -25,6 +26,8 @@ class Desktop:
         self._inbox_session = inbox_session
         self._downloads = None
         self._defense = None
+        self._whitelist = None
+        self._about = None
         self._tools = None
         self._download_alert = DownloadAlert()
         self._queue = SimpleQueue()
@@ -61,7 +64,7 @@ class Desktop:
         if self._downloads is None and self._inbox_session is not None:
             await asyncio.to_thread(self._inbox_session.close)
         await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt, self._downloads,
-                                                            self._defense, self._tools)
+                                                            self._defense, self._whitelist, self._tools, self._about)
                                if page is not None))
 
     def render(self):
@@ -83,10 +86,14 @@ class Desktop:
                            ('home', '首页', 'home'),
                            ('scan', '病毒扫描', 'travel_explore'),
                            ('downloads', '下载扫描', 'file_download'),
-                           ('defense', '主动防御', 'security'),
+                           ('whitelist', '白名单', 'verified_user'),
                            ('tools', '工具与维护', 'build'),
                            ('settings', '设置', 'settings'),
                        )}
+                ui.space()
+                with ui.button('关于', icon='info', on_click=lambda: navigate('about')) as nav['about']:
+                    update_badge = ui.badge('', color='red').props('floating rounded').classes('min-w-2 min-h-2')
+                    update_badge.set_visibility(False)
                 for button in nav.values():
                     button.props('flat rounded no-caps').classes('vw-nav-btn')
             with ui.column().classes('vw-workspace'):
@@ -108,8 +115,8 @@ class Desktop:
                 with ui.column().classes('w-full gap-4') as downloads:
                     self._downloads = DownloadPage(session=self._inbox_session,
                                                    on_threat=self._download_alert.show)
-                with ui.column().classes('w-full gap-4') as defense:
-                    self._defense = DefensePage(restricted_reason=self._restricted_reason)
+                with ui.column().classes('w-full gap-4') as whitelist:
+                    self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
                 with ui.column().classes('w-full gap-4') as tools:
                     self._tools = ToolsPage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as settings:
@@ -117,7 +124,10 @@ class Desktop:
                     settings_page = SettingsPage(open_scan=lambda: navigate('scan', 'vt'),
                                                  on_saved=self._vt.refresh_key_status,
                                                  on_popup_preview=popup_preview.show,
-                                                 open_defense=lambda: navigate('defense'))
+                                                 restricted_reason=self._restricted_reason)
+                    self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings')
+                with ui.column().classes('w-full gap-4') as about:
+                    self._about = AboutPanel(on_update=update_badge.set_visibility)
 
         def show_engine(name):
             clamav_view.set_visibility(name == 'clamav')
@@ -129,12 +139,14 @@ class Desktop:
 
         def navigate(name, target_engine=None):
             for page_name, page in (('home', home), ('scan', scan), ('downloads', downloads),
-                                    ('defense', defense), ('tools', tools), ('settings', settings)):
+                                    ('whitelist', whitelist), ('tools', tools), ('settings', settings), ('about', about)):
                 active = page_name == name
                 page.set_visibility(active)
                 nav[page_name].classes(add='vw-nav-active' if active else None,
                                        remove=None if active else 'vw-nav-active')
             self._tools.set_active(name == 'tools')
+            if name != 'settings':
+                settings_page.dismiss_consent()
             if name == 'scan':
                 if target_engine is not None and engine.value != target_engine:
                     engine.set_value(target_engine)
@@ -159,6 +171,7 @@ class Desktop:
         self._client = ui.context.client
         show_engine('clamav')
         navigate('home')
+        self._about.start_background()
         if self._restricted_reason is not None:
             ui.timer(0.2, self._show_restricted_notice, once=True)
 
@@ -170,13 +183,13 @@ class Desktop:
         with ui.card().classes('vw-card vw-hero gap-3'):
             ui.label('本机安全工作台').classes('vw-kicker')
             ui.label('扫描这台电脑').classes('vw-title')
-            ui.label('用 ClamAV 检查本机文件。结果留在本机，命中只报告，不自动处理。').classes('vw-muted text-base')
+            ui.label('用 ClamAV 离线检查本机文件，结果留在本机。').classes('vw-muted text-base')
             ui.button('打开病毒扫描', icon='arrow_forward', on_click=open_scan).props('rounded unelevated no-caps').classes('mt-2 px-4')
         with ui.element('div').classes('vw-pills'):
             for icon, label, detail in (
                 ('computer', '仅在本机', '独立桌面窗口'),
                 ('shield', 'ClamAV', '离线扫描引擎'),
-                ('visibility', '只报告', '不自动隔离或删除'),
+                ('visibility', '默认只报告', '自动隔离需在设置中确认开启'),
             ):
                 with ui.column().classes('vw-pill gap-1'):
                     with ui.row().classes('items-center gap-2'):
