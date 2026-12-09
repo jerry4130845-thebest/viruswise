@@ -1,37 +1,39 @@
-# 文件作用：logging：属于工具模块，提供本文件相关的功能。
-import sys
+"""Publish log and progress events without depending on a GUI."""
 from datetime import datetime
 
-# 说明：下面名为 main log 的函数负责实现本模块中的一项具体功能。
+_event_sink = None
+
+
+def set_event_sink(sink):
+    """Register a thread-safe callable receiving (kind, payload) events."""
+    global _event_sink
+    _event_sink = sink
+
+
+def clear_event_sink(sink):
+    """Detach the current consumer, without clearing a different one."""
+    global _event_sink
+    if _event_sink is sink:
+        _event_sink = None
+
+
+def _emit(kind, payload):
+    sink = _event_sink
+    if sink is not None:
+        sink((kind, payload))
+
+
+def _timestamped(msg):
+    return f"[{datetime.now():%H:%M:%S}] {msg}"
+
+
 def main_log(msg):
-    if hasattr(sys, 'app') and sys.app:
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        formatted = f"[{timestamp}] {msg}"
-        try:
-            sys.app.after(0, lambda: sys.app.main_log_box.insert("end", formatted + "\n"))
-        except RuntimeError:
-            pass
+    _emit("main_log", _timestamped(msg))
 
-# 说明：下面名为 scan log 的函数负责实现本模块中的一项具体功能。
+
 def scan_log(msg):
-    if hasattr(sys, 'app') and sys.app:
-        if msg.startswith("=") or msg.startswith("-"):
-            try:
-                sys.app.after(0, lambda: sys.app.scan_log_box.insert("end", msg + "\n"))
-            except RuntimeError:
-                pass
-        else:
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            formatted = f"[{timestamp}] {msg}"
-            try:
-                sys.app.after(0, lambda: sys.app.scan_log_box.insert("end", formatted + "\n"))
-            except RuntimeError:
-                pass
+    _emit("scan_log", msg if msg.startswith(("=", "-")) else _timestamped(msg))
 
-# 说明：下面名为 update progress 的函数负责实现本模块中的一项具体功能。
+
 def update_progress(value, text):
-    if hasattr(sys, 'app') and sys.app:
-        try:
-            sys.app.after(0, lambda: sys.app._set_progress(value, text))
-        except RuntimeError:
-            pass
+    _emit("progress", (value, text))

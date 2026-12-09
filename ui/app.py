@@ -27,7 +27,7 @@ from utils.quarantine import quarantine
 from utils.risk import get_risk_level, SYSTEM_PROCESSES
 from utils.signature import check_digital_signature
 from utils.fake_log import is_fake_log
-from utils.logging import main_log, scan_log, update_progress
+from utils.logging import clear_event_sink, main_log, set_event_sink
 from core.notifier import notifier
 from core.scoring import ProcessAnalyzer, ProcessScoreTracker
 from core.active_defense import ActiveDefense, GuiWhitelistError
@@ -48,7 +48,7 @@ _DOWNLOAD_ROW_LIMIT = 50
 _DOWNLOAD_POLL_MS = 200
 _DOWNLOAD_STATES = {
     "connecting": ("正在连接…", "Connecting…"),
-    "unbound": ("尚未绑定浏览器助手。请在设置中测试连接。", "Browser assistant not bound. Test the connection in Settings."),
+    "unbound": ("尚未绑定浏览器助手。请点本页的「测试连接」。", "Browser assistant not bound. Use Test Connection on this page."),
     "receiving": ("正在接收浏览器下载任务。", "Receiving browser download tasks."),
     "unavailable": ("下载扫描暂不可用。", "Download scanning is unavailable."),
 }
@@ -222,7 +222,11 @@ class VirusWiseApp(ctk.CTk):
         self.alert_cooldown = {}
         self._rick_cleanup_done = False
         self._rick_popups = []
+        self._log_events = queue.SimpleQueue()
+        self._log_sink = self._log_events.put
         self._build_ui()
+        set_event_sink(self._log_sink)
+        self._log_timer = self.after(50, self._drain_log_events)
         self._start_timers()
         self._start_clamav_setup("discover")
         self._update_timer = self.after(1500, self._auto_check_updates)
@@ -232,6 +236,22 @@ class VirusWiseApp(ctk.CTk):
 
         if self.config['ad_enabled']:
             self._ad_start_timer = self.after(1000, self._delayed_start_active_defense)
+
+    def _drain_log_events(self):
+        if self._closing:
+            return
+        for _ in range(100):
+            try:
+                kind, payload = self._log_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "main_log":
+                self.main_log_box.insert("end", payload + "\n")
+            elif kind == "scan_log":
+                self.scan_log_box.insert("end", payload + "\n")
+            elif kind == "progress":
+                self._set_progress(*payload)
+        self._log_timer = self.after(50, self._drain_log_events)
 
     # 说明：下面名为 build ui 的函数负责实现本模块中的一项具体功能。
     def _build_ui(self):
@@ -720,6 +740,19 @@ class VirusWiseApp(ctk.CTk):
                      font=("Arial", 16, "bold")).pack(anchor="w", padx=12, pady=(12, 4))
         self._inbox_state_label = ctk.CTkLabel(frame, text=text(*_DOWNLOAD_STATES[self._inbox_state]))
         self._inbox_state_label.pack(anchor="w", padx=12, pady=(0, 6))
+        extension_frame = ctk.CTkFrame(frame)
+        extension_frame.pack(fill="x", padx=10, pady=5)
+        ctk.CTkLabel(extension_frame, text=t("浏览器扩展"), font=("Arial", 13, "bold")).pack(anchor="w", padx=8)
+        extension_buttons = ctk.CTkFrame(extension_frame, fg_color="transparent")
+        extension_buttons.pack(fill="x", padx=8, pady=4)
+        ctk.CTkButton(extension_buttons, text=t("一键下载"), width=100, command=self._open_browser_extension_release).pack(side="left", padx=3)
+        ctk.CTkButton(extension_buttons, text=t("使用说明"), width=100, command=self._show_browser_extension_help).pack(side="left", padx=3)
+        self._extension_test_btn = ctk.CTkButton(extension_buttons, text=t("测试连接"), width=100, command=self._test_browser_extension)
+        self._extension_test_btn.pack(side="left", padx=3)
+        self._extension_unbind_btn = ctk.CTkButton(extension_buttons, text=t("解除绑定助手"), width=100, command=self._unbind_browser_extension)
+        self._extension_unbind_btn.pack(side="left", padx=3)
+        self._extension_status = ctk.CTkLabel(extension_frame, text="", wraplength=540, justify="left")
+        self._extension_status.pack(anchor="w", padx=8, pady=(0, 5))
         container, self._inbox_table = self._tool_table(
             frame, ("name", "status"), (text("文件名", "File name"), text("扫描状态", "Scan status")), (380, 245))
         self._inbox_table.configure(selectmode="browse")
@@ -926,20 +959,6 @@ class VirusWiseApp(ctk.CTk):
         self.api_show_hide_btn.pack(side="left", padx=5)
         ctk.CTkButton(api_frame, text=t("保存API"), width=96, command=self.save_api_key).pack(side="left", padx=5)
 
-        extension_frame = ctk.CTkFrame(frame)
-        extension_frame.pack(fill="x", padx=10, pady=5)
-        ctk.CTkLabel(extension_frame, text=t("浏览器扩展"), font=("Arial", 13, "bold")).pack(anchor="w", padx=8)
-        extension_buttons = ctk.CTkFrame(extension_frame, fg_color="transparent")
-        extension_buttons.pack(fill="x", padx=8, pady=4)
-        ctk.CTkButton(extension_buttons, text=t("一键下载"), command=self._open_browser_extension_release).pack(side="left", padx=3)
-        ctk.CTkButton(extension_buttons, text=t("使用说明"), command=self._show_browser_extension_help).pack(side="left", padx=3)
-        self._extension_test_btn = ctk.CTkButton(extension_buttons, text=t("测试连接"), command=self._test_browser_extension)
-        self._extension_test_btn.pack(side="left", padx=3)
-        self._extension_unbind_btn = ctk.CTkButton(extension_buttons, text=t("解除绑定助手"), command=self._unbind_browser_extension)
-        self._extension_unbind_btn.pack(side="left", padx=3)
-        self._extension_status = ctk.CTkLabel(extension_frame, text="", wraplength=540, justify="left")
-        self._extension_status.pack(anchor="w", padx=8, pady=(0, 5))
-
         ad_frame = ctk.CTkFrame(frame)
         ad_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(ad_frame, text=t("主动防御设置"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
@@ -1082,7 +1101,7 @@ class VirusWiseApp(ctk.CTk):
             "1. 点「一键下载」，在 GitHub 的 Assets 下载扩展 ZIP 并解压。\n"
             "2. 到实际用来下载的浏览器加载扩展：ego lite 或 Chrome 打开 chrome://extensions/，"
             "Edge 打开 edge://extensions/。开启开发者模式，加载包含 manifest.json 的解压目录。\n"
-            "3. 在桌面设置点「测试连接」，选择浏览器。如果缺助手，确认自动配置。请使用同一份新版扩展包。\n"
+            "3. 在 VirusWise 的「下载扫描」页点「测试连接」，选择浏览器。如果缺助手，确认自动配置。请使用同一份新版扩展包。\n"
             "4. 助手配好后，在扩展面板开启「下载完成后提交扫描任务」，再点「测试本机连接」。"
             "5. 请保持 VirusWise 主窗口运行（可以最小化）。在左侧「下载扫描」查看连接状态和结果。"
             "扩展里的「已提交」不代表已扫描。"), parent=self)
@@ -3507,6 +3526,8 @@ class VirusWiseApp(ctk.CTk):
                 self.ad_restarting = False
             except queue.Empty:
                 pass
+        clear_event_sink(self._log_sink)
+        self.after_cancel(self._log_timer)
         self._close_download_inbox()
         self._stop_disk_health()
         self._stop_folder_prescan()

@@ -1,0 +1,40 @@
+"""Local Material 3-inspired design tokens for the NiceGUI desktop UI."""
+from nicegui import ui
+
+
+_CSS = """
+:root {
+  color-scheme: light;
+  --vw-ink: #192337; --vw-muted: #4e5c72; --vw-border: #dbe3f0;
+  --vw-bg: #f1f5fc; --vw-primary: #24569e; --vw-picked: #d9e8ff;
+}
+body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif; }
+.nicegui-content { padding: 0; gap: 0; }
+.vw-top { background: #f9fbff; color: var(--vw-ink); border-bottom: 1px solid var(--vw-border); }
+.vw-logo { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 14px; background: var(--vw-picked); color: #174377; }
+.vw-shell { display: flex; align-items: flex-start; width: 100%; min-height: calc(100vh - 65px); }
+.vw-nav { position: sticky; top: 80px; flex: 0 0 164px; padding: 18px 10px; gap: 6px; }
+.vw-nav-btn { width: 100%; justify-content: flex-start; color: var(--vw-muted); text-align: left; }
+.vw-nav-btn .q-btn__content { justify-content: flex-start; }
+.vw-nav-active { background: var(--vw-picked); color: #143e74; font-weight: 650; }
+.vw-workspace { flex: 1; min-width: 0; max-width: 1360px; width: 100%; margin: 0 auto; padding: 24px clamp(16px, 3vw, 42px) 40px; }
+.vw-card { width: 100%; border: 1px solid var(--vw-border); border-radius: 22px; background: #fbfdff; box-shadow: none; padding: 20px; }
+.vw-hero { background: linear-gradient(120deg, #dceafe, #edf4ff 70%); border-color: #cedff7; padding: clamp(22px, 4vw, 44px); }
+.vw-title { font-size: clamp(25px, 3.6vw, 40px); line-height: 1.22; letter-spacing: -.025em; font-weight: 700; }
+.vw-muted { color: var(--vw-muted); }
+.vw-kicker { font-size: 12px; font-weight: 700; letter-spacing: .14em; color: #244c82; }
+.vw-pills { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); width: 100%; gap: 12px; }
+.vw-pill { background: #fbfdff; border-radius: 18px; border: 1px solid var(--vw-border); min-width: 0; padding: 14px; }
+.vw-log { border-radius: 12px; background: #eef3fb; color: #26374e; padding: 8px 12px; }
+.vw-log .q-scrollarea__content { width: 100%; overflow-wrap: anywhere; }
+@media (max-width: 800px) {
+  .vw-nav { flex-basis: 120px; }
+  .vw-workspace { padding-inline: 14px; }
+}
+"""
+
+
+def apply_theme():
+    ui.colors(primary='#24569e', secondary='#4c61a0', accent='#315e97',
+              positive='#237252', negative='#b3261e', info='#28638b', warning='#a95900')
+    ui.add_css(_CSS)

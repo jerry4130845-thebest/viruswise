@@ -1,0 +1,171 @@
+"""VirusWise desktop home, scan workspace, and settings."""
+import asyncio
+from collections import deque
+from queue import Empty, SimpleQueue
+
+from nicegui import app, ui
+
+from ui.nicegui_scan import ScanPage
+from ui.nicegui_settings import SettingsPage
+from ui.nicegui_theme import apply_theme
+from ui.nicegui_vt import VirusTotalPage
+from utils.logging import clear_event_sink, main_log, set_event_sink
+from versions import CURRENT_VERSION
+
+
+class Desktop:
+    def __init__(self, *, restricted_reason: str | None = None):
+        # The entry point supplies None only after confirming elevation.
+        self._restricted_reason = restricted_reason
+        self._queue = SimpleQueue()
+        self._sink = self._queue.put
+        self._history = deque(maxlen=200)
+        self._scan = None
+        self._vt = None
+        self._client = None
+        self._stopping = False
+        set_event_sink(self._sink)
+        main_log('NiceGUI 桌面预览已启动。')
+        self._pump = app.timer(0.15, self._read_logs)
+        app.on_shutdown(self.shutdown)
+
+    def _read_logs(self):
+        for _ in range(100):
+            try:
+                kind, payload = self._queue.get_nowait()
+            except Empty:
+                return
+            if kind == 'main_log':
+                line = str(payload)
+                self._history.append(line)
+                if self._client is not None:
+                    self._log.push(line)
+
+    async def shutdown(self):
+        if self._stopping:
+            return
+        self._stopping = True
+        clear_event_sink(self._sink)
+        self._pump.deactivate()
+        await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt) if page is not None))
+
+    def render(self):
+        if self._client is not None:
+            ui.label('桌面窗口已经打开。请回到原窗口。').classes('m-6')
+            return
+        apply_theme()
+        with ui.header().classes('vw-top items-center h-16 px-5 gap-3'):
+            with ui.element('div').classes('vw-logo'):
+                ui.icon('security', size='22px')
+            ui.label('VirusWise').classes('text-lg font-bold')
+            ui.space()
+            ui.label(f'{CURRENT_VERSION} · 桌面预览').classes('vw-muted text-sm')
+        with ui.element('div').classes('vw-shell'):
+            with ui.column().classes('vw-nav'):
+                ui.label('工作台').classes('vw-kicker px-3 pb-2')
+                nav = {name: ui.button(label, icon=icon, on_click=lambda name=name: navigate(name))
+                       for name, label, icon in (
+                           ('home', '首页', 'home'),
+                           ('scan', '病毒扫描', 'travel_explore'),
+                           ('settings', '设置', 'settings'),
+                       )}
+                for button in nav.values():
+                    button.props('flat rounded no-caps').classes('vw-nav-btn')
+            with ui.column().classes('vw-workspace'):
+                with ui.column().classes('w-full gap-4') as home:
+                    self._render_home(lambda: navigate('scan'))
+                with ui.column().classes('w-full gap-4') as scan:
+                    with ui.row().classes('items-center gap-2'):
+                        ui.label('扫描引擎').classes('vw-muted text-sm font-medium')
+                        engine = ui.toggle({'clamav': 'ClamAV', 'vt': 'VirusTotal'}, value='clamav',
+                                           on_change=lambda event: show_engine(event.value))
+                        engine.props('no-caps rounded unelevated')
+                    with ui.column().classes('w-full gap-4') as clamav_view:
+                        self._scan = ScanPage(restricted_reason=self._restricted_reason,
+                                              workspace_available=lambda: self._vt is None or not self._vt.busy)
+                    with ui.column().classes('w-full gap-4') as vt_view:
+                        self._vt = VirusTotalPage(restricted_reason=self._restricted_reason,
+                                                  open_settings=lambda: navigate('settings'),
+                                                  workspace_available=lambda: not self._scan.busy)
+                with ui.column().classes('w-full gap-4') as settings:
+                    settings_page = SettingsPage(open_scan=lambda: navigate('scan', 'vt'),
+                                                 on_saved=self._vt.refresh_key_status)
+
+        def show_engine(name):
+            clamav_view.set_visibility(name == 'clamav')
+            vt_view.set_visibility(name == 'vt')
+            if name == 'vt':
+                self._vt.refresh_key_status()
+            else:
+                self._scan.refresh_controls()
+
+        def navigate(name, target_engine=None):
+            for page_name, page in (('home', home), ('scan', scan), ('settings', settings)):
+                active = page_name == name
+                page.set_visibility(active)
+                nav[page_name].classes(add='vw-nav-active' if active else None,
+                                       remove=None if active else 'vw-nav-active')
+            if name == 'scan':
+                if target_engine is not None and engine.value != target_engine:
+                    engine.set_value(target_engine)
+                else:
+                    show_engine(engine.value)
+            elif name == 'settings':
+                settings_page.refresh()
+
+        last_busy = (False, False)
+
+        def refresh_task_gate():
+            nonlocal last_busy
+            if self._stopping:
+                return
+            busy = self._scan.busy, self._vt.busy
+            if last_busy != busy:
+                last_busy = busy
+                self._scan.refresh_controls()
+                self._vt.refresh_controls()
+
+        ui.timer(0.15, refresh_task_gate)
+        self._client = ui.context.client
+        show_engine('clamav')
+        navigate('home')
+        if self._restricted_reason is not None:
+            ui.timer(0.2, self._show_restricted_notice, once=True)
+
+    def _show_restricted_notice(self):
+        ui.notify('未获得管理员授权，手动扫描与隔离功能已禁用。',
+                  type='warning', position='bottom-right', timeout=6500, close_button='关闭')
+
+    def _render_home(self, open_scan):
+        with ui.card().classes('vw-card vw-hero gap-3'):
+            ui.label('本机安全工作台').classes('vw-kicker')
+            ui.label('扫描这台电脑').classes('vw-title')
+            ui.label('用 ClamAV 检查本机文件。结果留在本机，命中只报告，不自动处理。').classes('vw-muted text-base')
+            ui.button('打开病毒扫描', icon='arrow_forward', on_click=open_scan).props('rounded unelevated no-caps').classes('mt-2 px-4')
+        with ui.element('div').classes('vw-pills'):
+            for icon, label, detail in (
+                ('computer', '仅在本机', '独立桌面窗口'),
+                ('shield', 'ClamAV', '离线扫描引擎'),
+                ('visibility', '只报告', '不自动隔离或删除'),
+            ):
+                with ui.column().classes('vw-pill gap-1'):
+                    with ui.row().classes('items-center gap-2'):
+                        ui.icon(icon, size='19px').classes('text-primary')
+                        ui.label(label).classes('font-semibold')
+                    ui.label(detail).classes('vw-muted text-sm')
+        with ui.card().classes('vw-card gap-2'):
+            with ui.row().classes('items-center gap-2'):
+                ui.icon('notes', size='21px').classes('text-primary')
+                ui.label('会话日志').classes('text-lg font-semibold')
+            ui.label('此窗口的操作记录。').classes('vw-muted text-sm')
+            self._log = ui.log(max_lines=200).classes('vw-log w-full h-40')
+            for line in self._history:
+                self._log.push(line)
+        if self._restricted_reason is not None:
+            with ui.card().classes('vw-card gap-2'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.icon('warning_amber', size='21px').classes('text-warning')
+                    ui.label('注意事项').classes('text-lg font-semibold')
+                ui.label(self._restricted_reason).classes('vw-muted break-words')
+                ui.label('当前以普通权限运行，手动扫描与隔离功能已禁用。'
+                         '如需扫描，请重启 VirusWise 并在 Windows 授权提示中允许管理员权限。').classes('vw-muted text-sm')

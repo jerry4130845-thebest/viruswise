@@ -1,0 +1,439 @@
+"""NiceGUI desktop page for the existing offline ClamAV scanner."""
+
+import asyncio
+import ntpath
+import threading
+import time
+from dataclasses import dataclass, field
+from functools import partial
+from uuid import uuid4
+
+from nicegui import app, ui
+from webview import FileDialog
+
+from core.clamav_deploy import discover_clamav
+from core.scanning import scan_path
+from utils.config import clamav_paths, load_config
+from utils.logging import main_log
+
+
+_MODES = {'file': '单文件', 'folder': '文件夹', 'custom': '自定义', 'full': '全盘'}
+_STAGES = {'preflight': '检查目标与压缩包', 'inventory': '整理扫描范围',
+           'loading': '加载 ClamAV 引擎与病毒库', 'scanning': '正在扫描'}
+_STATUSES = {'completed': '扫描完成', 'partial': '扫描不完整', 'failed': '扫描失败',
+             'cancelled': '已取消', 'timeout': '扫描超时', 'unavailable': 'ClamAV 不可用'}
+_REASONS = {
+    'not_fixed_volume': '不是本机固定盘', 'unsupported_volume_mount': '没有独立盘符',
+    'volume_enumeration_error': '无法枚举卷', 'engine_unreadable': '引擎无法读取',
+    'unfinished_batch': '批次未完成', 'not_accessible': '无法读取',
+    'target_unreadable': '无法读取目标', 'unsafe_path': '路径不受支持',
+    'unreadable_or_unsafe_entry': '无法读取或链接路径', 'encrypted': '加密内容',
+    'archive_limit': '归档超限', 'broken_content': '文件损坏',
+    'archive_declined': '未授权扫描压缩包', 'archive_setup_error': '无法创建解包临时目录',
+    'archive_authorization_error': '压缩包确认失败', 'archive_cleanup_error': '未能清理解包临时目录',
+    'file_size_limit': '超过 1 GiB', 'too_small_to_scan': '文件太小', 'directory_limit': '目录层级超限',
+    'target_changed': '扫描期间文件变化', 'incomplete_coverage': '该批扫描未完成',
+}
+
+
+@dataclass
+class _Consent:
+    deadline: float
+    answered: threading.Event = field(default_factory=threading.Event)
+    allowed: bool = False
+
+
+@dataclass
+class _ScanTask:
+    mode: str
+    target: str | tuple[str, ...] | None
+    id: str = field(default_factory=lambda: uuid4().hex)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    progress: dict | None = None
+    installation: dict | None = None
+    consent: _Consent | None = None
+
+    def take_updates(self):
+        # Keep only the latest progress per task; UI polls in batches.
+        with self.lock:
+            updates = self.installation, self.progress, self.consent
+            self.installation = self.progress = self.consent = None
+            return updates
+
+
+def _run_scan(task):
+    """Worker entry. Never touches NiceGUI or saves engine settings."""
+    try:
+        info = discover_clamav(clamav_paths(load_config(strict=True)), cancel_event=task.cancel)
+        with task.lock:
+            task.installation = info
+        if task.cancel.is_set() or info['status'] == 'cancelled':
+            return dict(status='cancelled', message='扫描已取消。')
+        if info['status'] != 'ready':
+            return dict(status='unavailable', message=info.get('message') or '未找到可用的 ClamAV。')
+
+        scope = task.mode if task.mode in ('full', 'custom') else None
+        timeout = 43200 if scope else 7200
+        deadline = time.monotonic() + timeout
+
+        def receive(event):
+            if event.get('type') == 'progress' and not task.cancel.is_set():
+                with task.lock:
+                    task.progress = event
+
+        def authorize_archives():
+            request = _Consent(deadline)
+            with task.lock:
+                task.consent = request
+            while not task.cancel.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if request.answered.wait(min(0.1, remaining)):
+                    return request.allowed and not task.cancel.is_set() and time.monotonic() < deadline
+            return False
+
+        outcome = scan_path(task.target, 'clamav', clamav_scope=scope,
+                            clamav_engine_dir=info['engine_dir'], clamav_database_dir=info['database_dir'],
+                            timeout=timeout, cancel_event=task.cancel, on_event=receive,
+                            authorize_archives=authorize_archives)
+        if task.cancel.is_set() and outcome['status'] != 'cancelled':
+            return dict(outcome, status='cancelled', message='已取消 · 保留已扫描结果')
+        return outcome
+    except Exception as exc:
+        if task.cancel.is_set():
+            return dict(status='cancelled', message='扫描已取消。')
+        return dict(status='failed', message=f'扫描失败：{exc}')
+
+
+def _counts(scanned, hits, skipped):
+    return f'已扫描 {scanned:,} 项 · 命中 {hits:,} · 跳过 {skipped:,}'
+
+
+def _format_details(outcome):
+    report = outcome.get('clamav') or {}
+    stats = report.get('statistics') or {}
+    lines = [outcome['message']]
+    if stats:
+        lines.append(_counts(stats.get('confirmed_files', 0), stats.get('hit_files', 0),
+                             stats.get('skipped_files', 0)))
+    if report.get('engine_version'):
+        lines.append(f"引擎版本：{report['engine_version']}")
+    if report.get('exit_code') is not None:
+        lines.append(f"引擎退出码：{report['exit_code']}")
+    for name, data in (report.get('database') or {}).items():
+        lines.append(f"{name} · 版本 {data.get('version', '—')} · {data.get('build_time', '—')}")
+    for name, data in (report.get('volumes') or {}).items():
+        lines.append(f"{name}  {_counts(data.get('scanned', 0), data.get('hits', 0), data.get('skipped', 0))}")
+    skips = report.get('skip_counts') or {}
+    if skips:
+        lines.append('\n跳过原因')
+        for reason, count in skips.items():
+            lines.append(f'{_REASONS.get(reason, reason)}：{count:,}')
+    issues = [reason for reason in (report.get('issues') or ()) if reason not in skips]
+    if issues:
+        lines.append('\n其他说明：' + '、'.join(_REASONS.get(reason, reason) for reason in issues))
+    if report.get('skip_examples'):
+        lines.append('\n跳过示例')
+        for item in report['skip_examples']:
+            lines.append(f"{_REASONS.get(item['reason'], item['reason'])}：{item['path']}")
+    return '\n'.join(lines)
+
+
+class ScanPage:
+    """Render into the caller's slot. Keep this instance while navigating."""
+
+    def __init__(self, *, restricted_reason: str | None = None, workspace_available=lambda: True):
+        self._restricted_reason = restricted_reason
+        self._workspace_available = workspace_available
+        self._task = None
+        self._worker = None
+        self._closing = self._picking = False
+        self._archive_dialog = self._archive_request = None
+        self._paths = []
+
+        with ui.column().classes('w-full gap-4 min-w-0') as self._root:
+            with ui.card().classes('vw-card w-full'):
+                ui.label('ClamAV 扫描').classes('vw-title')
+                ui.label('本机离线扫描，不上传文件。命中只报告，不删除或隔离。').classes('vw-muted')
+                if self._restricted_reason is None:
+                    engine_status = '开始扫描时检查现有 ClamAV 安装。'
+                else:
+                    engine_status = f'ClamAV 手动扫描已禁用：{self._restricted_reason} 请重启并授予管理员权限。'
+                self._engine = ui.label(engine_status).classes('vw-muted break-all')
+                self._mode = ui.select(_MODES, value='file', label='扫描范围',
+                                       on_change=self._mode_changed).classes('w-48')
+                with ui.row().classes('items-center'):
+                    self._pick_file = ui.button('选择文件', on_click=partial(self._pick, folder=False),
+                                                icon='description').props('outline')
+                    self._pick_folder = ui.button('选择文件夹', on_click=partial(self._pick, folder=True),
+                                                  icon='folder_open').props('outline')
+                    self._start = ui.button('开始扫描', on_click=self._start_clicked, icon='play_arrow')
+                self._targets = ui.column().classes('w-full gap-1 max-h-44 overflow-y-auto')
+
+            with ui.card().classes('vw-card w-full'):
+                with ui.row().classes('w-full items-center justify-between'):
+                    ui.label('扫描进度').classes('text-lg font-medium')
+                    self._cancel_button = ui.button('取消扫描', on_click=self._cancel).props('flat')
+                self._phase = ui.label('等待扫描')
+                self._bar = ui.linear_progress(value=0, show_value=False).classes('w-full')
+                self._progress_counts = ui.label('').classes('vw-muted')
+                self._current = ui.label('').classes('vw-muted break-all')
+
+            with ui.card().classes('vw-card w-full'):
+                with ui.row().classes('w-full items-center justify-between'):
+                    ui.label('扫描结果').classes('text-lg font-medium')
+                    self._details_button = ui.button('扫描详情', icon='info_outline').props('flat')
+                self._summary = ui.label('尚无扫描结果。').classes('break-all')
+                self._table = ui.table(columns=[
+                    dict(name='verdict', label='结论', field='verdict', align='left',
+                         classes='font-medium', headerClasses='whitespace-nowrap'),
+                    dict(name='path', label='路径或范围', field='path', align='left',
+                         style='white-space:normal; overflow-wrap:anywhere; min-width:12rem'),
+                    dict(name='detail', label='检测或说明', field='detail', align='left',
+                         style='white-space:normal; overflow-wrap:anywhere; min-width:8rem'),
+                ], rows=[], row_key='id', pagination=10).classes('w-full')
+                self._table.set_visibility(False)
+
+            with ui.dialog().props('persistent') as self._full_dialog, ui.card().classes('vw-card'):
+                ui.label('确认全盘扫描').classes('text-lg font-medium')
+                ui.label('扫描本机固定盘可能耗时较长，无法访问的项目将被跳过。是否开始？')
+                with ui.row().classes('w-full justify-end'):
+                    ui.button('返回', on_click=self._full_dialog.close).props('flat')
+                    ui.button('确认全盘扫描', on_click=self._confirm_full)
+            with ui.dialog() as self._details_dialog, ui.card().classes('vw-card w-full max-w-2xl'):
+                ui.label('ClamAV 扫描详情').classes('text-lg font-medium')
+                self._details = ui.label('').classes('w-full whitespace-pre-wrap break-all max-h-96 overflow-y-auto')
+                ui.button('关闭', on_click=self._details_dialog.close).props('flat')
+            self._details_button.on_click(self._details_dialog.open)
+            self._details_button.disable()
+            self._timer = ui.timer(0.15, self._drain, active=False)
+        self._render_targets()
+
+    def _controls(self):
+        idle = not (self._closing or self._picking or self._task)
+        mode = self._mode.value
+        self._mode.set_enabled(idle)
+        self._pick_file.set_visibility(mode in ('file', 'custom'))
+        self._pick_folder.set_visibility(mode in ('folder', 'custom'))
+        self._pick_file.set_text('添加文件' if mode == 'custom' else '选择文件')
+        self._pick_folder.set_text('添加文件夹 / 盘' if mode == 'custom' else '选择文件夹')
+        self._pick_file.set_enabled(idle)
+        self._pick_folder.set_enabled(idle)
+        self._start.set_enabled(self._can_start() and (bool(self._paths) or mode == 'full'))
+        self._cancel_button.set_enabled(bool(self._task and not self._task.cancel.is_set()))
+
+    def _render_targets(self):
+        self._targets.clear()
+        with self._targets:
+            if self._mode.value == 'full':
+                ui.label('范围：本机固定盘').classes('vw-muted')
+            elif not self._paths:
+                ui.label('尚未选择路径。').classes('vw-muted')
+            for path in self._paths:
+                with ui.row().classes('w-full items-center flex-nowrap'):
+                    ui.label(path).classes('flex-1 min-w-0 break-all')
+                    if self._mode.value == 'custom' and not self._task:
+                        ui.button(icon='close', on_click=partial(self._remove, path)).props(
+                            'flat round dense aria-label="移除路径"')
+        self._controls()
+
+    def _mode_changed(self):
+        if self._closing or self._task or self._picking:
+            return
+        self._paths.clear()
+        self._render_targets()
+
+    def _remove(self, path):
+        if not (self._closing or self._task or self._picking) and path in self._paths:
+            self._paths.remove(path)
+            self._render_targets()
+
+    async def _pick(self, *, folder):
+        if self._closing or self._task or self._picking:
+            return
+        mode = self._mode.value
+        if mode not in (('folder', 'custom') if folder else ('file', 'custom')):
+            return
+        window = app.native.main_window
+        if window is None:
+            ui.notify('请在 VirusWise 桌面窗口里选择本机路径。', type='warning')
+            return
+        self._picking = True
+        self._controls()
+        try:
+            paths = await window.create_file_dialog(FileDialog.FOLDER if folder else FileDialog.OPEN,
+                                                    allow_multiple=mode == 'custom' and not folder)
+            if not paths or self._closing or self._mode.value != mode:
+                return
+            if mode == 'custom':
+                seen = {ntpath.normcase(ntpath.normpath(path)) for path in self._paths}
+                for path in paths:
+                    key = ntpath.normcase(ntpath.normpath(path))
+                    if key not in seen:
+                        self._paths.append(path)
+                        seen.add(key)
+            else:
+                self._paths[:] = paths[:1]
+        except Exception:
+            if not self._closing:
+                ui.notify('无法打开系统路径选择器，请重试。', type='negative')
+        finally:
+            self._picking = False
+            if not self._closing:
+                self._render_targets()
+
+    @property
+    def busy(self):
+        return self._task is not None
+
+    def refresh_controls(self):
+        self._controls()
+
+    def _can_start(self):
+        return (self._restricted_reason is None and self._workspace_available()
+                and not (self._closing or self._task or self._picking))
+
+    def _start_clicked(self):
+        if not self._can_start():
+            return
+        mode = self._mode.value
+        if mode == 'full':
+            self._full_dialog.open()
+        elif self._paths:
+            self._begin(mode, tuple(self._paths) if mode == 'custom' else self._paths[0])
+
+    def _confirm_full(self):
+        if self._can_start() and self._full_dialog.value and self._mode.value == 'full':
+            self._full_dialog.close()
+            self._begin('full', None)
+
+    def _begin(self, mode, target):
+        if not self._can_start():
+            return
+        self._task = task = _ScanTask(mode, target)
+        self._engine.set_text('正在检查现有 ClamAV 安装…')
+        self._phase.set_text('正在准备扫描')
+        self._bar.set_value(0)
+        self._bar.props('indeterminate')
+        self._progress_counts.set_text('')
+        self._current.set_text('')
+        self._summary.set_text('扫描进行中…')
+        self._details_dialog.close()
+        self._details_button.disable()
+        self._table.rows = []
+        self._table.set_visibility(False)
+        self._render_targets()
+        self._worker = asyncio.create_task(asyncio.to_thread(_run_scan, task))
+        self._timer.activate()
+        main_log(f'ClamAV：开始{_MODES[mode]}扫描。')
+
+    def _cancel(self):
+        if self._task and not self._worker.done():
+            self._task.cancel.set()
+            self._close_archive()
+            self._phase.set_text('正在取消，等待引擎收尾…')
+            self._controls()
+
+    def _show_archive(self, task_id, request):
+        def is_current():
+            return (self._task and self._task.id == task_id and self._archive_dialog is dialog
+                    and not self._closing and not self._task.cancel.is_set())
+
+        def answer(allowed):
+            if is_current():
+                self._close_archive(allowed)
+                self._phase.set_text('正在恢复扫描…')
+
+        def cancel():
+            if is_current():
+                self._cancel()
+
+        with self._root, ui.dialog().props('persistent') as dialog, ui.card().classes('vw-card'):
+            ui.label('确认压缩包扫描').classes('text-lg font-medium')
+            ui.label('发现压缩包。检查内容可能较慢；跳过压缩包仍会扫描其他文件。')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('取消本次扫描', on_click=cancel).props('flat')
+                ui.button('跳过压缩包', on_click=partial(answer, False)).props('outline')
+                ui.button('扫描压缩包', on_click=partial(answer, True))
+        self._archive_dialog = dialog
+        self._archive_request = request
+        self._phase.set_text('等待压缩包扫描确认')
+        dialog.open()
+
+    def _close_archive(self, allowed=False):
+        dialog, self._archive_dialog = self._archive_dialog, None
+        if dialog is not None:
+            request, self._archive_request = self._archive_request, None
+            request.allowed = allowed and time.monotonic() < request.deadline
+            request.answered.set()
+            dialog.delete()
+
+    def _drain(self):
+        task, worker = self._task, self._worker
+        if self._closing or task is None:
+            return
+        info, progress, request = task.take_updates()
+        if info:
+            if info['status'] == 'ready':
+                self._engine.set_text(f"引擎：{info['engine_dir']} · 病毒库：{info['database_dir']}")
+            else:
+                self._engine.set_text(info.get('message') or '未能验证 ClamAV 安装。')
+        if progress and not task.cancel.is_set() and self._archive_dialog is None:
+            self._phase.set_text(_STAGES.get(progress['stage'], '正在扫描'))
+            self._progress_counts.set_text(_counts(progress['scanned'], progress['hits'], progress['skipped']))
+            self._current.set_text(progress.get('current') or '')
+            if progress['total']:
+                self._bar.props(remove='indeterminate')
+                self._bar.set_value(min(1, progress['scanned'] / progress['total']))
+        if worker.done():
+            self._timer.deactivate()
+            self._task = self._worker = None
+            self._close_archive()
+            self._finish(worker.result())
+        elif request and not task.cancel.is_set() and time.monotonic() < request.deadline:
+            self._show_archive(task.id, request)
+
+    def _finish(self, outcome):
+        status = outcome['status']
+        self._phase.set_text(_STATUSES.get(status, '未完成扫描'))
+        self._bar.props(remove='indeterminate')
+        if status == 'completed':
+            self._bar.set_value(1)
+        self._current.set_text('')
+        message = outcome['message']
+        if outcome.get('verdict') == 'malicious':
+            message += ' · 检测到威胁，未处置文件。'
+        elif status == 'completed' and outcome.get('verdict') == 'not_flagged':
+            message += ' · 在已扫描范围内未发现威胁。'
+        elif status == 'unavailable':
+            message += ' 请回旧版设置检查 ClamAV 引擎和病毒库，或使用旧版扫描。'
+        elif status != 'completed':
+            message += ' · 未扫描或未完成的项目不能判定为安全。'
+        self._summary.set_text(message)
+        self._details.set_text(_format_details(outcome))
+        self._details_button.enable()
+        rows = [dict(id=item['item_id'], path=item['path'], detail=item.get('type') or item.get('error') or '',
+                     verdict={'malicious': '发现威胁', 'not_flagged': '未发现威胁'}.get(
+                         item['verdict'], '未判定')) for item in outcome.get('results', ())]
+        self._table.rows = rows
+        self._table.set_visibility(bool(rows))
+        self._render_targets()
+        stats = (outcome.get('clamav') or {}).get('statistics') or {}
+        if stats:
+            self._progress_counts.set_text(_counts(stats['confirmed_files'], stats['hit_files'], stats['skipped_files']))
+        main_log(f"ClamAV：{_STATUSES.get(status, status)} · 命中 {stats.get('hit_files', 0):,} 项。")
+
+    async def shutdown(self):
+        """Stop accepting scans, signal cooperative cancellation, and join the worker."""
+        self._closing = True
+        self._timer.deactivate()
+        task, worker = self._task, self._worker
+        if task is not None:
+            task.cancel.set()
+        self._close_archive()
+        if worker is not None:
+            # Cancelling a to_thread awaitable does not stop the actual scanner.
+            await asyncio.shield(worker)
+            self._task = self._worker = None
