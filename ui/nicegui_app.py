@@ -5,18 +5,28 @@ from queue import Empty, SimpleQueue
 
 from nicegui import app, ui
 
+from ui.nicegui_defense import DefensePage
+from ui.nicegui_download import DownloadPage
+from ui.nicegui_download_alert import DownloadAlert
 from ui.nicegui_scan import ScanPage
+from ui.nicegui_popup_preview import PopupPreview
 from ui.nicegui_settings import SettingsPage
 from ui.nicegui_theme import apply_theme
+from ui.nicegui_tools import ToolsPage
 from ui.nicegui_vt import VirusTotalPage
 from utils.logging import clear_event_sink, main_log, set_event_sink
 from versions import CURRENT_VERSION
 
 
 class Desktop:
-    def __init__(self, *, restricted_reason: str | None = None):
+    def __init__(self, *, restricted_reason: str | None = None, inbox_session=None):
         # The entry point supplies None only after confirming elevation.
         self._restricted_reason = restricted_reason
+        self._inbox_session = inbox_session
+        self._downloads = None
+        self._defense = None
+        self._tools = None
+        self._download_alert = DownloadAlert()
         self._queue = SimpleQueue()
         self._sink = self._queue.put
         self._history = deque(maxlen=200)
@@ -47,7 +57,12 @@ class Desktop:
         self._stopping = True
         clear_event_sink(self._sink)
         self._pump.deactivate()
-        await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt) if page is not None))
+        self._download_alert.close()
+        if self._downloads is None and self._inbox_session is not None:
+            await asyncio.to_thread(self._inbox_session.close)
+        await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt, self._downloads,
+                                                            self._defense, self._tools)
+                               if page is not None))
 
     def render(self):
         if self._client is not None:
@@ -67,6 +82,9 @@ class Desktop:
                        for name, label, icon in (
                            ('home', '首页', 'home'),
                            ('scan', '病毒扫描', 'travel_explore'),
+                           ('downloads', '下载扫描', 'file_download'),
+                           ('defense', '主动防御', 'security'),
+                           ('tools', '工具与维护', 'build'),
                            ('settings', '设置', 'settings'),
                        )}
                 for button in nav.values():
@@ -87,9 +105,19 @@ class Desktop:
                         self._vt = VirusTotalPage(restricted_reason=self._restricted_reason,
                                                   open_settings=lambda: navigate('settings'),
                                                   workspace_available=lambda: not self._scan.busy)
+                with ui.column().classes('w-full gap-4') as downloads:
+                    self._downloads = DownloadPage(session=self._inbox_session,
+                                                   on_threat=self._download_alert.show)
+                with ui.column().classes('w-full gap-4') as defense:
+                    self._defense = DefensePage(restricted_reason=self._restricted_reason)
+                with ui.column().classes('w-full gap-4') as tools:
+                    self._tools = ToolsPage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as settings:
+                    popup_preview = PopupPreview()
                     settings_page = SettingsPage(open_scan=lambda: navigate('scan', 'vt'),
-                                                 on_saved=self._vt.refresh_key_status)
+                                                 on_saved=self._vt.refresh_key_status,
+                                                 on_popup_preview=popup_preview.show,
+                                                 open_defense=lambda: navigate('defense'))
 
         def show_engine(name):
             clamav_view.set_visibility(name == 'clamav')
@@ -100,11 +128,13 @@ class Desktop:
                 self._scan.refresh_controls()
 
         def navigate(name, target_engine=None):
-            for page_name, page in (('home', home), ('scan', scan), ('settings', settings)):
+            for page_name, page in (('home', home), ('scan', scan), ('downloads', downloads),
+                                    ('defense', defense), ('tools', tools), ('settings', settings)):
                 active = page_name == name
                 page.set_visibility(active)
                 nav[page_name].classes(add='vw-nav-active' if active else None,
                                        remove=None if active else 'vw-nav-active')
+            self._tools.set_active(name == 'tools')
             if name == 'scan':
                 if target_engine is not None and engine.value != target_engine:
                     engine.set_value(target_engine)

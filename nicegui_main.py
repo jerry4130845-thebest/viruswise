@@ -49,25 +49,41 @@ def _request_elevation():
 
 
 def _launch_desktop():
-    if ctypes.windll.shell32.IsUserAnAdmin():
-        _run_desktop(restricted_reason=None)
-        return
-    if _UAC_RELAUNCH in sys.argv[1:]:
-        # The marker only prevents a prompt loop; it never grants privileges.
+    args = sys.argv[1:]
+    elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    from core.download_inbox_launch import LocalSession, Session, launch
+
+    if elevated:
+        session = None
+        if len(args) == 4 and args[:2] == [_UAC_RELAUNCH, '--inbox-ui']:
+            try:
+                session = Session(int(args[2]), args[3])
+            except ValueError:
+                pass
+        _run_desktop(restricted_reason=None, inbox_session=session)
+        return 0
+
+    if _UAC_RELAUNCH in args:
+        # No prompt loop or privileged fallback if the child is not elevated.
         reason = '管理员启动未获得管理员权限。'
     else:
         try:
-            _request_elevation()
-        except OSError as exc:
+            entry = Path(__file__).resolve()
+            try:
+                return launch(str(Path(sys.executable).resolve()),
+                              ['-E', '-s', str(entry), _UAC_RELAUNCH], str(entry.parent))
+            except ImportError:
+                # Keep the manual-scan startup available without the inbox dependencies.
+                _request_elevation()
+                return 0
+        except Exception as exc:
             error = getattr(exc, 'winerror', None)
             if error == _ERROR_CANCELLED:
                 reason = '你没有授予管理员权限。'
             else:
                 reason = '无法请求管理员权限。' if not error else f'无法请求管理员权限（Windows 错误 {error}）。'
-        else:
-            # The original process must not open a second window.
-            return
-    _run_desktop(restricted_reason=reason)
+    _run_desktop(restricted_reason=reason, inbox_session=LocalSession())
+    return 0
 
 
 class _DesktopAccess:
@@ -115,10 +131,10 @@ class _DesktopAccess:
 def main():
     if sys.platform != 'win32':
         raise SystemExit('此桌面预览目前只支持 Windows。')
-    _launch_desktop()
+    return _launch_desktop()
 
 
-def _run_desktop(*, restricted_reason):
+def _run_desktop(*, restricted_reason, inbox_session=None):
     from ui.nicegui_app import Desktop
 
     with socket.socket() as probe:
@@ -128,7 +144,7 @@ def _run_desktop(*, restricted_reason):
     launch_path = '/launch/' + secrets.token_urlsafe(32)
     app.add_middleware(_DesktopAccess, authority=authority, launch_path=launch_path,
                        cookie='vw_' + secrets.token_hex(12), session_token=secrets.token_urlsafe(32))
-    desktop = Desktop(restricted_reason=restricted_reason)
+    desktop = Desktop(restricted_reason=restricted_reason, inbox_session=inbox_session)
     ui.page('/')(desktop.render)
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
     app.native.start_args.update(gui='edgechromium', private_mode=True, debug=False)
@@ -155,4 +171,4 @@ def _run_desktop(*, restricted_reason):
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()
-    main()
+    raise SystemExit(main())

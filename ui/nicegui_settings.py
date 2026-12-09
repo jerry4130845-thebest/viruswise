@@ -6,13 +6,22 @@ from nicegui import ui
 from utils.config import load_config, save_config
 
 
+_PREVIEW_TYPES = {'defense': '主动防御', 'download': '下载扫描', 'manual': '手动扫描'}
+
+
 class SettingsPage:
     """Render into the current slot; both desktop callbacks take no arguments."""
 
-    def __init__(self, *, open_scan: Callable[[], None], on_saved: Callable[[], None]):
+    def __init__(self, *, open_scan: Callable[[], None], on_saved: Callable[[], None],
+                 on_popup_preview: Callable[[str], None] | None = None,
+                 open_defense: Callable[[], None] | None = None):
         self._on_saved = on_saved
+        self._on_popup_preview = on_popup_preview
         with ui.card().classes('vw-card gap-3'):
-            ui.label('设置').classes('vw-title')
+            with ui.row().classes('w-full items-center justify-between gap-2'):
+                ui.label('设置').classes('vw-title')
+                self._developer = ui.switch('开发者模式', value=False, on_change=self._toggle_developer)
+
             with ui.row().classes('items-center gap-2'):
                 ui.icon('key', size='21px').classes('text-primary')
                 ui.label('VirusTotal API 密钥').classes('text-lg font-semibold')
@@ -27,7 +36,31 @@ class SettingsPage:
                 ui.button('前往 VirusTotal 扫描', icon='arrow_forward', on_click=open_scan).props(
                     'flat rounded no-caps'
                 )
+        if open_defense is not None:
+            with ui.card().classes('vw-card gap-2'):
+                ui.label('主动防御设置').classes('text-lg font-semibold')
+                ui.label('查看防御与服务状态，以及 ClamAV 复扫失败处理方法。').classes('vw-muted text-sm')
+                ui.button('前往主动防御', icon='security', on_click=open_defense).props('flat rounded no-caps')
+        with ui.card().classes('vw-card gap-3') as self._developer_options:
+            ui.label('弹窗预览').classes('text-lg font-semibold')
+            ui.label('只显示模拟告警，不执行实际操作。').classes('vw-muted text-sm')
+            with ui.row().classes('w-full items-center gap-3'):
+                self._preview_kind = ui.select(_PREVIEW_TYPES, value='defense', label='预览类型').classes('w-48')
+                self._preview_button = ui.button('PopupPreview', icon='preview', on_click=self._preview)
+                self._preview_button.props('rounded unelevated no-caps')
+        self._toggle_developer()
         self.refresh()
+
+    def _toggle_developer(self) -> None:
+        enabled = self._developer.value is True
+        self._developer_options.set_visibility(enabled)
+        self._preview_button.set_enabled(enabled and self._on_popup_preview is not None)
+
+    def _preview(self) -> None:
+        kind = self._preview_kind.value
+        if (self._developer.value is True and self._on_popup_preview is not None
+                and isinstance(kind, str) and kind in _PREVIEW_TYPES):
+            self._on_popup_preview(kind)
 
     def refresh(self) -> None:
         """Reload the local key-presence status and discard any unsaved input."""

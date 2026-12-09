@@ -1,4 +1,5 @@
 """Process-bound display channel between the ordinary launcher and elevated UI."""
+import asyncio
 import json
 import os
 import queue
@@ -16,6 +17,34 @@ _ID = re.compile(r'[0-9a-f]{48}')
 _PREFIX = r'\\.\pipe\VirusWise.InboxDisplay.v1.'
 _STATES = {'connecting', 'receiving', 'unbound', 'unavailable'}
 _ROWS = {'queued', 'scanning', 'confirm', 'threat', 'not_flagged', 'unavailable'}
+_BIND_ACTIONS = ('inspect', 'setup', 'remove')
+_BIND_BROWSERS = ('ego', 'chrome', 'edge')
+_BIND_CODES = frozenset(('registered', 'not_registered', 'unbound', 'manifest_missing',
+    'helper_missing', 'configured', 'already_configured', 'package_missing', 'package_untrusted',
+    'unstable_location', 'conflict', 'unsupported', 'invalid_extension', 'unavailable',
+    'removed', 'ordinary_required', 'repairable', 'repaired'))
+_EXTENSION_ID = 'jhngpmceggokjfkcjogeehimdphehpio'
+
+
+def _valid_binding(action, browser):
+    return isinstance(action, str) and isinstance(browser, str) and action in _BIND_ACTIONS and browser in _BIND_BROWSERS
+
+
+def _binding_result(action, browser):
+    if not _valid_binding(action, browser):
+        return 'unsupported'
+    try:
+        ipc._windows()
+        ipc._process_identity(ipc.win32api.GetCurrentProcess())
+    except Exception:
+        return 'ordinary_required'
+    try:
+        from .browser_extension_setup import manage_registration
+        status = manage_registration(action, browser, _EXTENSION_ID)
+        return status if isinstance(status, str) and status in _BIND_CODES else 'unavailable'
+    except Exception:
+        return 'unavailable'
+
 
 
 def _json(data):
@@ -120,6 +149,13 @@ def _serve_display(pipe, child, child_pid, token, stop_handle, stop, worker):
         while not stop.is_set():
             limit = time.monotonic() + 4
             request = _decode(ipc._read(pipe, _LIMIT, limit, stop_handle))
+            if isinstance(request, dict) and request.get('kind') == 'binding':
+                if (request.keys() != {'kind', 'action', 'browser'} or
+                        not _valid_binding(request['action'], request['browser'])):
+                    return
+                status = _binding_result(request['action'], request['browser'])
+                ipc._write(pipe, _json({'binding': status}), time.monotonic() + 3, stop_handle)
+                continue
             if request != {'kind': 'poll'}:
                 if (not isinstance(request, dict) or request.keys() != {'kind', 'id'}
                         or request['kind'] != 'confirm' or type(request['id']) is not int
@@ -187,13 +223,55 @@ def _pid(handle):
     return pid
 
 
+class LocalSession:
+    """Same display-only API for a GUI that stays at ordinary privilege."""
+    def __init__(self):
+        from .download_inbox_session import run_worker
+        self._stop = threading.Event()
+        self._worker = _WorkerConnection(self._stop)
+        self._thread = threading.Thread(target=run_worker, args=(self._worker, self._stop),
+                                        name='VirusWise ordinary download receiver', daemon=True)
+        self._thread.start()
+
+    def read_events(self):
+        events = []
+        for _ in range(32):
+            try:
+                data = self._worker.events.get_nowait()
+            except queue.Empty:
+                break
+            event = _event(_decode(data))
+            if event is not None:
+                events.append(event)
+        return events
+
+    def confirm(self, item_id):
+        if type(item_id) is not int or not 0 < item_id < 2**53 or self._stop.is_set() or not self._thread.is_alive():
+            return False
+        try:
+            self._worker.commands.put_nowait(_json({'kind': 'confirm', 'id': item_id}))
+            return True
+        except queue.Full:
+            return False
+
+    async def manage_binding(self, action, browser):
+        if self._stop.is_set() or not self._thread.is_alive():
+            return 'unavailable'
+        return await asyncio.to_thread(_binding_result, action, browser)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+
 class Session:
-    """Nonblocking Tk-side API. The worker cannot request file operations."""
+    """Nonblocking display API. The worker cannot request file operations."""
     def __init__(self, pid, token):
         if not 0 < pid < 2**32 or not _ID.fullmatch(token):
             raise ValueError('Invalid inbox session')
         self._stop = threading.Event()
         self._events, self._commands = queue.Queue(64), queue.Queue(16)
+        self._bindings = queue.Queue(1)
         self._thread = threading.Thread(target=self._run, args=(pid, token), daemon=True)
         self._thread.start()
 
@@ -215,6 +293,25 @@ class Session:
         except queue.Full:
             return False
 
+    async def manage_binding(self, action, browser):
+        if not _valid_binding(action, browser):
+            return 'unsupported'
+        if self._stop.is_set() or not self._thread.is_alive():
+            return 'unavailable'
+        response = queue.Queue(1)
+        try:
+            self._bindings.put_nowait(({'kind': 'binding', 'action': action, 'browser': browser}, response))
+        except queue.Full:
+            return 'unavailable'
+
+        def wait():
+            try:
+                return response.get(timeout=12)
+            except queue.Empty:
+                return 'unavailable'
+
+        return await asyncio.to_thread(wait)
+
     def close(self):
         self._stop.set()
 
@@ -233,6 +330,23 @@ class Session:
                     if ipc._read(pipe, _LIMIT, deadline) != _json({'hello': token}):
                         return
                     while not self._stop.is_set():
+                        try:
+                            binding, response = self._bindings.get_nowait()
+                        except queue.Empty:
+                            pass
+                        else:
+                            status = 'unavailable'
+                            try:
+                                deadline = time.monotonic() + 10
+                                ipc._write(pipe, _json(binding), deadline)
+                                reply = _decode(ipc._read(pipe, _LIMIT, deadline))
+                                if isinstance(reply, dict) and reply.keys() == {'binding'}:
+                                    code = reply['binding']
+                                    if isinstance(code, str) and code in _BIND_CODES:
+                                        status = code
+                            finally:
+                                response.put_nowait(status)
+                            continue
                         try:
                             request = self._commands.get_nowait()
                         except queue.Empty:

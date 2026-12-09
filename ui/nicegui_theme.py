@@ -2,6 +2,17 @@
 from nicegui import ui
 
 
+ALERT_SURFACE = '#fbfdff'
+ALERT_INK = '#192337'
+ALERT_MUTED = '#4e5c72'
+ALERT_BORDER = '#dbe3f0'
+ALERT_PRIMARY = '#24569e'
+ALERT_TINT = '#d9e8ff'
+ALERT_FONT = 'Microsoft YaHei UI'
+ALERT_BODY_SIZE = 14
+ALERT_TITLE_SIZE = 20
+
+
 _CSS = """
 :root {
   color-scheme: light;
@@ -27,6 +38,10 @@ body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 
 .vw-pill { background: #fbfdff; border-radius: 18px; border: 1px solid var(--vw-border); min-width: 0; padding: 14px; }
 .vw-log { border-radius: 12px; background: #eef3fb; color: #26374e; padding: 8px 12px; }
 .vw-log .q-scrollarea__content { width: 100%; overflow-wrap: anywhere; }
+.vw-alert { max-width: min(480px, calc(100vw - 36px)); }
+.vw-popup-dialog .q-dialog__inner { justify-content: flex-end; padding: 16px; }
+.vw-alert-title { font-size: 20px; font-weight: 650; line-height: 1.3; }
+.vw-alert-icon { box-sizing: content-box; background: var(--vw-picked); color: var(--vw-primary); border-radius: 14px; padding: 8px; }
 @media (max-width: 800px) {
   .vw-nav { flex-basis: 120px; }
   .vw-workspace { padding-inline: 14px; }

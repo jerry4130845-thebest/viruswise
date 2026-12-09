@@ -1,7 +1,9 @@
 """Inspect and configure local VirusWise native messaging registration."""
 
+import hashlib
 import json
 import ntpath
+from pathlib import Path
 import os
 import re
 import sys
@@ -176,12 +178,12 @@ class _LocalFiles:
             raise ValueError("file is hard-linked or pending deletion")
 
     @contextmanager
-    def publish(self, directory, path, payload):
+    def publish(self, directory, path, payload, *, max_bytes=_MAX_MANIFEST_BYTES):
         """Stage in the verified directory, atomically publish without replacing,
         and roll back by handle unless the caller commits the registry change.
         """
-        if not 0 < len(payload) <= _MAX_MANIFEST_BYTES:
-            raise ValueError("invalid manifest size")
+        if not 0 < len(payload) <= max_bytes:
+            raise ValueError("invalid payload size")
         c, w, k, nt = self.c, self.w, self.kernel, self.nt
         dword, ptr, handle_t = w.DWORD, c.c_void_p, w.HANDLE
         for dll, name, result, args in (
@@ -732,5 +734,136 @@ def setup_registration(browser, extension_id) -> str:
         return "configured"
     except _Conflict:
         return "conflict"
+    except (OSError, ImportError, AttributeError, ValueError):
+        return "unavailable"
+
+
+# Source preview: the standalone helper is built from the workspace entry
+# point, not obtained from an unverified older desktop installation.
+_PREVIEW_HOST_SHA256 = "9f612d76c9498bea7078e776144f70a10fb4c4d2d7a928645e16da7a72aa9d3f"
+_PREVIEW_HOST_LIMIT = 16 * 1024 * 1024
+
+
+class _UntrustedHelper(Exception):
+    pass
+
+
+def _preview_binary(path):
+    with open(path, "rb") as stream:
+        data = stream.read(_PREVIEW_HOST_LIMIT + 1)
+    if (len(data) > _PREVIEW_HOST_LIMIT or not data.startswith(b"MZ") or
+            hashlib.sha256(data).hexdigest() != _PREVIEW_HOST_SHA256):
+        raise _UntrustedHelper
+    return data
+
+
+def manage_registration(action, browser, extension_id):
+    """Configure the installed bundle or a hash-verified standalone preview host."""
+    if (sys.platform != "win32" or not isinstance(action, str) or
+            action not in ("inspect", "setup", "remove") or not isinstance(browser, str) or
+            browser not in _BROWSER_PREFIX or not isinstance(extension_id, str) or
+            not _EXTENSION_ID.fullmatch(extension_id)):
+        return "unsupported"
+    if getattr(sys, "frozen", False):
+        if action == "inspect":
+            return inspect_registration(browser)
+        if action == "remove":
+            return remove_registration(browser)
+        return setup_registration(browser, extension_id)
+
+    try:
+        import winreg
+
+        folder_path = os.environ.get("LOCALAPPDATA")
+        if not folder_path or not ntpath.isabs(folder_path):
+            return "unavailable"
+        folder_path = ntpath.join(folder_path, "VirusWiseBrowserHelper")
+        helper = _local_path(ntpath.join(folder_path, _HOST_EXE), ".exe")
+        path = _manifest_path(folder_path, browser)
+        source = Path(__file__).resolve().parents[1] / "dist" / "browser-host" / _HOST_EXE
+        primary = _BROWSER_PREFIX[browser]
+        shadow = _BROWSER_PREFIX["chrome"]
+        prefixes = (primary, shadow) if browser == "ego" else (primary,)
+        payload = (json.dumps({"name": _HOST, "description": _HOST_DESCRIPTION,
+                    "path": helper, "type": "stdio",
+                    "allowed_origins": [f"chrome-extension://{extension_id}/"]}) + "\n").encode("utf-8")
+        files = _LocalFiles()
+
+        def entries():
+            result = []
+            for prefix, entry in _entries(winreg, prefixes):
+                if isinstance(entry, OSError):
+                    raise entry
+                if entry is not _ABSENT:
+                    result.append((prefix, entry))
+            return result
+
+        def owned(rows):
+            # No inference based solely on the host name or extension origin.
+            return bool(rows) and all(prefix == primary and entry == path for prefix, entry in rows)
+
+        rows = entries()
+        if rows and not owned(rows):
+            # Leave alternate/unverified registrations untouched, including another install.
+            return "conflict"
+        if action == "remove" and not rows:
+            return "not_registered"
+        if action == "inspect" and not rows:
+            return "not_registered"
+        if not rows:
+            with files.open(ntpath.dirname(folder_path), directory=True, exact=True, locked=True):
+                os.makedirs(folder_path, exist_ok=True)
+
+        with ExitStack() as stack:
+            folder = stack.enter_context(files.open(folder_path, directory=True, exact=True, locked=True))
+            if action == "remove":
+                @contextmanager
+                def stage_manifest():
+                    with files.open(path, read_data=True, exact=True, locked=True, for_delete=True) as manifest:
+                        if files._read_manifest_handle(manifest) != payload:
+                            raise _Conflict
+                        with files.stage_delete(manifest):
+                            yield
+                removed = _remove_registry_key(files, winreg, _host_key(primary), path, stage_manifest)
+                return "removed" if removed else "not_registered"
+
+            manifest = _open_matching_manifest(stack, files, path, payload, required=bool(rows))
+            try:
+                binary = stack.enter_context(files.open(helper, exact=True, locked=True))
+            except FileNotFoundError:
+                binary = None
+            if binary is not None:
+                _preview_binary(helper)
+            if action == "inspect":
+                return "registered" if binary is not None else "repairable"
+            if rows and binary is not None:
+                return "already_configured"
+            if binary is None:
+                verified_package = _preview_binary(source)
+                binary = stack.enter_context(files.publish(folder, helper, verified_package,
+                                                           max_bytes=_PREVIEW_HOST_LIMIT))
+            if rows:
+                if entries() != rows:
+                    raise _Conflict
+                for handle, name in ((folder, folder_path), (binary, helper), (manifest, path)):
+                    files.check_name(handle, name)
+                return "repaired"
+            if manifest is None:
+                manifest = stack.enter_context(files.publish(folder, path, payload))
+
+            def before_commit():
+                if entries():
+                    raise _Conflict
+                for handle, name in ((folder, folder_path), (binary, helper), (manifest, path)):
+                    files.check_name(handle, name)
+
+            _write_registration(files, winreg, _host_key(primary), path, before_commit)
+            return "configured"
+    except _Conflict:
+        return "conflict"
+    except _UntrustedHelper:
+        return "package_untrusted"
+    except FileNotFoundError:
+        return "package_missing"
     except (OSError, ImportError, AttributeError, ValueError):
         return "unavailable"
