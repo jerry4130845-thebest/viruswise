@@ -68,7 +68,7 @@ def elevate_if_needed():
 
 
 # 说明：下面名为 run gui 的函数负责实现本模块中的一项具体功能。
-def _run_gui(update_launch=None):
+def _run_gui(update_launch=None, *, inbox_session=None):
 
     from utils.paths import BASE_DIR, DATA_DIR, QUARANTINE_DIR, PROFILES_DIR, CRASH_LOG
 
@@ -112,7 +112,7 @@ def _run_gui(update_launch=None):
             threading.Thread(target=cleanup, name="VirusWiseUpdateCleanup", daemon=True).start()
 
         on_ready = ready
-    app = VirusWiseApp(on_ready=on_ready) if on_ready is not None else VirusWiseApp()
+    app = VirusWiseApp(on_ready=on_ready, inbox_session=inbox_session)
     app.mainloop()
     return 0
 
@@ -209,24 +209,32 @@ def _install_elevated():
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     post_update = len(args) == 2 and args[0] == "--post-update"
-    if not args or post_update:
+    inbox_ui = len(args) == 3 and args[0] == "--inbox-ui"
+    if inbox_ui and (os.name != "nt" or not is_admin()):
+        return 5  # Internal UI entry never prompts for elevation or runs a receiver.
+    if not args or post_update or inbox_ui:
         from ui.i18n import LANGUAGE_CONFIG_KEY, set_locale
         from utils.config import load_config
 
         set_locale(load_config().get(LANGUAGE_CONFIG_KEY, "zh-CN"))
+    if os.name == "nt" and not args and not is_admin():
+        from core.download_inbox_launch import launch as launch_inbox_gui
+        source_args = [] if getattr(sys, "frozen", False) else ["-B", ENTRY_SCRIPT]
+        try:
+            return launch_inbox_gui(sys.executable, source_args, PROJECT_ROOT)
+        except Exception as exc:
+            if getattr(exc, 'winerror', None) == 1223:
+                return 1223
+            return _error('gui_launch_failed', 5, 'Unable to launch the VirusWise window.')
     if os.name != "nt" or not getattr(sys, "frozen", False):
-        return _dispatch(args)
-
-
-    if not args:
-        elevate_if_needed()
+        return _run_inbox_ui(args) if inbox_ui else _dispatch(args)
     from contextlib import ExitStack
     from updater import application_gate, UpdateError
     with ExitStack() as stack:
         try:
             launch = stack.enter_context(application_gate(args[1] if post_update else None))
         except (OSError, ValueError, UpdateError) as exc:
-            if not args:
+            if not args or inbox_ui:
                 import ctypes
                 from ui.i18n import t
 
@@ -235,7 +243,22 @@ def main(argv=None):
                     t("VirusWise 更新"), 0x30)
                 return 5
             return _error("update_gate", 5, str(exc))
+        if inbox_ui:
+            return _run_inbox_ui(args)
         return _run_gui(launch) if post_update else _dispatch(args)
+
+
+def _run_inbox_ui(args):
+    from core.download_inbox_launch import Session
+
+    try:
+        session = Session(int(args[1]), args[2])
+    except (ValueError, RuntimeError):
+        return 5
+    try:
+        return _run_gui(inbox_session=session)
+    finally:
+        session.close()
 
 
 # 说明：下面名为 dispatch 的函数负责实现本模块中的一项具体功能。
@@ -243,6 +266,9 @@ def _dispatch(args):
     if not args:
         return _run_gui()
 
+    if args == ["--download-inbox"]:
+        from ui.download_inbox import run
+        return run()
     if args[0] == "--cli":
         from cli import main as cli_main
         return cli_main(args[1:])
@@ -252,6 +278,7 @@ def _dispatch(args):
               "JSON results; --install requests Windows UAC when needed and waits for completion.\n"
               "--uninstall never elevates automatically. Neither operation starts the service.\n"
               "--cli: existing automation CLI (try --cli --help).\n"
+              "--download-inbox: ordinary-user browser download scan window.\n"
               "--service: internal Windows SCM host, not a manual defense start command.")
         return 0
     elevated_install = args == ["--install", "--elevated-install"]

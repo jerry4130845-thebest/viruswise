@@ -124,25 +124,23 @@ let renderedDownloads = '';
 const downloadReasons = {
   host_disconnected: '本机助手未连接或未注册',
   protected_scratch_unavailable: '本机助手未能准备扫描工作目录',
-  elevated_host: '本机助手不能以管理员身份运行，请用普通权限打开浏览器',
-  file_size_limit: '文件超过 1 GiB 上限',
+  elevated_host: '请用普通权限打开浏览器',
   clamav_unavailable: '没有找到可用的本机 ClamAV 引擎或病毒库',
-  target_changed: '文件已变化，请手动扫描',
   unsupported_platform: '本机助手只支持 Windows x64',
-  file_missing: '文件已移走、删除或无法读取',
-  file_changed: '文件已变化或本机连接已断开',
+  file_missing: '下载文件已移走、删除或不可用',
   permission: '需要先授权下载扫描',
-  busy: '正在处理下载，请稍后再试',
-  confirmation_expired: '压缩包确认已过期，请手动扫描',
-  confirmation_required: '需重新确认，请手动扫描',
-  declined: '已取消压缩包扫描',
+  busy: '本机队列繁忙，请稍后再试',
+  desktop_offline: 'VirusWise 桌面端未连接',
+  desktop_routing_unavailable: '本机助手暂不支持提交任务',
+  invalid_request: '本机助手不支持此提交请求，请检查版本',
+  invalid_response: '本机助手响应不兼容，请检查版本',
   disabled: '功能已关闭',
-  interrupted: '扫描中断，请手动扫描',
-  timeout: '扫描超时',
+  interrupted: '提交中断，请到 VirusWise 查看或手动扫描',
+  timeout: '未收到及时确认，请到 VirusWise 核对',
 };
 
 function downloadReason(code) {
-  return Object.hasOwn(downloadReasons, code) ? downloadReasons[code] : '无法完成扫描，请在 VirusWise 中检查';
+  return Object.hasOwn(downloadReasons, code) ? downloadReasons[code] : '未能确认提交，请在 VirusWise 中检查';
 }
 
 async function refreshDownloads() {
@@ -166,32 +164,9 @@ async function refreshDownloads() {
       const name = document.createElement('strong');
       name.textContent = row.name;
       const status = document.createElement('p');
-      status.textContent = ({ queued: '等待扫描', scanning: '正在扫描…',
-        confirm: '有压缩包，扫描可能较慢', threat: '发现威胁 · 建议先不要打开',
-        clean: 'ClamAV 未命中', not_flagged: 'ClamAV 未命中' })[row.status] ?? ('未扫描完成：' + downloadReason(row.reason));
-      if (row.cached && row.status === 'not_flagged') status.textContent += '（缓存）';
-      if (row.macro === 'present') status.textContent += ' · 检测到 Word 宏，不代表恶意';
-      if (row.macro === 'unknown') status.textContent += ' · Word 宏状态未知';
+      status.textContent = ({ queued: '等待提交', submitting: '正在提交…',
+        accepted: '已提交 · 请在 VirusWise 查看结果' })[row.status] ?? ('提交未确认：' + downloadReason(row.reason));
       entry.append(name, status);
-      if (row.status === 'confirm') {
-        for (const accept of [true, false]) {
-          const button = document.createElement('button');
-          button.textContent = accept ? '确认扫描' : '跳过';
-          button.type = 'button';
-          button.addEventListener('click', async () => {
-            for (const sibling of entry.querySelectorAll('button')) sibling.disabled = true;
-            try {
-              const response = await chrome.runtime.sendMessage({ type: 'downloads_archive', id: row.id, accept });
-              if (!response?.ok) downloadFeedback.textContent = '确认已失效，请手动扫描。';
-            } catch { downloadFeedback.textContent = '操作失败，请稍后再试。'; }
-            finally {
-              for (const sibling of entry.querySelectorAll('button')) sibling.disabled = false;
-              void refreshDownloads();
-            }
-          });
-          entry.append(button);
-        }
-      }
       nodes.push(entry);
     }
     if (data.dropped) {
@@ -202,7 +177,7 @@ async function refreshDownloads() {
     downloadResults.replaceChildren(...nodes);
   } catch {
     downloadToggle.disabled = downloadTest.disabled = true;
-    downloadFeedback.textContent = '无法读取下载扫描状态。';
+    downloadFeedback.textContent = '无法读取下载提交状态。';
   } finally {
     downloadRead = false;
   }
@@ -233,7 +208,7 @@ downloadTest.addEventListener('click', async () => {
   downloadFeedback.textContent = '正在连接本机助手…';
   try {
     const answer = await chrome.runtime.sendMessage({ type: 'downloads_ping' });
-    downloadFeedback.textContent = answer?.status === 'ready' ? '本机助手已连接，扫描环境预检通过。' : downloadReason(answer?.reason);
+    downloadFeedback.textContent = answer?.status === 'ready' ? '本机助手预检通过；不代表下载任务已提交。' : downloadReason(answer?.reason);
   } catch { downloadFeedback.textContent = '未能连接本机助手。'; }
   finally { downloadBusy = false; void refreshDownloads(); }
 });

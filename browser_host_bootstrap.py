@@ -1,4 +1,4 @@
-"""Packaged browser Native Messaging entry point pending desktop scan routing."""
+"""Packaged browser Native Messaging entry point for desktop scan routing."""
 
 import json
 import os
@@ -19,16 +19,13 @@ def _request_op(payload):
         request = json.loads(payload.decode("utf-8"), object_pairs_hook=protocol._pairs,
                              parse_constant=protocol._invalid_constant)
     except (ValueError, RecursionError):
-        return None
+        return None, None
     if request == {"op": "ping"}:
-        return "ping"
-    if (isinstance(request, dict) and request.get("op") == "scan"
-            and request.keys() in ({"op", "path"}, {"op", "path", "token"})
-            and isinstance(request["path"], str)
-            and ("token" not in request or (isinstance(request["token"], str)
-                                            and protocol._TOKEN.fullmatch(request["token"])))):
-        return "scan"
-    return None
+        return "ping", None
+    if (isinstance(request, dict) and request.keys() == {"op", "path"}
+            and request.get("op") == "submit_download" and isinstance(request["path"], str)):
+        return "submit_download", request["path"]
+    return None, None
 
 
 def _preflight(deadline, cancel):
@@ -89,14 +86,24 @@ def _ping(out_stream):
 def serve(in_stream, out_stream):
     try:
         while (payload := protocol._read_frame(in_stream)) is not None:
-            op = _request_op(payload)
+            op, path = _request_op(payload)
             if op == "ping":
                 if not _ping(out_stream):
                     return 1
+            elif op == "submit_download":
+                try:
+                    from core.browser_download_ipc import submit
+                    status = submit(path)
+                except Exception:
+                    status = "desktop_offline"
+                if status == "accepted":
+                    reply = {"status": "accepted"}
+                else:
+                    allowed = {"busy", "desktop_offline", "invalid_request"}
+                    reply = protocol._unavailable(status if status in allowed else "desktop_offline")
+                protocol._write_frame(out_stream, reply)
             else:
-                # A scan path/token is never opened, normalized, or forwarded.
-                reason = "desktop_routing_unavailable" if op == "scan" else "invalid_request"
-                protocol._write_frame(out_stream, protocol._unavailable(reason))
+                protocol._write_frame(out_stream, protocol._unavailable("invalid_request"))
     except (protocol._BadFrame, OSError):
         return 1
     return 0

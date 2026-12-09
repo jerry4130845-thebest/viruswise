@@ -16,5 +16,3 @@ button { padding: 4px 10px; }
 #download-panel .toggle { margin: 6px 0; }
 #download-results { max-height: 230px; overflow: auto; }
 .download-row { border-top: 1px solid GrayText; padding: 6px; }
-.download-row[data-level="threat"] { border: 2px solid #e35d5b; font-weight: bold; }
-.download-row[data-level="confirm"] { border-inline-start: 3px solid #be8928; }

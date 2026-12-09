@@ -14,6 +14,7 @@ RELEASE_URL = (
 )
 
 _HOST = "com.viruswise.download_scan"
+_HOST_DESCRIPTION = "VirusWise download scan"
 BROWSERS = {"ego": "ego Browser", "chrome": "Google Chrome", "edge": "Microsoft Edge"}
 _BROWSER_PREFIX = {"ego": r"Software\Chromium", "chrome": r"Software\Google\Chrome",
                    "edge": r"Software\Microsoft\Edge"}
@@ -96,7 +97,8 @@ class _LocalFiles:
         return attrs, (name_info, name)  # Keep buffers alive across the native call.
 
     @contextmanager
-    def open(self, path, *, read_data=False, directory=False, locked=False, exact=False):
+    def open(self, path, *, read_data=False, directory=False, locked=False, exact=False,
+             for_delete=False):
         c, w, k = self.c, self.w, self.kernel
         native = self._native_path(path)
         attrs, keepalive = self._object_attributes(native)
@@ -106,6 +108,11 @@ class _LocalFiles:
         # The filesystem needs directory write sharing for handle-relative rename.
         access = 0x100080 | int(read_data or locked) | (0x20 if directory else 0)
         share = (3 if directory else 1) if locked else 7
+        if for_delete:
+            if not (read_data and locked and exact) or directory:
+                raise ValueError("deletion requires a verified, locked file")
+            access |= 0x10000  # DELETE
+            share = 0  # No surviving data handles should delay unlink after close.
         status = self.nt.NtOpenFile(c.byref(handle), access,
                                     c.byref(attrs), io_status, share,
                                     0x21 if directory else 0x400060)
@@ -232,6 +239,29 @@ class _LocalFiles:
                                                         c.sizeof(delete), 13))  # FileDispositionInformation
             finally:
                 k.CloseHandle(handle)
+
+    @contextmanager
+    def stage_delete(self, handle):
+        """Set a reversible delete disposition on the same open manifest."""
+        c, w, nt = self.c, self.w, self.nt
+        set_info = nt.NtSetInformationFile
+        set_info.restype = w.LONG
+        set_info.argtypes = (w.HANDLE, c.c_void_p, c.c_void_p, w.DWORD, w.DWORD)
+        io_status = (c.c_void_p * 2)()
+
+        def set_delete(enabled):
+            flag = w.BYTE(enabled)
+            status = set_info(handle, io_status, c.byref(flag), c.sizeof(flag), 13)
+            if status < 0:
+                raise c.WinError(nt.RtlNtStatusToDosError(status))
+
+        self._require_single_link(handle)
+        set_delete(1)
+        try:
+            yield  # Commit the registry before closing this handle to finalize deletion.
+        except BaseException:
+            set_delete(0)
+            raise
 
     def read_manifest(self, path):
         with self.open(path, read_data=True) as handle:
@@ -424,6 +454,104 @@ def _write_registration(files, winreg, key, path, before_commit):
             check(c.get_last_error() or 1)
 
 
+def _remove_registry_key(files, winreg, key, path, stage_manifest):
+    """Reserve and verify the exact registration before committing any deletion."""
+    c, w = files.c, files.w
+    adv = c.WinDLL("advapi32.dll", winmode=0x800)
+    ktm = c.WinDLL("ktmw32.dll", use_last_error=True, winmode=0x800)
+    h, d, s, p = w.HANDLE, w.DWORD, w.LPCWSTR, c.c_void_p
+    for dll, name, result, args in (
+        (adv, "RegOpenCurrentUser", w.LONG, (d, c.POINTER(h))),
+        (adv, "RegOpenKeyTransactedW", w.LONG, (h, s, d, d, c.POINTER(h), h, p)),
+        (adv, "RegOpenKeyExW", w.LONG, (h, s, d, d, c.POINTER(h))),
+        (adv, "RegQueryValueExW", w.LONG, (h, s, p, c.POINTER(d), p, c.POINTER(d))),
+        (adv, "RegDeleteValueW", w.LONG, (h, s)),
+        (adv, "RegCloseKey", w.LONG, (h,)),
+        (ktm, "CreateTransaction", h, (p, p, d, d, d, d, w.LPWSTR)),
+        (ktm, "CommitTransaction", w.BOOL, (h,)),
+        (files.nt, "NtQueryKey", w.LONG, (h, d, p, d, c.POINTER(d))),
+        (files.nt, "NtDeleteKey", w.LONG, (h,)),
+    ):
+        func = getattr(dll, name)
+        func.restype, func.argtypes = result, args
+
+    def check(error):
+        if error in (1018, 6704, 6800):  # KEY_DELETED, TRANSACTION_ALREADY_ABORTED, TRANSACTIONAL_CONFLICT
+            raise _Conflict
+        if error:
+            raise c.WinError(error)
+
+    def key_name(handle):
+        data = c.create_string_buffer(4096)
+        size = d()
+        status = files.nt.NtQueryKey(handle, 3, data, len(data), c.byref(size))
+        if status < 0:
+            check(files.nt.RtlNtStatusToDosError(status))
+        length = int.from_bytes(data.raw[:4], "little")
+        if not 0 < length <= len(data) - 4 or length % 2:
+            raise OSError("invalid key name")
+        return data.raw[4:4 + length].decode("utf-16-le")
+
+    expected_data = (path + "\0").encode("utf-16-le")
+
+    def verify(handle, expected_name):
+        if key_name(handle).lower() != expected_name:
+            raise _Conflict  # A registry symbolic link must never select another key.
+        if winreg.QueryInfoKey(handle.value)[:2] != (0, 1):
+            raise _Conflict  # Do not delete any unknown values or subkeys.
+        kind, size = d(), d(len(expected_data))
+        data = c.create_string_buffer(len(expected_data))
+        error = adv.RegQueryValueExW(handle, None, None, c.byref(kind), data, c.byref(size))
+        if error in (2, 234):  # FILE_NOT_FOUND, MORE_DATA
+            raise _Conflict
+        check(error)
+        if kind.value != winreg.REG_SZ or size.value != len(expected_data) or data.raw != expected_data:
+            raise _Conflict
+
+    with ExitStack() as cleanup:
+        view = winreg.KEY_WOW64_64KEY
+        root = h()
+        check(adv.RegOpenCurrentUser(winreg.KEY_READ | view, c.byref(root)))
+        cleanup.callback(adv.RegCloseKey, root)
+        root_name = key_name(root).lower()
+        if not re.fullmatch(r"\\registry\\user\\s-[0-9]+(?:-[0-9]+)+", root_name):
+            raise _Conflict  # RegOpenCurrentUser can fall back to .DEFAULT without a loaded profile.
+        expected_name = root_name + "\\" + key.lower()
+        transaction = ktm.CreateTransaction(None, None, 0, 0, 0, 0, None)
+        if transaction in (None, p(-1).value):
+            raise c.WinError(c.get_last_error())
+        cleanup.callback(files.kernel.CloseHandle, transaction)
+        host = h()
+        error = adv.RegOpenKeyTransactedW(root, key, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+                                         | 0x10000 | view, c.byref(host), transaction, None)
+        if error in (2, 3):
+            return False
+        check(error)
+        cleanup.callback(adv.RegCloseKey, host)
+        verify(host, expected_name)
+
+        committed = h()
+        check(adv.RegOpenKeyExW(root, key, 0, winreg.KEY_READ | view, c.byref(committed)))
+        cleanup.callback(adv.RegCloseKey, committed)
+        # TxR is read-committed, not repeatable-read. Acquire write intent on
+        # the pinned key first, then recheck its unchanged committed state.
+        # From this point a conflicting external write aborts the transaction.
+        error = adv.RegDeleteValueW(host, None)
+        if error == 2:
+            raise _Conflict
+        check(error)
+        verify(committed, expected_name)
+        if winreg.QueryInfoKey(host.value)[:2] != (0, 0):
+            raise _Conflict
+        status = files.nt.NtDeleteKey(host)  # This exact transaction-bound handle; no path reopen.
+        if status < 0:
+            check(files.nt.RtlNtStatusToDosError(status))
+        with stage_manifest():
+            if not ktm.CommitTransaction(transaction):
+                check(c.get_last_error() or 1)
+    return True
+
+
 def _manifest_path(directory, browser):
     return _local_path(ntpath.join(directory, f"{_HOST}.{browser}.json"), ".json")
 
@@ -453,6 +581,71 @@ def _in_temporary_directory(directory):
             if directory == root or directory.startswith(root.rstrip("\\") + "\\"):
                 return True
     return False
+
+
+def _managed_manifest(raw, helper):
+    """Accept the exact managed schema, including a previous extension ID."""
+    manifest = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_json_object,
+                          parse_constant=_reject_json_constant)
+    if not isinstance(manifest, dict):
+        return False
+    origins = manifest.get("allowed_origins")
+    return (set(manifest) == {"name", "description", "path", "type", "allowed_origins"}
+            and manifest["name"] == _HOST and manifest["description"] == _HOST_DESCRIPTION
+            and manifest["path"] == helper and manifest["type"] == "stdio"
+            and isinstance(origins, list) and len(origins) == 1
+            and isinstance(origins[0], str) and bool(_ORIGIN.fullmatch(origins[0])))
+
+
+def remove_registration(browser) -> str:
+    """Remove only this bundle's exact current-user registration for one browser."""
+    if sys.platform != "win32" or not isinstance(browser, str) or browser not in _BROWSER_PREFIX:
+        return "unsupported"
+    if not getattr(sys, "frozen", False):
+        return "package_missing"
+
+    try:
+        import winreg
+
+        files = _LocalFiles()
+        with ExitStack() as stack:
+            try:
+                app = _local_path(sys.executable, ".exe")
+                directory = ntpath.dirname(app)
+                if _in_temporary_directory(directory):
+                    return "package_missing"
+                internal = ntpath.join(directory, "_internal")
+                helper = _local_path(ntpath.join(directory, _HOST_EXE), ".exe")
+                path = _manifest_path(directory, browser)
+                application = stack.enter_context(files.open(app, exact=True))
+                folder = stack.enter_context(files.open(directory, directory=True, exact=True, locked=True))
+                runtime = stack.enter_context(files.open(internal, directory=True, exact=True, locked=True))
+                binary = stack.enter_context(files.open(helper, exact=True, locked=True))
+            except (FileNotFoundError, ValueError):
+                return "package_missing"
+
+            @contextmanager
+            def stage_manifest():
+                try:
+                    manifest = stack.enter_context(files.open(path, read_data=True, exact=True,
+                                                              locked=True, for_delete=True))
+                    if not _managed_manifest(files._read_manifest_handle(manifest), helper):
+                        raise _Conflict
+                    for handle, name in ((application, app), (folder, directory), (runtime, internal),
+                                         (binary, helper), (manifest, path)):
+                        files.check_name(handle, name)
+                except (FileNotFoundError, ValueError, RecursionError):
+                    raise _Conflict from None
+                with files.stage_delete(manifest):
+                    yield
+
+            removed = _remove_registry_key(files, winreg, _host_key(_BROWSER_PREFIX[browser]),
+                                           path, stage_manifest)
+        return "removed" if removed else "not_registered"
+    except _Conflict:
+        return "conflict"
+    except (OSError, ImportError, AttributeError, ValueError):
+        return "unavailable"
 
 
 def setup_registration(browser, extension_id) -> str:
@@ -489,7 +682,7 @@ def setup_registration(browser, extension_id) -> str:
 
             payload = (json.dumps({
                 "name": _HOST,
-                "description": "VirusWise download scan",
+                "description": _HOST_DESCRIPTION,
                 "path": helper,
                 "type": "stdio",
                 "allowed_origins": [f"chrome-extension://{extension_id}/"],

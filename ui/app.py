@@ -4,6 +4,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 import math
+import ntpath
 import webbrowser
 import tkinter as tk
 from tkinter import messagebox, filedialog, simpledialog, ttk
@@ -42,6 +43,23 @@ from core.active_defense import ad_queue
 BASE_URL = "https://www.virustotal.com/api/v3"
 MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 API_KEY = ""
+
+_DOWNLOAD_ROW_LIMIT = 50
+_DOWNLOAD_POLL_MS = 200
+_DOWNLOAD_STATES = {
+    "connecting": ("正在连接…", "Connecting…"),
+    "unbound": ("尚未绑定浏览器助手。请在设置中测试连接。", "Browser assistant not bound. Test the connection in Settings."),
+    "receiving": ("正在接收浏览器下载任务。", "Receiving browser download tasks."),
+    "unavailable": ("下载扫描暂不可用。", "Download scanning is unavailable."),
+}
+_DOWNLOAD_ROW_STATUSES = {
+    "queued": ("已排队", "Queued"),
+    "scanning": ("扫描中", "Scanning"),
+    "confirm": ("压缩包待确认", "Archive confirmation needed"),
+    "threat": ("发现威胁", "Threat detected"),
+    "not_flagged": ("未发现已知威胁", "No known threat detected"),
+    "unavailable": ("未完成扫描", "Scan unavailable"),
+}
 
 
 # 说明：下面名为 record processes for 30 seconds 的函数负责实现本模块中的一项具体功能。
@@ -120,7 +138,7 @@ def record_processes_for_30_seconds():
 # 说明：下面名为 VirusWiseApp 的类负责实现本模块中的一项具体功能。
 class VirusWiseApp(ctk.CTk):
     # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
-    def __init__(self, *, on_ready=None):
+    def __init__(self, *, on_ready=None, inbox_session=None):
         super().__init__()
         sys.app = self
         self._set_version_title()
@@ -180,6 +198,13 @@ class VirusWiseApp(ctk.CTk):
         self._clamav_info = None
         self._clamav_message = t("等待检查 ClamAV")
         self._closing = False
+        self._inbox_session = inbox_session
+        self._inbox_state = "connecting" if inbox_session is not None else "unavailable"
+        self._inbox_timer = None
+        self._inbox_rows = {}
+        self._inbox_confirm_pending = set()
+        self._inbox_confirmation_open = False
+        self._inbox_threat_popup = None
         self.ad = None
         self.scanning = False
         self.ad_restarting = False
@@ -218,6 +243,7 @@ class VirusWiseApp(ctk.CTk):
         nav_buttons = [
             (t("🏠 主页"), self.show_main),
             (t("🔎 扫描"), self.show_scan),
+            (self._download_text("下载扫描", "Download Scan"), self.show_download_scan),
             (t("⚙ 设置"), self.show_settings),
             (t("🔧 工具"), self.show_tools),
             (t("⏸️ 已挂起的进程"), self.show_suspended),
@@ -242,6 +268,7 @@ class VirusWiseApp(ctk.CTk):
         self.pages = {}
         self.pages["main"] = self._build_main_page()
         self.pages["scan"] = self._build_scan_page()
+        self.pages["download_scan"] = self._build_download_scan_page()
         self.pages["settings"] = self._build_settings_page()
         self.pages["tools"] = self._build_tools_page()
         self.pages["cleanup"] = self._build_cleanup_page()
@@ -593,6 +620,10 @@ class VirusWiseApp(ctk.CTk):
     def show_main(self): self._show_page("main")
     # 说明：下面名为 show scan 的函数负责实现本模块中的一项具体功能。
     def show_scan(self): self._show_page("scan")
+
+    def show_download_scan(self):
+        self._show_page("download_scan")
+
     # 说明：下面名为 show settings 的函数负责实现本模块中的一项具体功能。
     def show_settings(self): self._show_page("settings")
     # 说明：下面名为 show tools 的函数负责实现本模块中的一项具体功能。
@@ -678,6 +709,182 @@ class VirusWiseApp(ctk.CTk):
         self._scan_details_btn = ctk.CTkButton(btn_frame, text=t("扫描详情"), width=85,
                                                command=self._show_scan_details)
         return frame
+    def _download_text(self, chinese, english):
+        # Keep this feature's copy local to app.py; English is the fallback.
+        return chinese if self._session_locale == "zh-CN" else english
+
+    def _build_download_scan_page(self):
+        frame = ctk.CTkFrame(self.content_frame)
+        text = self._download_text
+        ctk.CTkLabel(frame, text=text("下载扫描", "Download Scan"),
+                     font=("Arial", 16, "bold")).pack(anchor="w", padx=12, pady=(12, 4))
+        self._inbox_state_label = ctk.CTkLabel(frame, text=text(*_DOWNLOAD_STATES[self._inbox_state]))
+        self._inbox_state_label.pack(anchor="w", padx=12, pady=(0, 6))
+        container, self._inbox_table = self._tool_table(
+            frame, ("name", "status"), (text("文件名", "File name"), text("扫描状态", "Scan status")), (380, 245))
+        self._inbox_table.configure(selectmode="browse")
+        self._inbox_table.bind("<<TreeviewSelect>>", self._refresh_download_confirmation)
+        container.pack(expand=True, fill="both", padx=12)
+        ctk.CTkLabel(frame, text=text(
+            "仅显示最近 50 项。请勿打开或解压尚未完成扫描的文件。",
+            "Only the 50 most recent tasks are shown. Do not open or extract files before the scan completes."),
+            wraplength=610, justify="left").pack(anchor="w", padx=12, pady=(8, 2))
+        self._inbox_confirm_button = ctk.CTkButton(
+            frame, text=text("确认扫描所选压缩包…", "Confirm selected archive scan…"),
+            command=self._confirm_download_archive, state="disabled")
+        self._inbox_confirm_button.pack(anchor="w", padx=12, pady=(4, 0))
+        self._inbox_confirmation_note = ctk.CTkLabel(frame, text="", wraplength=610, justify="left")
+        self._inbox_confirmation_note.pack(anchor="w", padx=12, pady=(0, 8))
+        return frame
+
+    def _poll_download_inbox(self):
+        self._inbox_timer = None
+        session = self._inbox_session
+        if self._closing or session is None:
+            return
+        threat_count = 0
+        latest_threat = None
+        try:
+            for event in session.read_events():
+                if not isinstance(event, dict):
+                    continue
+                if event.get("kind") == "state":
+                    state = event.get("state")
+                    if isinstance(state, str) and state in _DOWNLOAD_STATES:
+                        self._set_download_state(state)
+                elif event.get("kind") == "row":
+                    new_threat = self._apply_download_row(event)
+                    if new_threat is not None:
+                        threat_count += 1
+                        latest_threat = new_threat
+        except Exception:
+            # Transport errors must not expose paths, credentials, or other diagnostics.
+            self._set_download_state("unavailable")
+        if not self._closing:
+            self._refresh_download_confirmation()
+            self._inbox_timer = self.after(_DOWNLOAD_POLL_MS, self._poll_download_inbox)
+            if threat_count:
+                self._show_download_threat(latest_threat, threat_count)
+
+    def _set_download_state(self, state):
+        if state != "receiving":
+            self._inbox_confirm_pending.clear()
+        if state != self._inbox_state:
+            self._inbox_state = state
+            self._inbox_state_label.configure(text=self._download_text(*_DOWNLOAD_STATES[state]))
+
+    def _apply_download_row(self, event):
+        task_id, name, status = event.get("id"), event.get("name"), event.get("status")
+        if (type(task_id) is not int or not isinstance(name, str)
+                or not isinstance(status, str) or status not in _DOWNLOAD_ROW_STATUSES):
+            return None
+        # Defensive display sanitization only; the GUI never accesses the download file.
+        name = "".join(c if c.isprintable() else "�" for c in ntpath.basename(name)[:255])
+        name = name or self._download_text("未知文件", "Unknown file")
+        self._inbox_confirm_pending.discard(task_id)
+        previous = self._inbox_rows.get(task_id)
+        if previous == (name, status):
+            return None
+        self._inbox_rows.pop(task_id, None)
+        self._inbox_rows[task_id] = (name, status)
+        iid = str(task_id)
+        values = (name, self._download_text(*_DOWNLOAD_ROW_STATUSES[status]))
+        if previous is None:
+            self._inbox_table.insert("", 0, iid=iid, values=values)
+        else:
+            self._inbox_table.item(iid, values=values)
+            self._inbox_table.move(iid, "", 0)
+        if len(self._inbox_rows) > _DOWNLOAD_ROW_LIMIT:
+            oldest = next(iter(self._inbox_rows))
+            del self._inbox_rows[oldest]
+            self._inbox_confirm_pending.discard(oldest)
+            self._inbox_table.delete(str(oldest))
+        if status == "threat" and (previous is None or previous[1] != "threat"):
+            return name
+        return None
+
+    def _selected_download_confirmation(self):
+        if self._closing or self._inbox_session is None or self._inbox_state != "receiving":
+            return None
+        selection = self._inbox_table.selection()
+        if selection:
+            task_id = int(selection[0])
+            row = self._inbox_rows.get(task_id)
+            if row is not None and row[1] == "confirm" and task_id not in self._inbox_confirm_pending:
+                return task_id
+        return None
+
+    def _refresh_download_confirmation(self, _event=None):
+        enabled = not self._inbox_confirmation_open and self._selected_download_confirmation() is not None
+        self._inbox_confirm_button.configure(state="normal" if enabled else "disabled")
+
+    def _confirm_download_archive(self):
+        if self._inbox_confirmation_open:
+            return
+        task_id = self._selected_download_confirmation()
+        if task_id is None:
+            return
+        row = self._inbox_rows[task_id]
+        text = self._download_text
+        self._inbox_confirmation_open = True
+        self._inbox_confirmation_note.configure(text="")
+        self._refresh_download_confirmation()
+        try:
+            confirmed = messagebox.askyesno(
+                text("确认扫描压缩包", "Confirm archive scan"),
+                text("仅扫描，不打开文件。是否继续？", "Scan this archive without opening it?") + f"\n\n{row[0]}",
+                default="no", parent=self)
+            # Tk keeps polling during the question. Do not confirm stale or evicted rows.
+            if (not confirmed or self._selected_download_confirmation() != task_id
+                    or self._inbox_rows.get(task_id) is not row):
+                return
+            try:
+                submitted = self._inbox_session.confirm(task_id) is not False
+            except Exception:
+                submitted = False
+            if submitted:
+                self._inbox_confirm_pending.add(task_id)
+            else:
+                self._inbox_confirmation_note.configure(text=text(
+                    "未能提交确认，请稍后重试。", "Confirmation could not be submitted. Try again shortly."))
+        finally:
+            self._inbox_confirmation_open = False
+            if not self._closing:
+                self._refresh_download_confirmation()
+
+    def _show_download_threat(self, name, count):
+        text = self._download_text
+        popup = self._inbox_threat_popup
+        if popup is None or not popup.winfo_exists():
+            # A non-modal, non-transient window remains independent of the minimized main window.
+            popup = self._inbox_threat_popup = ctk.CTkToplevel(self)
+            popup.title(text("VirusWise · 下载威胁", "VirusWise · Download Threat"))
+            popup.resizable(False, False)
+            popup.notice = ctk.CTkLabel(popup, text="", wraplength=380, justify="left")
+            popup.notice.pack(padx=18, pady=(16, 6))
+            ctk.CTkButton(popup, text=t("关闭"), command=popup.destroy).pack(padx=18, pady=(4, 14))
+            popup.count = 0
+        popup.count += count
+        popup.notice.configure(text=text(
+            f"发现 {popup.count} 项下载威胁。请勿打开或解压。\n最近命中：{name}",
+            f"Download threats detected: {popup.count}. Do not open or extract.\nMost recent: {name}"))
+        popup.deiconify()
+        popup.lift()
+
+    def _close_download_inbox(self):
+        if self._inbox_timer is not None:
+            self.after_cancel(self._inbox_timer)
+            self._inbox_timer = None
+        popup, self._inbox_threat_popup = self._inbox_threat_popup, None
+        if popup is not None and popup.winfo_exists():
+            popup.destroy()
+        session, self._inbox_session = self._inbox_session, None
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
     # 说明：下面名为 build settings page 的函数负责实现本模块中的一项具体功能。
     def _build_settings_page(self):
         frame = ctk.CTkScrollableFrame(self.content_frame)
@@ -728,6 +935,8 @@ class VirusWiseApp(ctk.CTk):
         ctk.CTkButton(extension_buttons, text=t("使用说明"), command=self._show_browser_extension_help).pack(side="left", padx=3)
         self._extension_test_btn = ctk.CTkButton(extension_buttons, text=t("测试连接"), command=self._test_browser_extension)
         self._extension_test_btn.pack(side="left", padx=3)
+        self._extension_unbind_btn = ctk.CTkButton(extension_buttons, text=t("解除绑定助手"), command=self._unbind_browser_extension)
+        self._extension_unbind_btn.pack(side="left", padx=3)
         self._extension_status = ctk.CTkLabel(extension_frame, text="", wraplength=540, justify="left")
         self._extension_status.pack(anchor="w", padx=8, pady=(0, 5))
 
@@ -873,95 +1082,122 @@ class VirusWiseApp(ctk.CTk):
             "1. 点「一键下载」，在 GitHub 的 Assets 下载扩展 ZIP 并解压。\n"
             "2. 到实际用来下载的浏览器加载扩展：ego lite 或 Chrome 打开 chrome://extensions/，"
             "Edge 打开 edge://extensions/。开启开发者模式，加载包含 manifest.json 的解压目录。\n"
-            "3. 在桌面设置点「测试连接」，选择浏览器。如果缺助手，确认自动配置，再粘贴浏览器内的 VirusWise 扩展 ID。\n"
-            "4. 助手配好后，在扩展面板开启「下载完成后自动扫描」，再点「测试本机连接」。"
-            "此版只验证连接，下载扫描还没有接到桌面端。"), parent=self)
+            "3. 在桌面设置点「测试连接」，选择浏览器。如果缺助手，确认自动配置。请使用同一份新版扩展包。\n"
+            "4. 助手配好后，在扩展面板开启「下载完成后提交扫描任务」，再点「测试本机连接」。"
+            "5. 请保持 VirusWise 主窗口运行（可以最小化）。在左侧「下载扫描」查看连接状态和结果。"
+            "扩展里的「已提交」不代表已扫描。"), parent=self)
 
-    def _test_browser_extension(self):
-        from core.browser_extension_setup import BROWSERS, inspect_registration, setup_registration
+    def _choose_extension_browser(self, title):
+        from core.browser_extension_setup import BROWSERS
 
         if self._closing:
-            return
-        choice = simpledialog.askstring(t("测试浏览器扩展连接"), t(
-            "用哪个浏览器？请输入 ego、chrome 或 edge。\n"
-            "ego 代表 ego lite。取消不会改任何配置。"), initialvalue="ego", parent=self)
+            return None
+        choice = simpledialog.askstring(t(title), t(
+            "用哪个浏览器？请输入 ego、chrome 或 edge。\nego 代表 ego lite。"),
+            initialvalue="ego", parent=self)
         if choice is None:
-            return
+            return None
         browser = choice.strip().lower()
         if browser not in BROWSERS:
             self._extension_status.configure(text=t("请输入 ego、chrome 或 edge。"))
+            return None
+        return browser, BROWSERS[browser]
+
+    def _extension_operation(self, operation, message, completed):
+        replies = queue.Queue(maxsize=1)
+        buttons = (self._extension_test_btn, self._extension_unbind_btn)
+        for button in buttons:
+            button.configure(state="disabled")
+        self._extension_status.configure(text=t(message))
+
+        def run():
+            try:
+                replies.put_nowait(operation())
+            except Exception:
+                replies.put_nowait('unavailable')
+
+        def finish(code):
+            for button in buttons:
+                button.configure(state="normal")
+            completed(code)
+
+        def poll():
+            if self._closing:
+                return
+            try:
+                code = replies.get_nowait()
+            except queue.Empty:
+                self.after(100, poll)
+            else:
+                finish(code)
+
+        try:
+            threading.Thread(target=run, daemon=True, name="VirusWise browser assistant setup").start()
+        except RuntimeError:
+            finish('unavailable')
             return
-        label = BROWSERS[browser]
+        self.after(100, poll)
+
+    def _test_browser_extension(self):
+        from core.browser_extension_setup import inspect_registration, setup_registration
+
+        selected = self._choose_extension_browser("测试浏览器扩展连接")
+        if selected is None:
+            return
+        browser, label = selected
+
+        def finish(code):
+            messages = {
+                'not_registered': "未找到本机助手注册。本次未配置。",
+                'manifest_missing': "已有注册，但助手清单不存在或不可用。没有覆盖旧注册。",
+                'helper_missing': "已有注册，但助手程序不存在或位置不可用。没有覆盖旧注册。",
+                'registered': "已有助手绑定，尚未验证浏览器连接。换了新版扩展时，可先解除旧绑定再配置。",
+                'configured': "已为新版扩展配置助手。请在扩展里点「测试本机连接」。",
+                'already_configured': "新版扩展助手已配置。请在扩展里点「测试本机连接」。",
+                'package_missing': "源码版或此安装缺少随包助手，请使用完整 Windows 包。",
+                'unstable_location': "不能从临时目录注册。请把整份 VirusWise 放到固定目录再试。",
+                'conflict': "发现已有或冲突的助手注册，未覆盖。",
+                'unsupported': "只支持 Windows 上的本机助手。",
+            }
+            self._extension_status.configure(text=t(messages.get(code, "未能确认助手设置，请检查后重试。")))
 
         def setup_if_missing(code):
             if code != 'not_registered':
                 finish(code)
                 return
             if not messagebox.askyesno(t("自动配置本机助手"), t(
-                    "未找到 {browser} 的本机助手。是否为当前 Windows 账户配置？不会覆盖已有注册。",
+                    "为当前 Windows 账户的 {browser} 配置新版 VirusWise 扩展助手？不会覆盖已有注册。",
                     browser=label), parent=self, default="no"):
                 finish(code)
                 return
-            extension_id = simpledialog.askstring(t("VirusWise 扩展 ID"), t(
-                "请从 {browser} 的扩展管理页，复制已安装的 VirusWise 扩展 ID。\n"
-                "只允许这个扩展连接。取消不会写入。", browser=label), parent=self)
-            if extension_id is None:
-                finish(code)
-                return
-            worker(lambda: setup_registration(browser, extension_id.strip()), finish, write=True)
+            self._extension_operation(lambda: setup_registration(browser, "jhngpmceggokjfkcjogeehimdphehpio"),
+                                      "正在配置本机助手…", finish)
+
+        self._extension_operation(lambda: inspect_registration(browser), "正在检查本机助手设置…", setup_if_missing)
+
+    def _unbind_browser_extension(self):
+        from core.browser_extension_setup import remove_registration
+
+        selected = self._choose_extension_browser("解除绑定助手")
+        if selected is None:
+            return
+        browser, label = selected
+        if not messagebox.askyesno(t("解除绑定助手"), t(
+                "解除当前账户中 {browser} 的 VirusWise 助手绑定？不会卸载扩展或删除助手程序。",
+                browser=label), parent=self, default="no"):
+            return
 
         def finish(code):
             messages = {
-                'not_registered': "未找到本机助手注册。本次未配置。",
-                'manifest_missing': "已有注册，但助手清单不存在或不可用。没有擅自覆盖旧注册。",
-                'helper_missing': "已有注册，但助手程序不存在或位置不可用。没有擅自覆盖旧注册。",
-                'registered': "找到助手文件，尚未验证浏览器连接。请在扩展面板点「测试本机连接」。",
-                'configured': "本机助手已配置，尚未验证连接。请在扩展面板点「测试本机连接」。",
-                'already_configured': "本机助手已配置，尚未验证连接。请在扩展面板点「测试本机连接」。",
-                'package_missing': "这份程序没有可用的随包助手。源码版可以检查配置，自动配置需要含助手的 Windows 安装包。",
-                'unstable_location': "不能从临时目录注册。请把整份 VirusWise 移到固定的安装目录再试。",
-                'conflict': "发现已有或冲突的助手注册，未覆盖。",
-                'invalid_extension': "扩展 ID 格式不对。请从浏览器的扩展管理页复制 VirusWise 的 32 位 ID。",
-                'unsupported': "此处只能检查 Windows 上的本机助手。",
+                'removed': "助手已解绑。可用「测试连接」重新配置。",
+                'not_registered': "当前账户没有这项助手绑定。",
+                'conflict': "无法确认这项绑定由当前 VirusWise 管理，未移除。",
+                'package_missing': "请用创建这项绑定的完整 VirusWise 程序解除绑定。",
+                'unsupported': "只支持 Windows 上的本机助手。",
             }
-            self._extension_status.configure(text=t(messages.get(code, "未能确认助手设置，请检查后重试。")))
-            self._extension_test_btn.configure(state="normal")
+            self._extension_status.configure(text=t(messages.get(code, "无法确认解绑完成，请检查后重试。")))
 
-        def worker(operation, completed, *, write=False):
-            replies = queue.Queue(maxsize=1)
-            self._extension_test_btn.configure(state="disabled")
-            self._extension_status.configure(text=t("正在配置本机助手…" if write else "正在检查本机助手设置…"))
-            deadline = time.monotonic() + 4
-
-            def run():
-                try:
-                    code = operation()
-                except Exception:
-                    code = 'unavailable'
-                replies.put_nowait(code)
-
-            def poll():
-                if self._closing:
-                    return
-                try:
-                    code = replies.get_nowait()
-                except queue.Empty:
-                    # Never enable the button while a confirmed write is still in progress.
-                    if not write and time.monotonic() >= deadline:
-                        finish('unavailable')
-                    else:
-                        self.after(100, poll)
-                else:
-                    completed(code)
-
-            try:
-                threading.Thread(target=run, daemon=True, name="VirusWise browser assistant setup").start()
-            except RuntimeError:
-                finish('unavailable')
-                return
-            self.after(100, poll)
-
-        worker(lambda: inspect_registration(browser), setup_if_missing)
+        self._extension_operation(lambda: remove_registration(browser), "正在解除助手绑定…", finish)
 
 
     def _manage_boot_baseline(self, revoke):
@@ -2021,6 +2257,8 @@ class VirusWiseApp(ctk.CTk):
         self._check_ad_queue()
         self._start_suspended_refresh()
         self._poll_service_live_status()
+        if self._inbox_session is not None:
+            self._inbox_timer = self.after(_DOWNLOAD_POLL_MS, self._poll_download_inbox)
 
     # 说明：下面名为 check ad queue 的函数负责实现本模块中的一项具体功能。
     def _check_ad_queue(self):
@@ -3269,6 +3507,7 @@ class VirusWiseApp(ctk.CTk):
                 self.ad_restarting = False
             except queue.Empty:
                 pass
+        self._close_download_inbox()
         self._stop_disk_health()
         self._stop_folder_prescan()
         if self._cleanup_job is not None:
