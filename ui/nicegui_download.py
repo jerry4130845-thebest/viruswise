@@ -18,7 +18,8 @@ _STATES = {
     'connecting': ('sync', '正在连接下载扫描助手…'),
     'receiving': ('check_circle', '正在接收浏览器下载任务。'),
     'unbound': ('link_off', '尚未检测到可用的浏览器助手绑定。'),
-    'unavailable': ('info', '下载扫描暂不可用。'),
+    'unavailable': ('info', '本机接收端暂不可用。'),
+    'scanner_unavailable': ('info', '接收端已启动，但下载扫描器暂不可用。'),
 }
 _STATUSES = {
     'queued': ('schedule', '已排队'),
@@ -140,6 +141,8 @@ class DownloadPage:
         elif self._state == 'unbound':
             note = ('请先在本页配置助手，或查看扩展使用说明。' if self._can_manage_binding() else
                     '请在普通权限窗口配置助手，配置后本页会自动更新。')
+        elif self._state == 'scanner_unavailable':
+            note = '无需重新配对。扫描器将自动重试初始化。'
         elif self._state == 'receiving':
             note = '切页或最小化时仍会接收，退出即停止。'
         self._state_note.set_text(note)

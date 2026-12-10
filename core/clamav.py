@@ -6,11 +6,14 @@ location is the executable trust decision; this module does not establish the
 publisher cryptographically, install ClamAV, update, quarantine or fall back.
 """
 
+import codecs
+import hashlib
 import math
 import ntpath
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import time
@@ -131,6 +134,8 @@ class _Windows:
             (self.kernel, (
                 ("CreateFileW", H, (S, D, D, P, D, D, H)),
                 ("CloseHandle", B, (H,)), ("GetFileType", D, (H,)),
+                ("GetCurrentProcess", H, ()),
+                ("DuplicateHandle", B, (H, H, H, P, D, B, D)),
                 ("GetFileInformationByHandle", B, (H, P)),
                 ("GetFileInformationByHandleEx", B, (H, c.c_int, P, D)),
                 ("GetLogicalDrives", D, ()),
@@ -302,6 +307,25 @@ class _Windows:
         n = self.w.DWORD()
         self.require(self.kernel.ReadFile(handle, buf, len(buf), c.byref(n), None))
         return buf.raw[:n.value]
+
+    @contextmanager
+    def file_descriptor(self, handle):
+        # os.fstat must describe the same object as the Win32 pin, not a
+        # second open by name. The CRT owns only this noninheritable duplicate.
+        import msvcrt
+
+        process = self.kernel.GetCurrentProcess()
+        duplicate = self.w.HANDLE()
+        self.require(self.kernel.DuplicateHandle(process, handle, process, self.c.byref(duplicate), 0, False, 2))
+        try:
+            fd = msvcrt.open_osfhandle(duplicate.value, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            self.kernel.CloseHandle(duplicate)
+            raise
+        try:
+            yield fd
+        finally:
+            os.close(fd)
 
     def lock(self, path, volume, stack, *, trusted=False, directory=None, data=True,
              publish_parent=False, require_single_link=True):
@@ -930,12 +954,23 @@ _SCAN_OPTIONS = (
 _READ_ERROR = re.compile(r"(?i)\b(?:CL_)?ENOTREAD\b|can(?:not|'t) (?:read|open|access)|(?:read|open) error|permission denied|access (?:is )?denied")
 
 
-def _analyse(output, files, issues, statistics, *, skipped_paths=None, hit_paths=None):
+# Restrict disposition to known flat input types. A root path in FOUND is
+# not evidence that a container/member or unpacked executable was the hit.
+_FLAT_TYPES = {"CL_TYPE_TEXT_ASCII", "CL_TYPE_TEXT_UTF8"}
+_NON_TEXT_BYTES = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
+_DISPOSITION_RECORDS = (
+    (" FileHash: ", re.compile(r"([0-9a-fA-F]{64}) \(sha2-256\)")),
+    (" FileType: ", re.compile(r"(CL_TYPE_[A-Z0-9_]{1,96})")),
+)
+
+
+def _analyse(output, files, issues, statistics, *, skipped_paths=None, hit_paths=None, disposition=None):
     """Only match complete result records for independently inventoried paths."""
     expected = set(files)
     found, clean, threat_keys, threats = set(), set(), set(), []
     skipped_paths = skipped_paths if skipped_paths is not None else {}
     hit_paths = hit_paths if hit_paths is not None else set()
+    records = ({}, {}) if disposition is not None else ()
     in_summary = False
     fields = {}
     engine_version = None
@@ -1004,6 +1039,16 @@ def _analyse(output, files, issues, statistics, *, skipped_paths=None, hit_paths
                 skipped_paths[key] = reason
                 issues.add(reason)
                 continue
+        for candidates, (separator, pattern) in zip(records, _DISPOSITION_RECORDS):
+            file, split, value = line.rpartition(separator)
+            if split and file in expected:
+                match = pattern.fullmatch(value)
+                candidates[file] = match[1] if match and file not in candidates else None
+                break
+        else:
+            candidates = None
+        if candidates is not None:
+            continue
         if line.startswith(("LibClamAV Warning:", "WARNING:")) and "database is older than 7 days" in line:
             issues.add("stale_database")
         elif line.startswith(("LibClamAV Error:", "ERROR:")) and re.search(
@@ -1020,6 +1065,10 @@ def _analyse(output, files, issues, statistics, *, skipped_paths=None, hit_paths
     statistics.update(fields)
     if fields.get("errors"):
         issues.add("engine_errors")
+    if records:
+        hashes, types = records
+        disposition.update((file, digest.lower()) for file, digest in hashes.items()
+                           if digest is not None and types.get(file) in _FLAT_TYPES)
     return threats, found, clean, engine_version
 
 
@@ -1050,8 +1099,62 @@ def _changed(win, handle, before):
         return True
 
 
+def _disposition_stat(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_dev or not info.st_ino
+            or getattr(info, "st_file_attributes", 0) & 0x400):
+        return None
+    # Same tuple as utils.quarantine._identity, including Python's Windows
+    # timestamp semantics. Do not substitute NT FILE_BASIC_INFO ChangeTime.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _disposition_identity(win, path, handle, before, pinned, engine_digest, check):
+    """Bind the CLI's digest to the exact file held open across the scan."""
+    if pinned is None:
+        return None
+    try:
+        info = win.info(handle)
+        if info.links != 1 or _snapshot(info) != before or win.identity(handle, info) != pinned[1]:
+            return None
+        with win.file_descriptor(handle) as fd:
+            identity = _disposition_stat(os.fstat(fd))
+            if identity is None or identity[2] != _size(info):
+                return None
+            os.lseek(fd, 0, os.SEEK_SET)  # inventory may have already consumed a prefix
+            digest = hashlib.sha256()
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            offset = 0
+            while True:
+                check()
+                chunk = os.read(fd, _MIB)
+                if not chunk:
+                    break
+                if ((not offset and _archive_candidate(path, chunk[:512]))
+                        or _NON_TEXT_BYTES.search(chunk)):
+                    return None
+                # ClamAV type identification can use only a prefix. Reject
+                # binary/truncated text anywhere in the complete stream.
+                decoder.decode(chunk)
+                offset += len(chunk)
+                if offset > identity[2]:
+                    return None
+                digest.update(chunk)
+            decoder.decode(b"", final=True)
+            if (offset != identity[2] or digest.hexdigest() != engine_digest
+                    or _disposition_stat(os.fstat(fd)) != identity
+                    or _disposition_stat(os.lstat(path)) != identity):
+                return None
+            after = win.info(handle)
+            if after.links == 1 and _snapshot(after) == before and win.identity(handle, after) == pinned[1]:
+                return identity
+    except (OSError, ValueError):
+        pass  # Optional evidence failure does not change the detection.
+    return None
+
+
 class _Scan:
-    def __init__(self, on_progress):
+    def __init__(self, on_progress, *, collect_disposition=False):
+        self.collect_disposition = collect_disposition
         self.on_progress = on_progress
         self.progress_stage, self.last_progress = None, -math.inf
         self.statistics = dict.fromkeys(_SUMMARY.values())
@@ -1172,15 +1275,16 @@ class _Scan:
         check()
         return accepted
 
-    def record_batch(self, win, code, output, stop, mapped, metadata, check):
+    def record_batch(self, win, code, output, stop, mapped, metadata, check, *, collect_disposition=False):
         batch, s = self.batch, self.statistics
         if code is not None:
             self.exit_code = code if self.exit_code is None else max(self.exit_code, code)
         stats = dict.fromkeys(_SUMMARY.values())
         stats["expected_files"] = len(batch.files)
         issues, skips, hits = set(), {}, set()
+        engine_digests = {} if collect_disposition else None
         threats, found, clean, version = _analyse(output, batch.files, issues, stats,
-                                                 skipped_paths=skips, hit_paths=hits)
+                                                 skipped_paths=skips, hit_paths=hits, disposition=engine_digests)
         if version and stats["known_viruses"]:
             self.engine_version, self.database = version, metadata
         for key in _SUMMARY.values():
@@ -1223,6 +1327,8 @@ class _Scan:
         fallback = "engine_unreadable" if "engine_unreadable" in issues else "incomplete_coverage"
         for file, (h, before, identity) in batch.files.items():
             if changed or (file in confirmed and not stopping() and _changed(win, h, before)):
+                if engine_digests is not None:
+                    engine_digests.pop(file, None)
                 self.skip("target_changed", file)
             elif file not in confirmed:
                 self.skip(skips.get(file, stop or fallback), file)
@@ -1234,6 +1340,24 @@ class _Scan:
                     if len(self.seen) > _DEDUP_FILES:
                         self.seen.popitem(last=False)
                         s["dedup_evicted"] += 1
+        if engine_digests and status == "completed" and not stop and not changed:
+            by_path = {}
+            for threat in threats[:remaining]:
+                file = threat["path"]
+                if file not in engine_digests or file not in confirmed or stopping():
+                    continue
+                if file not in by_path:
+                    h, before, pinned = batch.files[file]
+                    try:
+                        by_path[file] = _disposition_identity(win, file, h, before, pinned, engine_digests[file], check)
+                    except _Stop as exc:
+                        stop = exc.issue
+                        break
+            if not stopping() and mapped():
+                for threat in threats[:remaining]:
+                    file = threat["path"]
+                    if by_path.get(file) is not None:
+                        threat.update(disposition_identity=by_path[file], sha256=engine_digests[file])
         self.issues.update(issues)
         batch.clear()
         self.progress("scanning", force=True)
@@ -1251,6 +1375,11 @@ class _Scan:
         batch, s = self.batch, self.statistics
         manifest = ntpath.join(scratch, "targets.txt")
         args = [*args, "--file-list=" + manifest]
+        # Archive mode's FOUND labels can refer to inner content. Do not
+        # request evidence in that mode, even for apparently ordinary files.
+        collect_disposition = self.collect_disposition and extraction is None
+        if collect_disposition:
+            args.extend(("--log-hash=yes", "--hash-alg=sha2-256", "--log-file-type=yes"))
         excluded = {ntpath.normcase(scratch)}
         if extraction is not None:
             excluded.add(ntpath.normcase(extraction))
@@ -1304,7 +1433,8 @@ class _Scan:
             if extraction is not None:
                 options["extraction"] = True
             code, output, stop = win.run(exe, args, scratch, deadline, cancel_event, **options)
-            self.record_batch(win, code, output, stop, mapped, metadata, check)
+            self.record_batch(win, code, output, stop, mapped, metadata, check,
+                              collect_disposition=collect_disposition)
             check()
 
         self.progress("inventory")
@@ -1364,7 +1494,7 @@ class _Scan:
 
 
 def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None,
-                scope=None, on_progress=None, authorize_archives=None, interactive=False):
+                scope=None, on_progress=None, authorize_archives=None, interactive=False, collect_disposition=False):
     """Offline scan of default file streams using verified clamscan batches.
 
     Deadline covers inventory and every child. The rolling physical-ID cache
@@ -1376,7 +1506,7 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
     Without consent (including late discoveries), known archives are skipped as
     archive_declined and ClamAV's native archive parsing is disabled.
     """
-    scan = _Scan(on_progress)
+    scan = _Scan(on_progress, collect_disposition=collect_disposition is True)
     stage = "unsupported_platform"
 
     def finish(status, note=None):

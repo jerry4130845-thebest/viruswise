@@ -17,6 +17,7 @@ from webview import FileDialog
 from core.scanning import MAX_UPLOAD_SIZE, ScanError, scan_path
 from utils.config import load_config
 from ui.nicegui_settings import auto_quarantine_enabled
+from ui.nicegui_scan_results import ScanResults
 from utils.quarantine import _identity, quarantine
 from utils.whitelist import load_whitelist
 
@@ -196,7 +197,6 @@ class VirusTotalPage:
         self._stop_isolation = threading.Event()
         self._results = {}
         self._dispositions = {}
-        self._selection = None
 
         with ui.column().classes('w-full gap-4 min-w-0') as self._root:
             with ui.card().classes('vw-card w-full'):
@@ -230,20 +230,8 @@ class VirusTotalPage:
             with ui.card().classes('vw-card w-full'):
                 ui.label('扫描结果').classes('text-lg font-medium')
                 self._summary = ui.label('尚无扫描结果。').classes('break-all')
-                self._table = ui.table(columns=[
-                    dict(name='verdict', label='判定', field='verdict', align='left'),
-                    dict(name='path', label='路径', field='path', align='left',
-                         style='white-space:normal; overflow-wrap:anywhere; min-width:10rem'),
-                    dict(name='detail', label='说明', field='detail', align='left',
-                         style='white-space:normal; overflow-wrap:anywhere'),
-                    dict(name='disposition', label='隔离状态', field='disposition', align='left',
-                         style='white-space:normal; overflow-wrap:anywhere'),
-                ], rows=[], row_key='id', pagination=10).classes('w-full')
-                self._table.set_visibility(False)
-                with ui.row().classes('w-full items-center') as self._actions:
-                    self._select_slot = ui.column().classes('flex-1 min-w-0')
-                    self._isolate = ui.button('隔离选中项…', on_click=self._ask_isolation).props('outline')
-                self._actions.set_visibility(False)
+                self._result_view = ScanResults(self._ask_isolation,
+                                                lambda item: self._privileged_idle() and self._eligible(item))
                 self._isolation_status = ui.label('').classes('vw-muted')
             self._timer = ui.timer(0.15, self._drain, active=False)
         self.refresh_key_status()
@@ -284,9 +272,7 @@ class VirusTotalPage:
         self._upload.set_enabled(can_scan)
         self._cancel_button.set_enabled(bool(self._task and not self._task.cancel.is_set()
                                              and not self._worker.done()))
-        if self._selection is not None:
-            self._selection.set_enabled(self._privileged_idle())
-        self._isolate.set_enabled(self._privileged_idle() and bool(self._selected_ids()))
+        self._result_view.refresh()
 
     async def _pick(self, *, folder):
         if not self._idle():
@@ -452,10 +438,8 @@ class VirusTotalPage:
         return row is not None and row.candidate is not None and item_id not in self._dispositions
 
     def _selected_ids(self):
-        values = self._selection.value if self._selection is not None else None
-        if not isinstance(values, list):
-            return ()
-        return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and self._eligible(value)))
+        item_id = self._result_view.selected_id()
+        return (item_id,) if item_id is not None and self._eligible(item_id) else ()
 
     def _render_results(self):
         rows = []
@@ -463,19 +447,8 @@ class VirusTotalPage:
             state = self._dispositions.get(item_id)
             label = _DISPOSITIONS.get(state, '未隔离' if row.candidate is not None else '—')
             rows.append(dict(id=item_id, path=row.display_path, verdict=_VERDICTS[row.verdict],
-                             detail=row.detail, disposition=label))
-        self._table.rows = rows
-        self._table.set_visibility(bool(rows))
-        self._selection = None
-        self._select_slot.clear()
-        eligible = {item_id: row.display_path for item_id, row in self._results.items() if self._eligible(item_id)}
-        if self._restricted_reason is None and eligible:
-            # A fresh element prevents a selection event from an old result set
-            # being interpreted against a new group of options.
-            with self._select_slot:
-                self._selection = ui.select(eligible, value=[], multiple=True, label='选择要隔离的文件',
-                                            on_change=self._controls).classes('w-full')
-        self._actions.set_visibility(self._selection is not None)
+                             detail=row.detail, disposition=label, hit=row.verdict == 'malicious'))
+        self._result_view.set_rows(rows)
 
     def _ask_isolation(self):
         if not self._privileged_idle() or not (selected := self._selected_ids()):

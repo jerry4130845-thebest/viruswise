@@ -117,12 +117,19 @@ def run_worker(connection, stop, *, loopback=None):
                     new_state = ('listening' if registration == 'registered' else
                                  'unavailable' if registration == 'unavailable' else 'not_registered')
                     if new_state == 'listening' and not stop.is_set():
-                        if host is None:
-                            host = _Host()
                         if loopback is None:
+                            if host is None:
+                                host = _Host()
                             if receiver is None:
                                 receiver = Server(jobs)
                             receiver.start()  # checks the ordinary interactive token
+                        elif host is None:
+                            try:
+                                host = _Host()
+                            except Exception:
+                                # The paired listener is already bound. Do not report
+                                # it as offline when the scanner alone cannot initialize.
+                                new_state = 'scanner_unavailable'
                 except Exception:
                     new_state = 'unavailable'
                 if stop.is_set():
@@ -180,6 +187,16 @@ def run_worker(connection, stop, *, loopback=None):
                         status = 'unavailable'
                     row(row_id, path, status)
                 active = None
+
+            if state == 'scanner_unavailable' and not stop.is_set():
+                try:
+                    job = jobs.get_nowait()
+                except queue.Empty:
+                    continue
+                if isinstance(job, tuple):
+                    row(job[0], job[1], 'unavailable')
+                else:
+                    row(next(ids), job, 'unavailable')
 
             if state == 'listening' and active is None and not stop.is_set():
                 try:

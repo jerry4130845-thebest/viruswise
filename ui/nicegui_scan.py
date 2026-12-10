@@ -20,6 +20,8 @@ from core.clamav_deploy import deploy_clamav, discover_clamav, validate_clamav
 from core.scanning import scan_path
 from utils.config import clamav_paths, load_config, save_clamav_paths
 from utils.logging import main_log
+from utils.quarantine import quarantine
+from ui.nicegui_scan_results import ScanResults
 from utils.paths import DATA_DIR
 
 
@@ -230,7 +232,7 @@ def _run_scan(task):
         outcome = scan_path(task.target, 'clamav', clamav_scope=scope,
                             clamav_engine_dir=info['engine_dir'], clamav_database_dir=info['database_dir'],
                             timeout=timeout, cancel_event=task.cancel, on_event=receive,
-                            authorize_archives=authorize_archives)
+                            authorize_archives=authorize_archives, collect_disposition=True)
         if task.cancel.is_set() and outcome['status'] != 'cancelled':
             return dict(outcome, status='cancelled', message='已取消 · 保留已扫描结果')
         if task.verify_signatures and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
@@ -285,6 +287,9 @@ class ScanPage:
         self._task = None
         self._worker = None
         self._setup_worker = self._setup_task = None
+        self._disposition_worker = None
+        self._candidates = {}
+        self._disposition_dialog = None
         self._engine_status = None
         self._closing = self._picking = False
         self._archive_dialog = self._archive_request = None
@@ -293,7 +298,7 @@ class ScanPage:
         with ui.column().classes('w-full gap-4 min-w-0') as self._root:
             with ui.card().classes('vw-card w-full'):
                 ui.label('ClamAV 扫描').classes('vw-title')
-                ui.label('本机离线扫描，不上传文件。命中只报告，不删除或隔离。').classes('vw-muted')
+                ui.label('本机离线扫描，不上传文件。扫描不自动处置；可手动隔离符合条件的命中项。').classes('vw-muted')
                 if self._restricted_reason is None:
                     engine_status = '开始扫描时检查现有 ClamAV 安装。'
                 else:
@@ -332,16 +337,8 @@ class ScanPage:
                     ui.label('扫描结果').classes('text-lg font-medium')
                     self._details_button = ui.button('扫描详情', icon='info_outline').props('flat')
                 self._summary = ui.label('尚无扫描结果。').classes('break-all')
-                self._table = ui.table(columns=[
-                    dict(name='verdict', label='结论', field='verdict', align='left',
-                         classes='font-medium', headerClasses='whitespace-nowrap'),
-                    dict(name='path', label='路径或范围', field='path', align='left',
-                         style='white-space:normal; overflow-wrap:anywhere; min-width:12rem'),
-                    dict(name='detail', label='检测或说明', field='detail', align='left',
-                         style='white-space:normal; overflow-wrap:anywhere; min-width:8rem'),
-                    dict(name='signature', label='数字签名', field='signature', align='left'),
-                ], rows=[], row_key='id', pagination=10).classes('w-full')
-                self._table.set_visibility(False)
+                self._result_view = ScanResults(self._ask_isolation, self._allow_isolation, with_signature=True)
+                self._disposition_note = ui.label().classes('vw-muted text-sm')
 
             with ui.dialog().props('persistent') as self._full_dialog, ui.card().classes('vw-card'):
                 ui.label('确认全盘扫描').classes('text-lg font-medium')
@@ -375,6 +372,7 @@ class ScanPage:
         self._setup_stop.set_visibility(self._setup_task is not None)
         self._setup_stop.set_enabled(bool(self._setup_task and not self._setup_task.cancel.is_set()))
         self._signature_option.set_enabled(available)
+        self._result_view.refresh()
         mode = self._mode.value
         self._mode.set_enabled(idle)
         self._pick_file.set_visibility(mode in ('file', 'custom'))
@@ -522,7 +520,8 @@ class ScanPage:
 
     @property
     def busy(self):
-        return self._task is not None or self._setup_worker is not None
+        return (self._task is not None or self._setup_worker is not None
+                or self._disposition_worker is not None or self._disposition_dialog is not None)
 
     def refresh_controls(self):
         self._controls()
@@ -559,8 +558,9 @@ class ScanPage:
         self._summary.set_text('扫描进行中…')
         self._details_dialog.close()
         self._details_button.disable()
-        self._table.rows = []
-        self._table.set_visibility(False)
+        self._candidates.clear()
+        self._result_view.set_rows([])
+        self._disposition_note.set_text('')
         self._render_targets()
         self._worker = asyncio.create_task(asyncio.to_thread(_run_scan, task))
         self._timer.activate()
@@ -667,21 +667,87 @@ class ScanPage:
         self._details.set_text(_format_details(outcome))
         self._details_button.enable()
         rows = [dict(id=item['item_id'], path=item['path'], detail=item.get('type') or item.get('error') or '',
-                     signature=signatures.get(item['item_id'], '—'),
+                     signature=signatures.get(item['item_id'], '—'), disposition='—', hit=item['verdict'] == 'malicious',
                      verdict={'malicious': '发现威胁', 'not_flagged': '未发现威胁'}.get(
                          item['verdict'], '未判定')) for item in outcome.get('results', ())]
-        self._table.rows = rows
-        self._table.set_visibility(bool(rows))
+        self._candidates = {}
+        for item in outcome.get('results', ()):
+            identity, digest = item.get('disposition_identity'), item.get('sha256')
+            if (status == 'completed' and item.get('verdict') == 'malicious' and item.get('status') == 'completed'
+                    and isinstance(identity, tuple) and len(identity) == 5
+                    and isinstance(digest, str) and len(digest) == 64):
+                self._candidates[item['item_id']] = (item['path'], digest, identity)
+        self._result_view.set_rows(rows)
         self._render_targets()
         stats = (outcome.get('clamav') or {}).get('statistics') or {}
         if stats:
             self._progress_counts.set_text(_counts(stats['confirmed_files'], stats['hit_files'], stats['skipped_files']))
         main_log(f"ClamAV：{_STATUSES.get(status, status)} · 命中 {stats.get('hit_files', 0):,} 项。")
 
+    def _allow_isolation(self, item_id):
+        return self._can_start() and item_id in self._candidates
+
+    def _ask_isolation(self):
+        item_id = self._result_view.selected_id()
+        if not self._allow_isolation(item_id):
+            return
+        candidate = self._candidates[item_id]
+
+        def close():
+            if self._disposition_dialog is dialog:
+                self._disposition_dialog = None
+            dialog.close()
+            dialog.delete()
+            if not self._closing:
+                self._controls()
+
+        async def confirm():
+            if self._disposition_dialog is not dialog or not dialog.value:
+                return
+            close()
+            if not self._allow_isolation(item_id) or self._candidates.get(item_id) != candidate:
+                return
+            path, digest, identity = candidate
+            self._disposition_worker = asyncio.create_task(asyncio.to_thread(
+                quarantine, path, expected_sha256=digest, expected_identity=identity))
+            self._controls()
+            try:
+                result = await asyncio.shield(self._disposition_worker)
+                status = result.get('status')
+            except Exception:
+                status = 'failed'
+            finally:
+                self._disposition_worker = None
+            if self._closing:
+                return
+            label = {'isolated': '已隔离', 'copied_not_removed': '已保存副本，原文件未移除'}.get(
+                status, '隔离失败，未确认移除原文件')
+            self._candidates.pop(item_id, None)
+            self._disposition_note.set_text(label)
+            rows = [dict(row, disposition=label) if row['id'] == item_id else row
+                    for row in self._result_view.table.rows]
+            self._result_view.set_rows(rows)
+            self._controls()
+
+        with self._root, ui.dialog().props('persistent') as dialog, ui.card().classes('vw-card'):
+            ui.label('确认隔离选中的文件？').classes('text-lg font-medium')
+            ui.label(candidate[0]).classes('break-all')
+            ui.label('将复核扫描时的文件身份和内容；确认隔离成功后会移除原文件。')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('取消', on_click=close).props('flat')
+                ui.button('确认隔离', on_click=confirm).props('color=negative')
+        self._disposition_dialog = dialog
+        dialog.open()
+        self._controls()
+
     async def shutdown(self):
         """Stop accepting scans, signal cooperative cancellation, and join the worker."""
         self._closing = True
         self._timer.deactivate()
+        if self._disposition_dialog is not None:
+            self._disposition_dialog.close()
+        if self._disposition_worker is not None:
+            await asyncio.shield(self._disposition_worker)
         task, worker = self._task, self._worker
         setup_worker, setup_task = self._setup_worker, self._setup_task
         if setup_task is not None:

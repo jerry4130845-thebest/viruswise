@@ -15,7 +15,7 @@ from . import browser_download_ipc as ipc
 _LIMIT = 4096
 _ID = re.compile(r'[0-9a-f]{48}')
 _PREFIX = r'\\.\pipe\VirusWise.InboxDisplay.v1.'
-_STATES = {'connecting', 'receiving', 'unbound', 'unavailable'}
+_STATES = {'connecting', 'receiving', 'unbound', 'unavailable', 'scanner_unavailable'}
 _ROWS = {'queued', 'scanning', 'confirm', 'threat', 'not_flagged', 'unavailable'}
 _BIND_ACTIONS = ('inspect', 'setup', 'remove')
 _BIND_BROWSERS = ('ego', 'chrome', 'edge')

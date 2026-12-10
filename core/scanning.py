@@ -273,7 +273,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
               sensitive=False, poll_attempts=None, logger=None,
               clamav_engine_dir=None, clamav_database_dir=None, clamav_scope=None,
-              authorize_archives=None):
+              authorize_archives=None, collect_disposition=False):
     """Scan a file/directory with the explicit engine; never fall back.
 
     ClamAV requires explicit engine and database directories and no network,
@@ -282,6 +282,10 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     "custom" requires a nonempty tuple of absolute Windows drive paths.
     The optional ClamAV authorize_archives callback is the only interactive
     preflight hook; it must return True to permit archive extraction.
+    collect_disposition opts in to evidence on eligible physical ClamAV hits;
+    it does not authorize any action on those files.
+    collect_disposition opts in to evidence on eligible physical ClamAV hits;
+    it does not authorize any action on those files.
 
     Returns {scan_id, engine, path, status, verdict, results, counts, message}.
     status describes execution, NOT cleanliness; verdict is malicious, not_flagged
@@ -371,7 +375,8 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                                  database_dir=clamav_database_dir, deadline=deadline,
                                  cancel_event=cancel, logger=logger, scope=clamav_scope,
                                  on_progress=(lambda **data: emit('progress', **data)) if on_event else None,
-                                 authorize_archives=authorize_archives)
+                                 authorize_archives=authorize_archives,
+                                  **({"collect_disposition": True} if collect_disposition is True else {}))
             status = report['status']
             message = report.get('message') or 'ClamAV 未返回可用说明'
             clamav_details = {key: report[key] for key in (
@@ -385,6 +390,8 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                     continue
                 item = _result(task, threat['path'], status, 'malicious', 'ClamAV')
                 item['type'] = threat['name']
+                if collect_disposition is True and 'disposition_identity' in threat and 'sha256' in threat:
+                    item.update(disposition_identity=threat['disposition_identity'], sha256=threat['sha256'])
                 results.append(item)
                 emit('result', result=item)
             if not results or status != 'completed':
