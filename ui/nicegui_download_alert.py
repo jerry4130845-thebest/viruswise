@@ -246,7 +246,7 @@ class _AlertWindow:
         return True
 
     def render(self):
-        self.summary.configure(text=('仅测试，未拦截，也不代表网站有风险。' if self.test else
+        self.summary.configure(text=('测试提醒 · 未拦截 · 未判定网站风险' if self.test else
                                      f'共 {self.total} 次命中 · 最近命中的' + ('网站' if self.website else '文件')))
         recent = list(islice(reversed(self.by_name), _RECENT))
         for i, row in enumerate(self.rows):

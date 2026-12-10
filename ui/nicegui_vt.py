@@ -32,12 +32,12 @@ _STATUSES = {
 _VERDICTS = {'malicious': '达到报警阈值', 'not_flagged': '未达到报警阈值',
              'whitelisted': '白名单跳过（未经扫描）', 'unknown': '未判定'}
 _FAILURE = '查询失败；请检查文件访问、网络、API 密钥或服务配额。'
-_REMOTE_NOTICE = '停止本地等待不代表远端分析停止，也不会撤回已上传文件。'
+_REMOTE_NOTICE = '云端分析可能仍在进行，已上传的文件无法撤回。'
 _UNKNOWN_DETAILS = {
     'VT未收录；未授权上传，仅查询哈希，未判定': 'VirusTotal 未收录；本次未授权上传。',
     'VT未收录且文件超过30MB；不上传，未判定': 'VirusTotal 未收录；文件超过上传上限。',
     '文件已增大至超过30MB；不上传，未判定': '文件已增大至超过上传上限。',
-    'VT未提供有效引擎判定，不能视为安全': 'VirusTotal 未提供有效引擎判定。',
+    'VirusTotal 未返回有效引擎结果；未判定。': 'VirusTotal 未返回有效引擎结果。',
 }
 _DISPOSITIONS = {
     'isolated': '已隔离（原文件已移除）', 'copied_not_removed': '仅保存隔离副本（原文件未移除）',
@@ -430,7 +430,7 @@ class VirusTotalPage:
         note = _FAILURE if status == 'failed' else ''
         if status in ('cancelled', 'timeout', 'pending'):
             note += _REMOTE_NOTICE
-        self._summary.set_text(f'{phase}。{note} 未达阈值、跳过或未判定不代表文件安全。')
+        self._summary.set_text(f'{phase}。{note}')
         self._render_results()
 
     def _eligible(self, item_id):

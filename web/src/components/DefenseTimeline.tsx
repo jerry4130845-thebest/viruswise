@@ -104,10 +104,9 @@ export default function DefenseTimeline() {
               为什么这个进程值得留意
             </p>
             <p className="mt-2 max-w-[62ch] text-[14px] leading-[1.85] text-ink">
-              它是从下载目录启动的，并且尝试写入开机启动项。这两条都是
+              它从下载目录启动，又尝试写入开机启动项。VirusWise 根据这两条
               <strong className="font-bold">行为线索</strong>
-              ，不是病毒判定——很多正常软件也会这么做。VirusWise 只把它标成「留意」并提醒你，
-              是否继续、是否处置，由你决定。
+              标记为「留意」。
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <FileTag dir="" name="setup.exe" tone="caution" />
@@ -145,7 +144,7 @@ export default function DefenseTimeline() {
         </div>
 
         <p className="mt-4 border-l-[3px] border-seal bg-seal-tint/55 px-4 py-3 text-[14px] leading-[1.8] text-seal">
-          陌生程序不等于病毒。主动防御给出的是行为评分和提醒，把最终判断留给你。
+          收到「留意」提醒时，可以先核对程序来源，再决定是否继续运行。
         </p>
       </div>
     </div>

@@ -1018,7 +1018,7 @@ class VirusWiseApp(ctk.CTk):
         service_frame.pack(fill="x", padx=10, pady=5)
         ctk.CTkLabel(service_frame, text=t("Windows 防御服务"), font=("Arial", 13, "bold")).pack(anchor="w", pady=(0,5))
         self.service_status = ctk.CTkLabel(
-            service_frame, text=t("运行不代表防护就绪。开机防护需要管理员发布白名单；手动启停请使用 Windows 服务管理器。"),
+            service_frame, text=t("请查看服务状态中的防护就绪信息。开机防护需要管理员发布白名单；手动启停请使用 Windows 服务管理器。"),
             wraplength=660, justify="left")
         self.service_status.pack(anchor="w", padx=5, pady=5)
         self.service_live_status = ctk.CTkLabel(service_frame, text="", wraplength=660, justify="left")
@@ -1102,9 +1102,8 @@ class VirusWiseApp(ctk.CTk):
             "2. 到实际用来下载的浏览器加载扩展：ego lite 或 Chrome 打开 chrome://extensions/，"
             "Edge 打开 edge://extensions/。开启开发者模式，加载包含 manifest.json 的解压目录。\n"
             "3. 在 VirusWise 的「下载扫描」页点「测试连接」，选择浏览器。如果缺助手，确认自动配置。请使用同一份新版扩展包。\n"
-            "4. 助手配好后，在扩展面板开启「下载完成后提交扫描任务」，再点「测试本机连接」。"
-            "5. 请保持 VirusWise 主窗口运行（可以最小化）。在左侧「下载扫描」查看连接状态和结果。"
-            "扩展里的「已提交」不代表已扫描。"), parent=self)
+            "4. 助手配好后，在扩展面板开启「下载完成后提交扫描任务」，再点「测试本机连接」。\n"
+            "5. 保持 VirusWise 运行（可最小化）。在左侧「下载扫描」查看连接状态和扫描结果。"), parent=self)
 
     def _choose_extension_browser(self, title):
         from core.browser_extension_setup import BROWSERS
@@ -1287,7 +1286,7 @@ class VirusWiseApp(ctk.CTk):
             count = startup_delay_hint()
             prompt = t("添加开机延迟？\n选择“否”立即启动服务并初始化防护。")
             if count is not None:
-                prompt += "\n" + t("检测到 {count} 个 Run 注册项（不代表全部自启动程序）。", count=count)
+                prompt += "\n" + t("在 Run 注册表项中找到 {count} 个自启动条目。", count=count)
             if count is None or count >= 5:
                 prompt += "\n" + t("建议使用延迟启动；可以按需关闭。")
             delayed = messagebox.askyesnocancel(t("创建 Windows 服务 · 步骤 {step}/4", step=2),
@@ -1647,7 +1646,7 @@ class VirusWiseApp(ctk.CTk):
         disks.pack(fill="x", padx=14, pady=(0, 6))
         ctk.CTkLabel(frame, text=t("写入排行榜"), font=("Arial", 14, "bold")).pack(anchor="w", padx=14)
         ctk.CTkLabel(frame, justify="left", wraplength=620,
-                     text=t("按进程统计本次打开后的 I/O 写入，不等于实际落盘量；可能漏记短时或无权读取的进程。")
+                     text=t("从打开窗口起按进程统计 I/O 写入请求的字节数。短时进程或无权读取的进程可能漏记。")
                      ).pack(anchor="w", padx=14)
         self._disk_write_status = ctk.CTkLabel(frame, text="")
         self._disk_write_status.pack(anchor="w", padx=14)
@@ -2614,7 +2613,7 @@ class VirusWiseApp(ctk.CTk):
                 self._prescan_archive = (state, *report['archive'])
                 if not self._prescan_archive_busy:
                     self._prescan_archive_btn.configure(state="normal")
-        macro = {'present': ' · 检测到 Word 宏，不代表恶意', 'unknown': ' · Word 宏状态未知'}.get(report.get('macro'))
+        macro = {'present': ' · 检测到 Word 宏', 'unknown': ' · Word 宏状态未知'}.get(report.get('macro'))
         main_log(f"{t(label)}: {name}{t(macro) if macro else ''}{' · ' + str(why) if why else ''}")
 
     def _log_ad_file_event(self, msg):
@@ -3324,7 +3323,7 @@ class VirusWiseApp(ctk.CTk):
             "扫描失败": t("扫描失败"),
             "扫描不可用": t("扫描不可用"),
             "ClamAV 未返回可用说明": t("ClamAV 未返回可用说明"),
-            "客户端协作式等待已停止；不能据此认定远端或系统服务已停止扫描": t("客户端协作式等待已停止；不能据此认定远端或系统服务已停止扫描"),
+            "本机已停止等待；远端分析或系统扫描可能仍在进行。": t("本机已停止等待；远端分析或系统扫描可能仍在进行。"),
         }
         if message in labels:
             return labels[message]

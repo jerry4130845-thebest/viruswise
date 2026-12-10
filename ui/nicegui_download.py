@@ -308,7 +308,7 @@ class DownloadPage:
                 '2. 在日常下载用的浏览器打开 chrome://extensions/（ego lite 或 Chrome）或 edge://extensions/（Edge），开启开发者模式并加载解压后的扩展目录。',
                 '3. 在本页选择浏览器并点「配置助手」。需要新建或修复绑定时会要求确认。',
                 '4. 配置后，在扩展面板开启「下载完成后提交扫描任务」，再点「测试本机连接」。',
-                '5. 保持 VirusWise 运行（可最小化）。扩展里的「已提交」不代表已扫描，请在此页查看结果。',
+                '5. 保持 VirusWise 运行（可最小化），扫描结果在此页查看。',
             ):
                 ui.label(step)
             ui.button('关闭', on_click=dialog.close).props('flat')

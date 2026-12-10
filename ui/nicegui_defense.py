@@ -154,7 +154,7 @@ class DefensePage:
         self._initial_refresh = ui.timer(0.1, self.refresh, once=True)
 
     def _render_preferences(self):
-        ui.label('无法验证当前主动防御由哪个实例管理。新版不会启动或接管防御；下列配置不代表运行状态。').classes(
+        ui.label('当前防御由哪个实例管理尚未确认。此处仅展示本机保存的配置。').classes(
             _TEXT_STYLE
         )
         _heading('tune', '本机主动防御配置（只读）')
@@ -191,7 +191,7 @@ class DefensePage:
     def _render_whitelist(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             _heading('verified_user', '进程白名单')
-            ui.label('仅查看本机白名单，不代表服务正在使用这一份。未验证防御所有者，不能修改。').classes(_TEXT_STYLE)
+            ui.label('本机白名单（只读）。服务当前使用的名单尚未确认。').classes(_TEXT_STYLE)
             self._search = ui.input('按名称、路径或 SHA-256 筛选', on_change=self._filter_whitelist).props(
                 'outlined dense clearable'
             ).classes('w-full max-w-md')
@@ -207,7 +207,7 @@ class DefensePage:
 
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             _heading('pause_circle_outline', '已挂起的进程')
-            ui.label('无法读取已挂起进程：旧版和服务未提供可验证的跨进程清单。此处不表示没有挂起进程。').classes(
+            ui.label('当前无法从旧版界面或后台服务读取挂起进程。').classes(
                 _TEXT_STYLE
             )
             _disabled_actions(('放行进程', 'play_arrow'), ('加入白名单', 'playlist_add'),

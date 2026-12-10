@@ -332,7 +332,7 @@ class ToolsPage:
         self._disk_table = _table(('disk', '物理硬盘'), ('size', '大小'), ('health', '健康状态'),
                                   ('operation', '运行状态'))
         ui.label('进程 I/O 写入排行榜').classes('text-base font-semibold')
-        ui.label('从本次采样起统计，不等于实际落盘量；短时进程和无权读取的进程可能漏记。'
+        ui.label('统计采样期间进程发出的 I/O 写入字节数。短时进程或无权读取的进程可能漏记。'
                  '离开工具时停止，最多显示前 100 项。').classes('vw-muted text-sm')
         self._writes_status = _status('尚未采样。')
         self._writes_table = _table(('process', '进程'), ('pid', 'PID'), ('bytes', '累计写入'))

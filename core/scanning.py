@@ -229,7 +229,7 @@ def scan_vt_file(path, task, whitelist_hashes, poll_attempts, logger=None):
                 or any(type(v) is not int or v < 0 for v in stats.values())):
             raise ValueError("VT统计数据缺失或格式无效，未判定")
         if sum(stats.get(k, 0) for k in ('malicious', 'suspicious', 'harmless', 'undetected')) == 0:
-            result['error'] = "VT未提供有效引擎判定，不能视为安全"
+            result['error'] = "VirusTotal 未返回有效引擎结果；未判定。"
             return result
         malicious, suspicious = stats['malicious'], stats['suspicious']
         threshold = 1 if task['config'].get('sensitive') else 6
@@ -239,8 +239,8 @@ def scan_vt_file(path, task, whitelist_hashes, poll_attempts, logger=None):
                       type=('恶意' if flagged else '未达到报警阈值') + ('(上传分析)' if uploaded else ''))
     except _Stopped as exc:
         result.update(status=exc.status, error=(
-            '已停止客户端等待；不代表远端分析已停止' if exc.status == 'cancelled'
-            else '协作式等待超时；未判定，不代表远端分析已停止'))
+            '本机已停止等待；云端分析可能仍在进行。' if exc.status == 'cancelled'
+            else '等待超时，未取得判定；云端分析可能仍在进行。'))
     except ScanError:
         raise
     except Exception:
@@ -424,7 +424,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                 message = '扫描不完整，部分目录无法读取：' + '; '.join(errors)
     except _Stopped as exc:
         status = exc.status
-        message = '客户端协作式等待已停止；不能据此认定远端或系统服务已停止扫描'
+        message = '本机已停止等待；远端分析或系统扫描可能仍在进行。'
     except OSError as exc:
         status, message = 'failed', str(exc)
     counts = {key: sum(item['verdict'] == key for item in results)

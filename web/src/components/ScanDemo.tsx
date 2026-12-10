@@ -50,7 +50,7 @@ const FLOWS: Record<
       {
         idx: "01",
         title: "文件指纹 SHA-256",
-        meta: "先计算摘要，不等于已上传",
+        meta: "在本机计算文件指纹",
         note: "同一份文件会得到固定的指纹，云端靠它认出文件。",
         io: "发送 SHA-256 指纹",
         ioTone: "caution",

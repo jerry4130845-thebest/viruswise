@@ -320,7 +320,7 @@ class ScanPage:
                     self._start = ui.button('开始扫描', on_click=self._start_clicked, icon='play_arrow')
                 self._signature_option = ui.checkbox('验证数字签名（已扫描的单文件及命中的本机文件）')
                 self._signature_option.set_visibility(self._restricted_reason is None)
-                self._signature_option.tooltip('验证的是当前文件的 Windows 签名；签名有效不代表文件安全。')
+                self._signature_option.tooltip('这里显示 Windows 签名验证结果。威胁判定请看扫描结果。')
                 self._targets = ui.column().classes('w-full gap-1 max-h-44 overflow-y-auto')
 
             with ui.card().classes('vw-card w-full'):
@@ -661,8 +661,6 @@ class ScanPage:
         if signature_note:
             message += f' · {signature_note}'
         signatures = outcome.get('signatures', {})
-        if signatures:
-            message += ' · 数字签名不代表文件安全。'
         self._summary.set_text(message)
         self._details.set_text(_format_details(outcome))
         self._details_button.enable()
