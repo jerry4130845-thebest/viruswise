@@ -23,13 +23,13 @@ VirusWise no longer integrates Microsoft Defender as a scan engine. This does no
 - Digital Signature Verification: Check file legitimacy
 - Behavioral Scoring: Score-based threat assessment (0-80+)
 - Auto-Startup Management: Autoruns tool integration
-- Browser Extension (Chrome/Edge): Real-time Safe Browsing v5 URL checks (unpacked extension in `browser_extension/`, zip available on GitHub Releases)
+- Browser reporting (Chrome/Edge) is disabled in 2.7.3 pending receiver authentication. Do not install the old extension ZIP for this version.
 - Customizable Themes: Interface personalization
 
 ## Building
 
 ### Prerequisites
-- Python 3.8 or higher
+- Python 3.11 x64 for source and building; the Windows bundle includes Python
 - Windows operating system (service features require Windows)
 - Administrator privileges for service installation
 
@@ -44,6 +44,17 @@ VirusWise no longer integrates Microsoft Defender as a scan engine. This does no
 
 4. Run the application: `python main.py`
 
+### Manually migrating from 2.7.2 to 2.7.3
+
+No in-app update is provided for this transition. Use a complete 2.7.3 Windows onedir package, once it has been cleared for release. Do not merge its files into a running 2.7.2 directory.
+
+1. Close VirusWise from its tray menu. If a Windows defense service is registered, record its executable path, start mode, delay, and options. Only an administrator should stop it for maintenance. Do not move or delete a bundle while the service still points to it.
+2. With the app and service stopped, back up the entire old deployment. Preserve its `data` and `quarantine` directories, including ACLs, and keep the backup private; the configuration may contain API keys. For a source checkout these directories are under `utils` instead. Keep the whole new runtime directory intact and never make service code writable to standard users.
+3. Validate the new app and copied data without starting protection against live workloads. Check configuration, quarantine records, and service status. For an existing service use the same protected deployment path, or have an administrator migrate the registration and re-verify readiness. A different path or version may require administrator re-confirmation of the boot baseline.
+4. If validation fails, exit the new app and stop any service running from it before restoring the old bundle at its original path and re-verifying registration and readiness. Keep data created after migration separate so it is not overwritten during rollback. Do not use the old automatic updater for this recovery.
+
+Browser reporting stays off. Where a historical quarantine record has no trusted restore metadata, it is displayed but cannot be restored by the new desktop UI.
+
 ### Source and EXE deployment
 
 [main.py](<main.py>) now separates GUI, service management, CLI and SCM hosting. No arguments open the GUI; other modes are dispatched before GUI imports, data-directory initialization or GUI elevation.
@@ -53,13 +64,13 @@ VirusWise no longer integrates Microsoft Defender as a scan engine. This does no
 ~~~powershell
 python -B -m PyInstaller viruswise.spec
 # Read-only checks, no service installation or startup:
-.\dist\VirusWise\VirusWise.exe --help
-.\dist\VirusWise\VirusWise.exe --cli doctor --json
+.\dist\VirusWise-2.7.3-windows-x64-local-candidate\VirusWise.exe --help
+.\dist\VirusWise-2.7.3-windows-x64-local-candidate\VirusWise.exe --cli doctor --json
 ~~~
 
-Deploy the **entire generated directory** to its final location, not just the EXE. This is onedir with a console, not onefile or windowed mode; the GUI may also show a console. The executable manifest does not require elevation. Only the existing no-argument GUI path may request UAC. The bundle includes Python runtime libraries; target-system compatibility still needs verification.
+Keep the **whole generated directory**, including `_internal`. The desktop uses NiceGUI with Microsoft Edge WebView2; GUI launch requests UAC and can open in restricted mode if declined. The console-subsystem EXE keeps standard output for CLI use and hides its own console for desktop launch. The bundle includes Python, not WebView2. This is a local candidate, not an automatic-update asset.
 
-The spec uses standard hooks, explicit native/service imports, toast icon/metadata and a theme extracted from [ui/theme.py](<ui/theme.py>). It never collects existing user configuration, keys, whitelists, logs or quarantine data. Build-tool support is separate from the source Python minimum: the development build uses Python 3.11 and PyInstaller 6.20.0. The spec does not install dependencies.
+The spec bundles NiceGUI, pywebview and the native Windows bridges, but never includes user configuration, keys, whitelists, logs, or quarantine data. The local build environment uses Python 3.11 x64 and PyInstaller 6.20.0. The spec does not install dependencies.
 
 **Install** from an administrator PowerShell. Choose source OR EXE deployment, not both:
 

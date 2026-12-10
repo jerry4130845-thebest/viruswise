@@ -16,7 +16,6 @@ const RELEASES = `${REPO}/releases`;
 const DOCS = `${REPO}/blob/main/README.zh-CN.md`;
 const ISSUES = `${REPO}/issues`;
 const LICENSE = `${REPO}/blob/main/LICENSE`;
-const EXT_RELEASE = `${RELEASES}/extension`;
 
 /* ------------------------------------------------------------------ */
 
@@ -474,8 +473,8 @@ function ExtensionSection() {
       icon: "extension" as const,
       name: "Chrome / Edge 扩展",
       latin: "BROWSER",
-      does: "浏览网页时自动用 Google Safe Browsing v5 检查网址风险。",
-      install: "从发布页下载扩展包，按文档手动安装",
+      does: "计划在访问或下载完成后将所选事件交给桌面程序检查。",
+      install: "上报暂未开放",
     },
   ];
 
@@ -490,13 +489,12 @@ function ExtensionSection() {
           </div>
           <div className="px-4 py-5 md:px-5">
             <p className="max-w-[52ch] text-[15px] leading-[1.9] text-ink">
-              打开网页之前，扩展会自动用 Google Safe Browsing v5
-              检查当前网址的风险，命中已知危险站点时给出提醒。它检查的是
-              <strong className="font-bold">网址</strong>，不是你电脑里的文件。
+              浏览器上报暂未开放。启用后，扩展只上报已完成的网页访问或下载，
+              由桌面端检查并在命中风险时告警。不会阻止打开网页或下载文件。
             </p>
 
             <div className="mt-5">
-              <MonoLabel>两个独立组件</MonoLabel>
+              <MonoLabel>桌面与浏览器</MonoLabel>
             </div>
 
             <ul className="mt-4 divide-y divide-rule border-y border-rule">
@@ -528,21 +526,12 @@ function ExtensionSection() {
             </ul>
 
             <p className="mt-4 border-l-[3px] border-seal bg-seal-tint/55 px-4 py-3 text-[14px] leading-[1.8] text-seal">
-              桌面程序与浏览器扩展是两个组件，各自独立安装、独立运行，装其中一个不会自动带上另一个。
+              桌面程序可以单独扫描文件。浏览器扩展需要配对到桌面端才能上报，目前请勿安装旧扩展包。
             </p>
           </div>
         </div>
 
         <div className="mt-5 flex flex-wrap items-center gap-3">
-          <a
-            href={EXT_RELEASE}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="group inline-flex items-center gap-2.5 bg-seal px-5 py-3.5 text-[14.5px] font-bold text-paper transition-colors hover:bg-ink"
-          >
-            <Icon name="download" className="h-4 w-4" />
-            下载扩展包
-          </a>
           <a
             href={DOCS}
             target="_blank"
@@ -550,12 +539,12 @@ function ExtensionSection() {
             className="group inline-flex items-center gap-2.5 border border-ink/25 px-5 py-3.5 text-[14.5px] font-medium text-ink transition-colors hover:border-ink hover:bg-ink hover:text-paper"
           >
             <Icon name="book" className="h-4 w-4" />
-            安装说明（中文文档）
+            查看文档
           </a>
         </div>
 
         <p className="mt-3.5 max-w-[58ch] text-[13px] leading-[1.8] text-mist">
-          本项目没有已核实的浏览器商店页面，因此这里不提供「从商店安装」。请从发布页下载扩展包后，按文档手动加载。
+          恢复上报前，需要确认扩展能验证桌面接收方，并通过 Chrome 和 Edge 实测。
         </p>
       </div>
 
@@ -575,7 +564,7 @@ function ExtensionSection() {
             />
           </div>
           <figcaption className="border-t border-rule px-4 py-3.5 font-mono text-[11.5px] leading-[1.7] text-mist">
-            两个组件各管一段：桌面程序看文件与进程，扩展看网址。
+            检查和告警由桌面端负责，扩展仅报告所选事件。
           </figcaption>
         </figure>
 
@@ -584,11 +573,11 @@ function ExtensionSection() {
           <ul className="mt-3.5 space-y-2.5 text-[13.5px] leading-[1.75]">
             <li className="flex gap-2.5 text-ink">
               <Icon name="check" className="mt-1 h-3.5 w-3.5 shrink-0 text-seal" />
-              访问网页前检查网址风险
+              恢复开放后，可选择上报已访问的网页
             </li>
             <li className="flex gap-2.5 text-ink">
               <Icon name="check" className="mt-1 h-3.5 w-3.5 shrink-0 text-seal" />
-              命中已知危险站点时给出文字提醒
+              风险告警只在桌面端显示
             </li>
             <li className="flex gap-2.5 text-graphite">
               <Icon name="dash" className="mt-1 h-3.5 w-3.5 shrink-0 text-mist" />
@@ -835,7 +824,7 @@ function Footer() {
             </div>
             <p className="mt-4 max-w-[30rem] text-[13.5px] leading-[1.85] text-graphite">
               面向 Windows 的开源安全工具：本机 ClamAV 扫描、可选 VirusTotal
-              查询、主动防御，以及浏览器网址检查扩展。
+              查询和主动防御。浏览器上报暂未开放。
             </p>
             <p className="mt-4 font-mono text-[11.5px] text-mist">
               GPLv3 · 源码公开 · 可自行编译
@@ -852,7 +841,6 @@ function Footer() {
                   {[
                     { l: "Windows 发布页", h: RELEASES },
                     { l: "中文使用文档", h: DOCS },
-                    { l: "扩展下载", h: EXT_RELEASE },
                   ].map((i) => (
                     <li key={i.l}>
                       <TextLink href={i.h}>{i.l}</TextLink>
@@ -947,8 +935,8 @@ export default function App() {
               id="web"
               num="03"
               kicker="Browser layer"
-              title="点开陌生链接前，有没有提醒？"
-              lead="这一层由 Chrome / Edge 扩展负责，和 Windows 桌面程序是两个独立组件。"
+              title="浏览器事件怎么检查？"
+              lead="Chrome / Edge 扩展负责上报，Windows 桌面端负责检查。上报目前暂未开放。"
             />
             <ExtensionSection />
           </div>

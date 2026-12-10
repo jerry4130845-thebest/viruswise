@@ -3,29 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VirusWise 上报设置</title>
+  <title>VirusWise 浏览器上报</title>
   <link rel="stylesheet" href="popup.css">
-  <script type="module" src="options.mjs"></script>
 </head>
 <body>
-  <h1>VirusWise 上报设置</h1>
-  <p id="pair-status">正在读取配对状态…</p>
-  <form id="pairing">
-    <label for="pair-code">VirusWise 桌面端配对码</label>
-    <input id="pair-code" type="password" autocomplete="off" spellcheck="false" maxlength="128" required disabled>
-    <button id="pair" type="submit" disabled>配对</button>
-  </form>
-  <form id="reporting">
-    <fieldset id="choices" disabled>
-      <legend>选择要上报的事件</legend>
-      <label class="toggle"><input id="visit" type="checkbox"> 顶层网页访问（HTTP/HTTPS）</label>
-      <label class="toggle"><input id="download" type="checkbox"> 已完成的下载</label>
-      <button type="submit">保存上报选项</button>
-    </fieldset>
-  </form>
-  <div class="buttons"><button id="disconnect" type="button" disabled>清除此浏览器的配对</button></div>
-  <p id="feedback" role="status"></p>
-  <p class="hint">两项默认关闭。配对后，只有在这里开启并保存的项目才会开始上报。扩展只向本机桌面端发送网页地址（不含片段）或已完成下载的本地路径，不读取文件或保存这些事件，不补报，也不进行风险判断。</p>
-  <p class="hint">清除此浏览器的配对会关闭两项上报。如需撤销桌面端凭据，请在 VirusWise 桌面端操作。</p>
+  <h1>VirusWise 浏览器上报</h1>
+  <section class="result" aria-label="上报状态">
+    <p role="status">此版本暂未开放浏览器上报。</p>
+    <p class="hint">扩展不会读取或发送网页地址和下载路径。仍可在 VirusWise 桌面端手动扫描。</p>
+  </section>
 </body>
 </html>

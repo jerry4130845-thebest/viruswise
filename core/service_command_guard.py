@@ -5,6 +5,7 @@ import math
 import ntpath
 import os
 import re
+import secrets
 import threading
 import time
 from contextlib import ExitStack
@@ -130,6 +131,7 @@ class ServiceCommandGuard:
         self._lock = threading.Lock()
         self._closed = False
         self._lease = None
+        self._active_notice = None
         self._started = time.time()
         self._seen = {}
 
@@ -138,9 +140,45 @@ class ServiceCommandGuard:
         with self._lock:
             self._closed = True
             self._seen.clear()
+            self._active_notice = None
             if self._lease is not None:
                 self._lease.close()
                 self._lease = None
+
+    def _view_locked(self, verified_logon):
+        notice = self._active_notice
+        if self._closed or notice is None or self._lease is None:
+            return None
+        if not self._lease.active:
+            self._active_notice = None
+            self._lease = None
+            return None
+        event_id, owner = notice
+        if type(verified_logon) is not tuple or verified_logon != owner or not self._ready():
+            return None
+        return event_id
+
+    def active_pause(self, *, verified_logon):
+        """Return only an opaque notice for an OS-authenticated logon.
+
+        Internal API: the caller must derive the SID/session/authentication
+        identity from a trusted Windows token, never a request payload.
+        """
+        with self._lock:
+            return self._view_locked(verified_logon)
+
+    def resume_pause(self, *, verified_logon, event_id):
+        """Release the current lease, never a caller-supplied process ID."""
+        if type(event_id) is not str or re.fullmatch(r'[0-9a-f]{32}', event_id) is None:
+            return False
+        with self._lock:
+            current = self._view_locked(verified_logon)
+            if current is None or not secrets.compare_digest(current, event_id):
+                return False
+            self._lease.close()
+            self._lease = None
+            self._active_notice = None
+            return True
 
     def _emit(self, event):
         try:
@@ -183,6 +221,7 @@ class ServiceCommandGuard:
         name = name.lower()
         reported_match = False
         lease = None
+        notice_id = None
         try:
             from core.clamav import _Windows
 
@@ -216,7 +255,9 @@ class ServiceCommandGuard:
                 with self._lock:
                     if (not self._closed and (self._lease is None or not self._lease.active)
                             and self._ready() and 0 <= time.time() - created <= _MAX_AGE):
+                        notice_id = secrets.token_hex(16)
                         lease = ProcessPause(handle, expected_pid=pid)
+                        self._active_notice = None
                         self._lease = lease
         except Exception:
             if lease is not None:
@@ -229,10 +270,14 @@ class ServiceCommandGuard:
         if not self._emit(event):
             self._release(lease)
             return _event(pid, 'audit', 'notification_unavailable', _RULE)
+        with self._lock:
+            if not self._closed and self._lease is lease and lease.active:
+                self._active_notice = (notice_id, identity)
         return event
 
     def _release(self, lease):
         with self._lock:
             if self._lease is lease:
+                self._active_notice = None
                 lease.close()
                 self._lease = None

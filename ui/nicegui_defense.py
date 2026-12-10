@@ -1,11 +1,12 @@
 """Active defense settings and separate read-only whitelist diagnostics for the NiceGUI desktop."""
+import asyncio
 from collections.abc import Mapping
 from typing import Literal
 
 from nicegui import run, ui
 
 from core.defense_control import status as service_status
-from utils.config import load_config, save_config
+from utils.config import load_config
 from utils.whitelist import load_whitelist
 
 
@@ -37,6 +38,14 @@ _SERVICE_ERRORS = {
     'dependency_missing': '缺少 Windows 服务查询组件',
     'access_denied': '当前账户没有查询 Windows 防御服务的权限',
 }
+_OBSERVATION_STATES = {
+    'idle': '目录观察未启动', 'starting': '正在启动目录观察…',
+    'observing': '正在观察目录活动（不拦截）',
+    'settings_required': '无法启动：需保存 1–8 个本地固定磁盘的有效子目录及活动规则。',
+    'interrupted': '目录观察已中断；旧提醒已经作废。',
+    'failed': '目录观察未能启动或完全停止。',
+    'closed': '桌面会话已断开，请重新启动桌面以继续观察。',
+}
 _STARTUP_MODES = {
     'manual': '手动', 'automatic': '自动', 'delayed': 'Windows 延迟自启',
     'protection_delay': '启动后延迟开启防护', 'disabled': '禁用',
@@ -47,13 +56,6 @@ def clamav_retry_mode(config: Mapping[str, object]) -> str:
     """Return a supported preference, defaulting to notification only."""
     mode = config.get(_RETRY_KEY)
     return mode if isinstance(mode, str) and mode in _RETRY_LABELS else _DEFAULT_RETRY_MODE
-
-
-def save_clamav_retry_mode(mode: str) -> bool:
-    """Atomically merge just this preference; do not activate any controls."""
-    if not isinstance(mode, str) or mode not in _RETRY_LABELS:
-        raise ValueError('Invalid active defense ClamAV retry mode')
-    return save_config({_RETRY_KEY: mode}, strict=True)
 
 
 def _read_profile():
@@ -119,14 +121,18 @@ class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
     def __init__(self, *, view: Literal['settings', 'whitelist'] = 'settings',
-                 restricted_reason: str | None = None):
+                 restricted_reason: str | None = None, runtime=None):
         if view not in ('settings', 'whitelist'):
             raise ValueError('Unknown defense view')
         self._view = view
         self._restricted = restricted_reason is not None
+        self._runtime = runtime if view == 'settings' and not self._restricted else None
+        self._observation_timer = None
+        self._observation_busy = False
+        self._pause_busy = False
+        self._client = ui.context.client if self._runtime is not None else None
         self._closed = False
         self._busy = False
-        self._saved_retry = None
         self._whitelist_rows = None
         self._whitelist_error = '正在读取本地白名单…'
 
@@ -146,12 +152,18 @@ class DefensePage:
                 if view == 'settings':
                     self._render_preferences()
             if view == 'settings':
+                if self._runtime is not None:
+                    self._render_observation()
                 self._render_service()
             else:
                 self._render_whitelist()
 
         self._update_controls()
         self._initial_refresh = ui.timer(0.1, self.refresh, once=True)
+        if self._runtime is not None:
+            self._client.on_disconnect(self._invalidate_observation)
+            self._observation_timer = ui.timer(0.5, self._refresh_observation)
+            self._refresh_observation()
 
     def _render_preferences(self):
         ui.label('当前防御由哪个实例管理尚未确认。此处仅展示本机保存的配置。').classes(
@@ -162,15 +174,8 @@ class DefensePage:
         self._dirs = ui.label().classes(_TEXT_STYLE).style('white-space:pre-wrap;overflow-wrap:anywhere')
         _disabled_actions(('启用防御', 'shield'), ('停止防御', 'stop'), ('更改防御配置', 'edit'))
         ui.separator()
-        _heading('manage_search', 'ClamAV 扫描失败处理方法')
-        ui.label('仅为拦截确认后的离线复扫保存偏好。自动重试仅适用于可重试的超时或引擎暂忙；'
-                 '不改变原拦截结果。本页仅保存偏好，不执行复扫或手动重试，也不影响手动或下载扫描。').classes(_TEXT_STYLE)
-        with ui.row().classes('w-full items-center flex-wrap gap-2'):
-            self._retry_choice = ui.select(_RETRY_LABELS, label='失败处理方法', on_change=self._retry_changed
-                                           ).props('outlined dense').classes('w-56 max-w-full')
-            self._retry_save_button = ui.button('保存复扫偏好', icon='save', on_click=self._save_retry).props(
-                _ACTION_STYLE
-            )
+        _heading('manage_search', '拦截后复扫（未开放）')
+        ui.label('当前版本不会自动复扫或重试。已有偏好保留，不会改动。').classes(_TEXT_STYLE)
         self._retry_status = ui.label().props('role=status').classes(_TEXT_STYLE)
         ui.separator()
         _heading('rule', '白名单放行策略（只读）')
@@ -179,14 +184,102 @@ class DefensePage:
         # service consumes them. Do not add another ineffective write control.
         ui.label('仅显示旧版保存的放行偏好；未接入可验证的放行后端，不能在此修改或放行。').classes(_TEXT_STYLE)
 
+    def _render_observation(self):
+        with ui.card().classes('vw-card w-full min-w-0 gap-3'):
+            _heading('visibility', '本次桌面会话的目录观察')
+            self._observation_status = ui.label().props('role=status').classes('font-semibold')
+            ui.label('仅观察保存的目录活动，不改变服务或配置。无法确认唯一防御所有者或事件关联进程，'
+                     '因此不可拦截、放行、处置或执行拦截后复扫。').classes(_TEXT_STYLE)
+            with ui.row().classes('w-full flex-wrap gap-2'):
+                self._observe_button = ui.button('开始观察', icon='visibility', on_click=self._start_observation
+                                                 ).props(_ACTION_STYLE)
+                self._stop_observe_button = ui.button('停止观察', icon='stop', on_click=self._stop_observation
+                                                      ).props(_ACTION_STYLE)
+
+    def _refresh_observation(self):
+        if self._closed or self._runtime is None:
+            return
+        state = self._runtime.status()
+        self._observation_status.set_text(_OBSERVATION_STATES.get(state, '无法确定目录观察状态'))
+        idle = not self._observation_busy and self._client.has_socket_connection
+        self._observe_button.set_enabled(idle and state not in ('starting', 'observing', 'closed'))
+        self._stop_observe_button.set_enabled(idle and state in ('observing', 'interrupted', 'failed'))
+
+    async def _start_observation(self):
+        await self._change_observation(start=True)
+
+    async def _stop_observation(self):
+        await self._change_observation(start=False)
+
+    async def _change_observation(self, *, start):
+        if (self._runtime is None or self._closed or self._observation_busy or
+                not self._client.has_socket_connection):
+            return
+        self._observation_busy = True
+        self._refresh_observation()
+        try:
+            await run.io_bound(self._runtime.start if start else self._runtime.stop)
+        finally:
+            self._observation_busy = False
+            self._refresh_observation()
+
+    def _invalidate_observation(self):
+        if self._runtime is not None:
+            self._runtime.invalidate()
+
     def _render_service(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             _heading('settings_suggest', 'Windows 防御服务')
             self._service = ui.label('尚未查询').props('role=status').classes('font-semibold')
             self._service_info = ui.label().classes(_TEXT_STYLE)
-            ui.label('以上为最近一次只读查询。服务状态不是旧版界面的所有权证明；服务操作在本页禁用。').classes(_TEXT_STYLE)
+            ui.label('本页不会安装、启动、停止或卸载服务。只能恢复经过核验的本次挂起。').classes(_TEXT_STYLE)
+            if self._runtime is not None:
+                self._pause_button = ui.button('查看当前挂起', icon='pause_circle_outline',
+                                               on_click=self._inspect_service_pause).props(_ACTION_STYLE)
+                self._pause_status = ui.label().props('role=status').classes(_TEXT_STYLE)
             _disabled_actions(('安装服务', 'add_circle_outline'), ('启动服务', 'play_arrow'),
                               ('停止服务', 'stop'), ('卸载服务', 'delete_outline'))
+
+    def _can_request_pause(self):
+        return (not self._closed and self._runtime is not None and self._client.has_socket_connection)
+
+    async def _inspect_service_pause(self):
+        if not self._can_request_pause() or self._pause_busy:
+            return
+        from core.defense_pause_protocol import desktop_pause_request
+
+        self._pause_busy = True
+        self._pause_button.disable()
+        try:
+            reply = await run.io_bound(desktop_pause_request)
+            if not self._can_request_pause():
+                return
+            if not isinstance(reply, bytes) or not reply.startswith(b'VW1 pending '):
+                self._pause_status.set_text('没有可处置的挂起，或无法验证防御服务。')
+                return
+            event_id = reply.removeprefix(b'VW1 pending ').decode('ascii')
+            with ui.dialog() as decision, ui.card():
+                ui.label('Windows 防御服务暂时挂起了一个 PowerShell 进程。')
+                ui.label('可以立即恢复本次挂起。此操作不修改规则或白名单。')
+                with ui.row():
+                    ui.button('不操作', on_click=lambda: decision.submit(False)).props('flat')
+                    ui.button('恢复本次', on_click=lambda: decision.submit(True))
+            try:
+                confirmed = await asyncio.wait_for(decision, timeout=30)
+            except TimeoutError:
+                return
+            finally:
+                decision.delete()
+            if confirmed is not True or not self._can_request_pause():
+                return
+            reply = await run.io_bound(desktop_pause_request, event_id)
+            if self._can_request_pause():
+                self._pause_status.set_text('已恢复本次进程。' if reply == b'VW1 resumed' else
+                                            '未确认恢复：事件可能已经结束或服务不可用。')
+        finally:
+            self._pause_busy = False
+            if self._can_request_pause():
+                self._pause_button.enable()
 
     def _render_whitelist(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
@@ -216,25 +309,13 @@ class DefensePage:
     def _update_controls(self):
         idle = not self._busy and not self._closed
         self._refresh_button.set_enabled(idle)
-        if self._view != 'settings':
-            return
-        can_edit = idle and not self._restricted and self._saved_retry is not None
-        self._retry_choice.set_enabled(can_edit)
-        choice = self._retry_choice.value
-        self._retry_save_button.set_enabled(can_edit and isinstance(choice, str)
-                                            and choice in _RETRY_LABELS and choice != self._saved_retry)
-
-    def _retry_changed(self):
-        self._update_controls()
 
     def _show_profile(self, config):
         if config is None:
             self._profile.set_text('无法读取本机主动防御配置。')
             self._dirs.set_text('')
             self._release_policy.set_text('无法读取旧版放行偏好。')
-            self._saved_retry = None
-            self._retry_choice.set_value(None)
-            self._retry_status.set_text('读取配置失败，不能保存偏好。')
+            self._retry_status.set_text('无法读取原复扫偏好。')
             return
         values = [f'{label}：{"已启用" if config[key] is True else "未启用"}' for key, label in _CONFIG_FLAGS]
         values.append(f'批量删除阈值：{config["batch_delete_threshold"]}')
@@ -244,9 +325,7 @@ class DefensePage:
         ))
         dirs = config['monitor_dirs']
         self._dirs.set_text('自定义监控目录：' + ('\n' + '\n'.join(dirs) if dirs else '未配置'))
-        self._saved_retry = clamav_retry_mode(config)
-        self._retry_choice.set_value(self._saved_retry)
-        self._retry_status.set_text('受限模式下仅可查看偏好。' if self._restricted else '')
+        self._retry_status.set_text(f'保留的偏好：{_RETRY_LABELS[clamav_retry_mode(config)]}')
 
     def _filter_whitelist(self):
         if self._closed:
@@ -298,30 +377,11 @@ class DefensePage:
             if not self._closed:
                 self._update_controls()
 
-    async def _save_retry(self):
-        if self._view != 'settings' or self._closed or self._busy or self._restricted or self._saved_retry is None:
-            return
-        mode = self._retry_choice.value
-        if not isinstance(mode, str) or mode not in _RETRY_LABELS or mode == self._saved_retry:
-            return
-        self._busy = True
-        self._update_controls()
-        try:
-            saved = await run.io_bound(save_clamav_retry_mode, mode)
-        except (OSError, UnicodeError, ValueError):
-            saved = False
-        finally:
-            self._busy = False
-        if not self._closed:
-            if saved is True:
-                self._saved_retry = mode
-                self._retry_status.set_text('复扫偏好已保存。')
-            else:
-                self._retry_status.set_text('无法保存复扫偏好，原设置未更改。')
-            self._update_controls()
-
     async def shutdown(self):
         """Cancel the initial timer and ignore completions after teardown."""
         if not self._closed:
             self._closed = True
             self._initial_refresh.cancel()
+            self._invalidate_observation()
+            if self._observation_timer is not None:
+                self._observation_timer.cancel()

@@ -5,14 +5,17 @@ from queue import Empty, SimpleQueue
 
 from nicegui import app, ui
 
+from core.nicegui_defense_runtime import DefenseRuntime
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
 from ui.nicegui_defense import DefensePage
+from ui.nicegui_defense_alert import DefenseAlert
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
 from ui.nicegui_scan import ScanPage
 from ui.nicegui_popup_preview import PopupPreview
+from ui.nicegui_quarantine import QuarantinePage
 from ui.nicegui_settings import SettingsPage
 from ui.nicegui_theme import apply_theme
 from ui.nicegui_tools import ToolsPage
@@ -22,12 +25,17 @@ from versions import CURRENT_VERSION
 
 
 class Desktop:
-    def __init__(self, *, restricted_reason: str | None = None, inbox_session=None):
+    def __init__(self, *, restricted_reason: str | None = None, inbox_session=None,
+                 inbox_unavailable_reason: str | None = None):
         # The entry point supplies None only after confirming elevation.
         self._restricted_reason = restricted_reason
         self._inbox_session = inbox_session
+        self._inbox_unavailable_reason = inbox_unavailable_reason
+        self._quarantine = None
         self._downloads = None
         self._defense = None
+        self._defense_runtime = DefenseRuntime() if restricted_reason is None else None
+        self._defense_alert = DefenseAlert(self._defense_runtime) if self._defense_runtime is not None else None
         self._whitelist = None
         self._about = None
         self._tools = None
@@ -42,7 +50,7 @@ class Desktop:
         self._client = None
         self._stopping = False
         set_event_sink(self._sink)
-        main_log('NiceGUI 桌面预览已启动。')
+        main_log('VirusWise 桌面已启动。')
         self._pump = app.timer(0.15, self._read_logs)
         app.on_shutdown(self.shutdown)
 
@@ -67,11 +75,18 @@ class Desktop:
         self._download_alert.close()
         self._website_alert.close()
         self._website_test_alert.close()
+        await self._close_defense_runtime()
         if self._downloads is None and self._inbox_session is not None:
             await asyncio.to_thread(self._inbox_session.close)
         await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt, self._downloads,
-                                                            self._defense, self._whitelist, self._tools, self._about)
+                                                            self._defense, self._whitelist, self._tools, self._about, self._quarantine)
                                if page is not None))
+
+    async def _close_defense_runtime(self):
+        if self._defense_runtime is not None:
+            self._defense_runtime.invalidate()
+            self._defense_alert.close()
+            await asyncio.to_thread(self._defense_runtime.close)
 
     def render(self):
         if self._client is not None:
@@ -85,7 +100,7 @@ class Desktop:
                 ui.icon('security', size='22px')
             ui.label('VirusWise').classes('text-lg font-bold')
             ui.space()
-            ui.label(f'{CURRENT_VERSION} · 桌面预览').classes('vw-muted text-sm')
+            ui.label(CURRENT_VERSION).classes('vw-muted text-sm')
         with ui.element('div').classes('vw-shell'):
             with ui.column().classes('vw-nav'):
                 ui.label('工作台').classes('vw-kicker px-3 pb-2')
@@ -94,6 +109,7 @@ class Desktop:
                            ('home', '首页', 'home'),
                            ('scan', '病毒扫描', 'travel_explore'),
                            ('downloads', '下载扫描', 'file_download'),
+                           ('quarantine', '隔离区', 'inventory_2'),
                            ('whitelist', '白名单', 'verified_user'),
                            ('tools', '工具与维护', 'build'),
                            ('settings', '设置', 'settings'),
@@ -124,7 +140,10 @@ class Desktop:
                     self._downloads = DownloadPage(session=self._inbox_session,
                                                    on_threat=self._download_alert.show,
                                                    on_web_threat=self._website_alert.show,
-                                                   on_web_test=self._website_test_alert.show)
+                                                   on_web_test=self._website_test_alert.show,
+                                                   unavailable_reason=self._inbox_unavailable_reason)
+                with ui.column().classes('w-full gap-4') as quarantine:
+                    self._quarantine = QuarantinePage(quarantine, restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
                 with ui.column().classes('w-full gap-4') as tools:
@@ -135,7 +154,8 @@ class Desktop:
                                                  on_saved=self._vt.refresh_key_status,
                                                  on_popup_preview=popup_preview.show,
                                                  restricted_reason=self._restricted_reason)
-                    self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings')
+                    self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
+                                                runtime=self._defense_runtime)
                 with ui.column().classes('w-full gap-4') as about:
                     self._about = AboutPanel(on_update=update_badge.set_visibility)
 
@@ -149,7 +169,8 @@ class Desktop:
 
         def navigate(name, target_engine=None):
             for page_name, page in (('home', home), ('scan', scan), ('downloads', downloads),
-                                    ('whitelist', whitelist), ('tools', tools), ('settings', settings), ('about', about)):
+                                    ('quarantine', quarantine), ('whitelist', whitelist),
+                                    ('tools', tools), ('settings', settings), ('about', about)):
                 active = page_name == name
                 page.set_visibility(active)
                 nav[page_name].classes(add='vw-nav-active' if active else None,
@@ -157,6 +178,8 @@ class Desktop:
             self._tools.set_active(name == 'tools')
             if name != 'settings':
                 settings_page.dismiss_consent()
+            if name != 'quarantine':
+                self._quarantine.dismiss_confirmation()
             if name == 'scan':
                 if target_engine is not None and engine.value != target_engine:
                     engine.set_value(target_engine)
@@ -164,6 +187,8 @@ class Desktop:
                     show_engine(engine.value)
             elif name == 'settings':
                 settings_page.refresh()
+            elif name == 'quarantine':
+                ui.timer(0.01, self._quarantine.refresh, once=True)
 
         last_busy = (False, False)
 
@@ -179,6 +204,9 @@ class Desktop:
 
         ui.timer(0.15, refresh_task_gate)
         self._client = ui.context.client
+        if self._defense_runtime is not None:
+            self._client.on_disconnect(self._close_defense_runtime)
+            self._defense_alert.start()
         show_engine('clamav')
         navigate('home')
         self._about.start_background()

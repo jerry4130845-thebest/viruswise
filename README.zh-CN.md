@@ -23,13 +23,13 @@ VirusWise 不再集成 Microsoft Defender 扫描引擎。这不会卸载、禁�
 - 数字签名验证: 检查文件合法性
 - 行为评分: 基于评分的威胁评估 (0-80+)
 - 自动启动管理: Autoruns 工具集成
-- 浏览器扩展（Chrome/Edge）：位于 `browser_extension/` 目录（Releases 提供 zip 下载），支持通过 Google Safe Browsing v5 进行网页恶意网址实时检查
+- 浏览器上报（Chrome/Edge）：2.7.3 暂未开放，桌面接收方认证完成后才恢复。请勿为此版本安装旧扩展 ZIP。
 - 自定义主题: 界面个性化
 
 ## 构建
 
 ### 先决条件
-- Python 3.8 或更高版本
+- 源码运行和打包使用 Python 3.11 x64；Windows 发布包含 Python
 - Windows 操作系统 (服务功能需要 Windows)
 - 管理员权限以安装服务
 
@@ -44,6 +44,12 @@ VirusWise 不再集成 Microsoft Defender 扫描引擎。这不会卸载、禁�
 
 4. 运行应用程序：`python main.py`
 
+### 从 2.7.2 手动迁移
+
+这一版不走自动更新。先从托盘真正退出旧应用；如已注册防御服务，请由管理员记录服务路径、启动模式、延迟及选项并停止服务。关闭后备份整个旧目录，保留 `data`、`quarantine` 和原权限。不要直接把新文件覆盖进运行中的目录，也不要移动仍被服务引用的目录。
+
+部署完整的新目录后，先核对配置、隔离记录和服务状态。服务如需换路径，请由管理员迁移注册并重新确认就绪；旧隔离记录缺少可信凭据时只能查看。若验收失败，停止新版后按原路径还原备份，并单独保留新数据。详见[迁移说明](<README.md#manually-migrating-from-272-to-273>)。
+
 ### 源码与 EXE 部署
 
 [main.py](<main.py>) 现在区分 GUI、服务管理、CLI 和 SCM 托管。不带参数才打开 GUI；其他模式在 GUI 导入、数据目录初始化和 GUI 提权之前分流。
@@ -53,13 +59,13 @@ VirusWise 不再集成 Microsoft Defender 扫描引擎。这不会卸载、禁�
 ~~~powershell
 python -B -m PyInstaller viruswise.spec
 # 只读检查，不安装或启动服务：
-.\dist\VirusWise\VirusWise.exe --help
-.\dist\VirusWise\VirusWise.exe --cli doctor --json
+.\dist\VirusWise-2.7.3-windows-x64-local-candidate\VirusWise.exe --help
+.\dist\VirusWise-2.7.3-windows-x64-local-candidate\VirusWise.exe --cli doctor --json
 ~~~
 
-必须把**生成的整个目录**部署到最终位置，不能只拷走 EXE。本次为保留控制台的 onedir，不是 onefile 或 windowed 模式，GUI 也可能伴随控制台。EXE 清单不要求全局提权，只有原有无参数 GUI 路径可能弹出 UAC。发行包包含 Python 运行库，目标机器原则上无需另装 Python，但仍需验证目标环境兼容性。
+请保留**整个生成目录**，包括 `_internal`。桌面使用 NiceGUI 和 Microsoft Edge WebView2；若拒绝 UAC，仍可用受限模式打开。EXE 为命令行保留输出，桌面启动时隐藏它自己创建的控制台。包内包含 Python，不包含 WebView2；此候选包不供自动更新使用。
 
-打包配置采用标准 hooks、显式原生／服务模块入口、通知图标及元数据，以及从 [ui/theme.py](<ui/theme.py>) 常量提取的主题；不收集现存用户配置、密钥、白名单、日志或隔离数据。构建工具的支持范围与源码最低 Python 版本不同：开发构建环境为 Python 3.11、PyInstaller 6.20.0。打包配置不会自动安装依赖。
+打包配置收集 NiceGUI、pywebview 和 Windows 原生桥接文件，不收集用户配置、密钥、白名单、日志或隔离数据。本地构建使用 Python 3.11 x64 和 PyInstaller 6.20.0，不会安装依赖。
 
 **安装服务**：在管理员 PowerShell 中按部署方式二选一，不要同时安装源码与 EXE 版本：
 

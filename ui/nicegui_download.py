@@ -114,10 +114,11 @@ class DownloadPage:
                     self._state_icon = ui.icon('info', size='22px')
                     self._state_label = ui.label().classes('font-medium')
                 self._state_note = ui.label().classes('vw-muted break-words')
-            if self._loopback:
-                self._render_pairing()
-            else:
-                self._render_extension()
+            if self._session is not None or self._unavailable_reason is None:
+                if self._loopback:
+                    self._render_pairing()
+                else:
+                    self._render_extension()
             with ui.card().classes('vw-card w-full min-w-0 gap-2'):
                 ui.label(f'最近任务（最多 {_ROW_LIMIT} 条）').classes('text-lg font-bold')
                 self._archive_note = ui.label().classes('vw-muted text-sm')

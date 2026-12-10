@@ -169,12 +169,13 @@ class _DirectoryWatch:
     _REMOVED = 2
     _MODIFIED = 3
 
-    def __init__(self, root, source, watch_delete, watch_modify, *, on_candidate=None):
+    def __init__(self, root, source, watch_delete, watch_modify, *, on_candidate=None, on_observation=None):
         self.root = root
         self.source = source
         self.actions = {}
         self.mask = 0
         self.on_candidate = on_candidate
+        self.on_observation = on_observation
         if on_candidate is not None:
             self.mask |= (win32con.FILE_NOTIFY_CHANGE_FILE_NAME |
                           win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_SIZE)
@@ -204,6 +205,9 @@ class _DirectoryWatch:
 
     def _emit_error(self, detail, *, fatal=False):
         # A fatal report must not be dropped behind a burst of path events.
+        if self.on_observation is not None:
+            self.on_observation("monitor_error", self.root)
+            return
         ad_queue.put({"type": "file_monitor_error", "path": self.root, "root": self.root,
                       "detail": detail, "fatal": fatal, "source": self.source})
 
@@ -216,6 +220,10 @@ class _DirectoryWatch:
         if event is None or self.stop_event.is_set():
             return
         path = os.path.join(self.root, relative_path)
+        if self.on_observation is not None:
+            # Observation is metadata-only: do not resolve or open event paths.
+            self.on_observation(event, path)
+            return
         # Directory metadata can appear as a modification under LAST_WRITE.
         if event == "modified" and os.path.isdir(path):
             return
@@ -994,7 +1002,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
         monitor = pipeline = guard = publisher = baseline = None
         published_at = None
-        cmd_audit = None
+        cmd_audit = pause_endpoint = None
 
         def current_policy():
             try:
@@ -1075,15 +1083,31 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             if not self.is_running:
                 return
 
+            if guard is not None:
+                try:
+                    from core.defense_pause_protocol import ServicePauseEndpoint
+                    pause_endpoint = ServicePauseEndpoint(baseline.user_sid, guard)
+                except Exception:
+                    servicemanager.LogInfoMsg('VirusWise: desktop pause control unavailable.')
+
             observation_start = time.time()
             pipeline = TwoTierPipeline(process_created)
             monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p))
             monitor.start()
 
             while self.is_running:
+                if pause_endpoint is not None and pause_endpoint.failed.is_set():
+                    if pause_endpoint.identity_lost.is_set():
+                        raise RuntimeError('Pause control could not restore its worker identity')
+                    pause_endpoint.close()
+                    pause_endpoint = None
+                    servicemanager.LogInfoMsg('VirusWise: desktop pause control unavailable.')
                 if guard is not None and not current_policy():
                     clear_readiness()
                     guard.close()
+                    if pause_endpoint is not None:
+                        pause_endpoint.close()
+                        pause_endpoint = None
                     if cmd_audit is not None:
                         cmd_audit.close()
                         cmd_audit = None
@@ -1114,10 +1138,14 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                     guard.close()
             finally:
                 try:
-                    if cmd_audit is not None:
-                        cmd_audit.close()
+                    if pause_endpoint is not None:
+                        pause_endpoint.close()
                 finally:
-                    _stop_workers((monitor, pipeline))
+                    try:
+                        if cmd_audit is not None:
+                            cmd_audit.close()
+                    finally:
+                        _stop_workers((monitor, pipeline))
 
 
 # 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。

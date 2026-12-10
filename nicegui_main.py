@@ -1,21 +1,17 @@
-"""Opt-in VirusWise desktop preview; the original entry point stays unchanged."""
+"""Authenticated local WebView for the formal Windows desktop."""
 import asyncio
 import ctypes
 from ctypes import wintypes
-import multiprocessing
+import os
+import traceback
+from contextlib import ExitStack
 from pathlib import Path
 import secrets
 import socket
 from subprocess import list2cmdline
 import sys
 
-from nicegui import app, ui
-from starlette.requests import HTTPConnection
-from starlette.responses import PlainTextResponse, RedirectResponse
-
-
 _HOST = '127.0.0.1'
-_UAC_RELAUNCH = '--viruswise-uac-relaunch'
 _ERROR_CANCELLED = 1223
 _SEE_MASK_NOASYNC = 0x00000100
 
@@ -33,58 +29,75 @@ class _ShellExecuteInfo(ctypes.Structure):
 
 
 def _request_elevation():
-    entry = Path(__file__).resolve()
-    executable = str(Path(sys.executable).resolve())
+    from main import DESKTOP_ELEVATED, ENTRY_SCRIPT, PROJECT_ROOT
+
+    executable = Path(sys.executable).resolve()
+    if getattr(sys, 'frozen', False):
+        directory = str(executable.parent)
+        args = [DESKTOP_ELEVATED]
+    else:
+        # Ignore Python environment overrides and user-site packages on relaunch.
+        directory = PROJECT_ROOT
+        args = ['-E', '-s', '-B', ENTRY_SCRIPT, DESKTOP_ELEVATED]
     info = _ShellExecuteInfo(cbSize=ctypes.sizeof(_ShellExecuteInfo), fMask=_SEE_MASK_NOASYNC,
-                             lpVerb='runas', lpFile=executable, lpDirectory=str(entry.parent), nShow=1)
-    # Relaunch only this entry point; ignore Python environment overrides and user-site packages.
-    # The current preview is still development source, not a protected production installation.
-    info.lpParameters = list2cmdline(['-E', '-s', str(entry), _UAC_RELAUNCH])
+                             lpVerb='runas', lpFile=str(executable), lpDirectory=directory, nShow=1)
+    info.lpParameters = list2cmdline(args)
     execute = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteExW
     execute.argtypes = [ctypes.POINTER(_ShellExecuteInfo)]
     execute.restype = wintypes.BOOL
-    ctypes.set_last_error(0)
     if not execute(ctypes.byref(info)):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _launch_desktop():
-    args = sys.argv[1:]
-    elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
-    from core.download_inbox_launch import LocalSession, Session, launch
+def _fail(message):
+    ctypes.windll.user32.MessageBoxW(None, message, 'VirusWise', 0x10)
+    return 5
 
-    if elevated:
-        session = None
-        if len(args) == 4 and args[:2] == [_UAC_RELAUNCH, '--inbox-ui']:
-            try:
-                session = Session(int(args[2]), args[3], browser_loopback=True)
-            except ValueError:
-                pass
-        _run_desktop(restricted_reason=None, inbox_session=session)
-        return 0
 
-    if _UAC_RELAUNCH in args:
-        # No prompt loop or privileged fallback if the child is not elevated.
-        reason = '管理员启动未获得管理员权限。'
-    else:
-        try:
-            entry = Path(__file__).resolve()
+def _has_webview2():
+    # pywebview's Windows backend otherwise falls back to legacy MSHTML.
+    # This imports the renderer without creating a window or starting a browser.
+    from webview.guilib import initialize
+
+    return initialize('edgechromium').renderer == 'edgechromium'
+
+
+def launch_desktop(*, elevated, relaunched=False):
+    reason = None
+    if not elevated:
+        if relaunched:
+            reason = '管理员启动未获得管理员权限。'
+        else:
             try:
-                return launch(str(Path(sys.executable).resolve()),
-                              ['-E', '-s', str(entry), _UAC_RELAUNCH], str(entry.parent),
-                              browser_loopback=True)
-            except ImportError:
-                # Keep the manual-scan startup available without the inbox dependencies.
                 _request_elevation()
                 return 0
-        except Exception as exc:
-            error = getattr(exc, 'winerror', None)
-            if error == _ERROR_CANCELLED:
-                reason = '你没有授予管理员权限。'
-            else:
-                reason = '无法请求管理员权限。' if not error else f'无法请求管理员权限（Windows 错误 {error}）。'
-    _run_desktop(restricted_reason=reason, inbox_session=LocalSession(browser_loopback=True))
-    return 0
+            except OSError as exc:
+                error = getattr(exc, 'winerror', None)
+                reason = ('你没有授予管理员权限。' if error == _ERROR_CANCELLED else
+                          '无法请求管理员权限。' if not error else f'无法请求管理员权限（Windows 错误 {error}）。')
+
+    # Do not import project paths (which initialize runtime dirs) before UAC.
+    # Never redirect a protected installation to a second data directory.
+    try:
+        with ExitStack() as stack:
+            if getattr(sys, 'frozen', False):
+                from updater import application_gate
+
+                stack.enter_context(application_gate())
+            try:
+                if not _has_webview2():
+                    return _fail('未检测到 Microsoft Edge WebView2 Runtime。请安装 Microsoft 官方的 WebView2 Runtime 后重试。')
+            except Exception:
+                traceback.print_exc()
+                return _fail('无法初始化 Microsoft Edge WebView2。请确认已安装 WebView2 Runtime 和 .NET Framework，并使用完整的 VirusWise 包。')
+            from utils.paths import BASE_DIR
+
+            os.chdir(BASE_DIR)
+            return _run_desktop(restricted_reason=reason)
+    except Exception as exc:
+        traceback.print_exc()
+        prefix = f'{reason}\n\n' if reason else ''
+        return _fail(f'{prefix}VirusWise 无法启动。请检查安装目录权限和运行时组件。\n\n{exc}')
 
 
 class _DesktopAccess:
@@ -100,6 +113,9 @@ class _DesktopAccess:
         self.admitted = False
 
     async def __call__(self, scope, receive, send):
+        from starlette.requests import HTTPConnection
+        from starlette.responses import PlainTextResponse, RedirectResponse
+
         kind = scope['type']
         if kind not in ('websocket', 'http'):
             await self.app(scope, receive, send)
@@ -129,13 +145,10 @@ class _DesktopAccess:
             await PlainTextResponse('Not found', status_code=404)(scope, receive, send)
 
 
-def main():
-    if sys.platform != 'win32':
-        raise SystemExit('此桌面预览目前只支持 Windows。')
-    return _launch_desktop()
+def _run_desktop(*, restricted_reason):
+    from nicegui import app, ui
 
-
-def _run_desktop(*, restricted_reason, inbox_session=None):
+    from core.download_inbox_launch import DISABLED_REASON
     from ui.nicegui_app import Desktop
 
     with socket.socket() as probe:
@@ -145,7 +158,8 @@ def _run_desktop(*, restricted_reason, inbox_session=None):
     launch_path = '/launch/' + secrets.token_urlsafe(32)
     app.add_middleware(_DesktopAccess, authority=authority, launch_path=launch_path,
                        cookie='vw_' + secrets.token_hex(12), session_token=secrets.token_urlsafe(32))
-    desktop = Desktop(restricted_reason=restricted_reason, inbox_session=inbox_session)
+    desktop = Desktop(restricted_reason=restricted_reason, inbox_session=None,
+                      inbox_unavailable_reason=DISABLED_REASON)
     ui.page('/')(desktop.render)
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
     from ui.nicegui_tray import install_tray
@@ -167,11 +181,20 @@ def _run_desktop(*, restricted_reason, inbox_session=None):
 
     app.timer(0.01, navigate_when_bound, once=True)
     ui.run(host=_HOST, port=port, native=True, window_size=(1120, 780),
-           title='VirusWise · NiceGUI 桌面预览', language='zh-CN', dark=False,
+           title='VirusWise', language='zh-CN', dark=False,
            show=False, reload=False, show_welcome_message=False,
            access_log=False, proxy_headers=False, timeout_graceful_shutdown=3)
 
 
+    return 0
+
+
 if __name__ == '__main__':
+    import multiprocessing
+
+    sys.dont_write_bytecode = True
     multiprocessing.freeze_support()
+    # Keep a single desktop dispatch path even when run from source directly.
+    from main import main
+
     raise SystemExit(main())

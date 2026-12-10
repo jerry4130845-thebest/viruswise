@@ -2,7 +2,6 @@
 import json
 import queue
 import threading
-from urllib.parse import urlsplit
 
 
 class BrowserRelay:
@@ -74,11 +73,6 @@ class BrowserRelay:
             try:
                 if self._stop.is_set():
                     break
-                target = urlsplit(url)
-                if (target.scheme in ('http', 'https') and target.hostname == 'example.com'
-                        and target.username is None and target.password is None):
-                    self._display.send_bytes(b'{"kind":"web_test","domain":"example.com"}')
-                    continue
                 key = load_config(strict=True).get('safe_browsing_api_key', '')
                 domain = check_site(url, key) if key and not self._stop.is_set() else None
                 if domain and not self._stop.is_set():

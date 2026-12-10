@@ -44,7 +44,7 @@ def _api():
     return k, create, change, w
 
 
-def _is_standard_target(token, security):
+def _is_standard_target(token, security, *, query_token=None):
     from ctypes import wintypes as w
 
     level, _ = security.GetTokenInformation(token, security.TokenIntegrityLevel)
@@ -54,10 +54,7 @@ def _is_standard_target(token, security):
 
     # Query the two DWORD flags directly: some pywin32 releases omit
     # TokenIsAppContainer. Missing or unexpected metadata never admits a target.
-    adv = ctypes.WinDLL('advapi32', use_last_error=True)
-    query = adv.GetTokenInformation
-    query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)]
-    query.restype = w.BOOL
+    query = query_token if query_token is not None else _token_information_query()
     for klass in (26, 29):  # TokenUIAccess, TokenIsAppContainer
         enabled, actual = w.DWORD(), w.DWORD()
         if not query(int(token), klass, ctypes.byref(enabled), ctypes.sizeof(enabled), ctypes.byref(actual)):
@@ -65,6 +62,15 @@ def _is_standard_target(token, security):
         if actual.value != ctypes.sizeof(enabled) or enabled.value:
             return False
     return True
+
+
+def _token_information_query():
+    from ctypes import wintypes as w
+
+    query = ctypes.WinDLL('advapi32', use_last_error=True).GetTokenInformation
+    query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)]
+    query.restype = w.BOOL
+    return query
 
 
 def _token_identity(token, security):
