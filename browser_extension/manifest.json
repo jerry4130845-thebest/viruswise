@@ -3,26 +3,32 @@
   "name": "VirusWise 网页防护",
   "version": "0.2.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsLDWmnpWxiUoY+/ybAgout+DX9XC5H7jsU7MEOA4iszGvZiONhBarJvWiLhcYdA7mIo1BKgzXvfUN2tY6nYcovmfLXEZFMoMEeFbLWqWgvOdaT1mGDkQE2jtdBb9BBXQNvlvQCNQZr+s410g75OFW8VeA70fPUX59d9W0JtKlRIHYWcwTNK6d4jmU1BqftIlA2AYHCix9ZfJuE4jXlFHC+6r9Lo3KkaThZmBTiZnb0+Bv9X551dse+Q9FP0B5tLH01IeZXxLGXWLrtQ3rEsr9i9nRfDCrzS6Bk1umAyFnQoIloxhW5IzSX38IgvTs2MQ1rxNhpWt4gWOIZzObDzXqQIDAQAB",
-  "description": "在网页打开或跳转时，用 Safe Browsing 查询网址风险。",
+  "description": "将您启用的网页访问和下载事件上报给本机 VirusWise。",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
   "permissions": [
     "webNavigation",
     "storage"
   ],
-  "optional_permissions": ["downloads", "nativeMessaging"],
+  "optional_permissions": [
+    "downloads"
+  ],
   "host_permissions": [
-    "https://safebrowsing.googleapis.com/*"
+    "http://127.0.0.1/*"
   ],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; connect-src https://safebrowsing.googleapis.com"
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; connect-src http://127.0.0.1:37653; form-action 'none'"
   },
   "background": {
     "service_worker": "background.mjs",
     "type": "module"
   },
   "action": {
-    "default_title": "VirusWise · 等待网页导航",
+    "default_title": "VirusWise · 本机上报",
     "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   }
 }

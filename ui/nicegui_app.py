@@ -5,6 +5,8 @@ from queue import Empty, SimpleQueue
 
 from nicegui import app, ui
 
+from ui.i18n import set_locale, t
+from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
 from ui.nicegui_defense import DefensePage
 from ui.nicegui_download import DownloadPage
@@ -30,6 +32,8 @@ class Desktop:
         self._about = None
         self._tools = None
         self._download_alert = DownloadAlert()
+        self._website_alert = DownloadAlert(website=True)
+        self._website_test_alert = DownloadAlert(website=True, test=True)
         self._queue = SimpleQueue()
         self._sink = self._queue.put
         self._history = deque(maxlen=200)
@@ -61,6 +65,8 @@ class Desktop:
         clear_event_sink(self._sink)
         self._pump.deactivate()
         self._download_alert.close()
+        self._website_alert.close()
+        self._website_test_alert.close()
         if self._downloads is None and self._inbox_session is not None:
             await asyncio.to_thread(self._inbox_session.close)
         await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt, self._downloads,
@@ -71,7 +77,9 @@ class Desktop:
         if self._client is not None:
             ui.label('桌面窗口已经打开。请回到原窗口。').classes('m-6')
             return
-        apply_theme()
+        prefs = load_desktop_preferences()
+        set_locale(prefs.locale)
+        apply_theme(prefs.theme)
         with ui.header().classes('vw-top items-center h-16 px-5 gap-3'):
             with ui.element('div').classes('vw-logo'):
                 ui.icon('security', size='22px')
@@ -81,7 +89,7 @@ class Desktop:
         with ui.element('div').classes('vw-shell'):
             with ui.column().classes('vw-nav'):
                 ui.label('工作台').classes('vw-kicker px-3 pb-2')
-                nav = {name: ui.button(label, icon=icon, on_click=lambda name=name: navigate(name))
+                nav = {name: ui.button(t(label), icon=icon, on_click=lambda name=name: navigate(name))
                        for name, label, icon in (
                            ('home', '首页', 'home'),
                            ('scan', '病毒扫描', 'travel_explore'),
@@ -91,7 +99,7 @@ class Desktop:
                            ('settings', '设置', 'settings'),
                        )}
                 ui.space()
-                with ui.button('关于', icon='info', on_click=lambda: navigate('about')) as nav['about']:
+                with ui.button(t('关于'), icon='info', on_click=lambda: navigate('about')) as nav['about']:
                     update_badge = ui.badge('', color='red').props('floating rounded').classes('min-w-2 min-h-2')
                     update_badge.set_visibility(False)
                 for button in nav.values():
@@ -114,7 +122,9 @@ class Desktop:
                                                   workspace_available=lambda: not self._scan.busy)
                 with ui.column().classes('w-full gap-4') as downloads:
                     self._downloads = DownloadPage(session=self._inbox_session,
-                                                   on_threat=self._download_alert.show)
+                                                   on_threat=self._download_alert.show,
+                                                   on_web_threat=self._website_alert.show,
+                                                   on_web_test=self._website_test_alert.show)
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
                 with ui.column().classes('w-full gap-4') as tools:

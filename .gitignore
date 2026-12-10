@@ -5,3 +5,6 @@
 **/data/
 **/quarantine/
 crash.log
+*.exe
+**/dist/
+**/build/

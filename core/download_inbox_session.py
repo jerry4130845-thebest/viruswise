@@ -71,7 +71,7 @@ class _Scan:
             self.result = {}
 
 
-def run_worker(connection, stop):
+def run_worker(connection, stop, *, loopback=None):
     """Run on the ordinary token using a launcher-owned, connected byte channel.
 
     Receive UTF-8 JSON stop/confirm commands and send only display rows and
@@ -112,15 +112,17 @@ def run_worker(connection, stop):
             now = time.monotonic()
             if now >= next_check:
                 try:
-                    registration = inspect_registration()
+                    registration = ('registered' if loopback is not None and loopback.attach(jobs) else
+                                    'unavailable' if loopback is not None else inspect_registration())
                     new_state = ('listening' if registration == 'registered' else
                                  'unavailable' if registration == 'unavailable' else 'not_registered')
                     if new_state == 'listening' and not stop.is_set():
-                        if receiver is None:
+                        if host is None:
                             host = _Host()
-                            receiver = Server(jobs)
-                        # Idempotent while alive; retries if the serving thread died.
-                        receiver.start()  # independently checks the ordinary interactive Windows token
+                        if loopback is None:
+                            if receiver is None:
+                                receiver = Server(jobs)
+                            receiver.start()  # checks the ordinary interactive token
                 except Exception:
                     new_state = 'unavailable'
                 if stop.is_set():

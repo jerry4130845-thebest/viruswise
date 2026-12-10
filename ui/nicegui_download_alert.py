@@ -38,7 +38,9 @@ def _bounds(work: tuple[int, int, int, int], dpi: int) -> tuple[int, int, int, i
 class DownloadAlert:
     """One alert per desktop session; neither public method waits on a GUI loop."""
 
-    def __init__(self):
+    def __init__(self, *, website=False, test=False):
+        self._test = test
+        self._website = website
         self._pending: SimpleQueue[tuple[str, int]] = SimpleQueue()
         self._stopped = Event()
         self._lock = Lock()
@@ -72,7 +74,7 @@ class DownloadAlert:
     def _run(self) -> None:
         try:
             if not self._stopped.is_set():
-                _run_window(self._pending, self._stopped)
+                _run_window(self._pending, self._stopped, self._website, self._test)
         except Exception:
             # An unavailable desktop or Tk runtime must not take down the host.
             logging.getLogger(__name__).exception('Download alert window unavailable')
@@ -111,7 +113,7 @@ class _WindowsDesktop:
         self.user32.SetWindowLongW(hwnd, -20, (style & ~0x40000) | 0x08000080)
 
 
-def _run_window(pending, stopped):
+def _run_window(pending, stopped, website=False, test=False):
     import tkinter as tk
     from tkinter import font
 
@@ -123,7 +125,7 @@ def _run_window(pending, stopped):
     try:
         root = tk.Tk()
         try:
-            view = _AlertWindow(root, tk, font, native, pending, stopped)
+            view = _AlertWindow(root, tk, font, native, pending, stopped, website, test)
             root.after(0, view.poll)
             root.mainloop()
         finally:
@@ -134,7 +136,9 @@ def _run_window(pending, stopped):
 
 
 class _AlertWindow:
-    def __init__(self, root, tk, font, native, pending, stopped):
+    def __init__(self, root, tk, font, native, pending, stopped, website=False, test=False):
+        self.test = test
+        self.website = website
         self.root, self.native = root, native
         self.pending, self.stopped = pending, stopped
         self.by_name: OrderedDict[str, tuple[str, int]] = OrderedDict()
@@ -142,13 +146,13 @@ class _AlertWindow:
         self.visible = False
         self.metrics = None
         root.withdraw()
-        root.title(_TITLE)
+        root.title('VirusWise · 测试告警' if test else ('VirusWise · 网页威胁告警' if website else _TITLE))
         root.overrideredirect(True)  # Tk maps this without requesting the foreground.
         root.attributes('-topmost', True)
         root.configure(bg=_SURFACE, highlightbackground=_BORDER, highlightthickness=1)
         root.protocol('WM_DELETE_WINDOW', self.dismiss)
 
-        self.heading = tk.Label(root, text='下载扫描发现威胁', bg=_SURFACE, fg=_INK, anchor='w')
+        self.heading = tk.Label(root, text='测试：模拟网页威胁' if test else ('发现危险网站' if website else '下载扫描发现威胁'), bg=_SURFACE, fg=_INK, anchor='w')
         self.icon = tk.Canvas(root, bg=_SURFACE, highlightthickness=0)
         self.summary = tk.Label(root, bg=_SURFACE, fg=_MUTED, anchor='w')
         self.rows = [tk.Label(root, bg=_PICKED, fg=_INK, anchor='w') for _ in range(_RECENT)]
@@ -242,7 +246,8 @@ class _AlertWindow:
         return True
 
     def render(self):
-        self.summary.configure(text=f'共 {self.total} 次命中 · 最近命中的文件')
+        self.summary.configure(text=('仅测试，未拦截，也不代表网站有风险。' if self.test else
+                                     f'共 {self.total} 次命中 · 最近命中的' + ('网站' if self.website else '文件')))
         recent = list(islice(reversed(self.by_name), _RECENT))
         for i, row in enumerate(self.rows):
             if i >= len(recent):

@@ -3,37 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VirusWise 网页防护</title>
+  <title>VirusWise 本机上报</title>
   <link rel="stylesheet" href="popup.css">
   <script type="module" src="popup.mjs"></script>
 </head>
 <body>
-  <h1>VirusWise 网页防护</h1>
-  <section class="result" aria-label="当前标签页">
-    <strong>当前标签页</strong>
-    <p id="tab-status" role="status">正在读取检查状态…</p>
-    <p class="hint">未发现已知威胁不代表网页一定安全。</p>
+  <h1>VirusWise 本机上报</h1>
+  <section class="result" aria-label="上报状态">
+    <p id="connection" role="status">正在读取状态…</p>
+    <p id="visit-status"></p>
+    <p id="download-status"></p>
+    <p class="hint">已送达不等于已检查。请在 VirusWise 桌面端查看结果。</p>
   </section>
-  <form id="settings">
-    <label class="toggle"><input id="enabled" type="checkbox" disabled> 打开网页时自动检查</label>
-    <label for="api-key">Google Safe Browsing API Key</label>
-    <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="100" disabled>
-    <p id="key-note" class="hint">密钥仅保存在当前浏览器的扩展存储中。</p>
-    <div class="buttons">
-      <button id="save" type="submit" disabled>保存</button>
-      <button id="test-connection" type="button" disabled>测试连接</button>
-      <button id="remove-key" type="button" disabled>清除密钥</button>
-    </div>
-    <p id="feedback" role="status"></p>
-  </form>
-  <p class="hint">只向 Google 发送网址哈希前缀。不自动提交到 VirusTotal。</p>
-  <section class="result" id="download-panel" aria-label="下载后扫描">
-    <strong>下载后扫描 · 提交到 VirusWise（开发中）</strong>
-    <label class="toggle"><input id="download-enabled" type="checkbox" disabled> 下载完成后提交扫描任务</label>
-    <button id="download-test" type="button" disabled>测试本机连接</button>
-    <p class="hint">文件不上传。已提交不等于已扫描，请在 VirusWise 查看结果，再打开或解压。</p>
-    <p id="download-feedback" role="status"></p>
-    <div id="download-results"></div>
-  </section>
+  <div class="buttons"><button id="options" type="button">打开上报设置</button></div>
 </body>
 </html>

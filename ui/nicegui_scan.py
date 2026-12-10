@@ -2,24 +2,32 @@
 
 import asyncio
 import ntpath
+import subprocess
+import sys
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from uuid import uuid4
 
 from nicegui import app, ui
 from webview import FileDialog
 
-from core.clamav_deploy import discover_clamav, validate_clamav
+from core import clamav
+from core.clamav_deploy import deploy_clamav, discover_clamav, validate_clamav
 from core.scanning import scan_path
 from utils.config import clamav_paths, load_config, save_clamav_paths
 from utils.logging import main_log
+from utils.paths import DATA_DIR
 
 
 _MODES = {'file': '单文件', 'folder': '文件夹', 'custom': '自定义', 'full': '全盘'}
 _STAGES = {'preflight': '检查目标与压缩包', 'inventory': '整理扫描范围',
            'loading': '加载 ClamAV 引擎与病毒库', 'scanning': '正在扫描'}
+_SIGNATURE_BUDGET = 30
+_SIGNATURE_LABELS = {0: '有效', 11: '未签名', 12: '无效或不受信任'}
 _STATUSES = {'completed': '扫描完成', 'partial': '扫描不完整', 'failed': '扫描失败',
              'cancelled': '已取消', 'timeout': '扫描超时', 'unavailable': 'ClamAV 不可用'}
 _REASONS = {
@@ -47,38 +55,144 @@ class _Consent:
 class _ScanTask:
     mode: str
     target: str | tuple[str, ...] | None
+    verify_signatures: bool = False
     id: str = field(default_factory=lambda: uuid4().hex)
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     progress: dict | None = None
     installation: dict | None = None
     consent: _Consent | None = None
+    verifying: bool = False
 
     def take_updates(self):
         # Keep only the latest progress per task; UI polls in batches.
         with self.lock:
-            updates = self.installation, self.progress, self.consent
+            updates = self.installation, self.progress, self.consent, self.verifying
             self.installation = self.progress = self.consent = None
             return updates
 
 
-def _save_validated_paths(engine_dir, database_dir, cancel):
-    """Validate exactly the picked pair, then commit only against the saved snapshot."""
+@dataclass
+class _SetupTask:
+    paths: tuple[str, str] | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    progress: str = ''
+
+    def report(self, message):
+        with self.lock:
+            self.progress = message
+
+
+def _run_setup(task):
+    """Apply only a validated ready result, against the configuration we started with."""
+    cancel = task.cancel
+    published = False
     try:
+        if cancel.is_set():
+            raise InterruptedError
         saved = clamav_paths(load_config(strict=True))
-        result = validate_clamav(engine_dir, database_dir, cancel_event=cancel)
+        if task.paths is None:
+            cache = DATA_DIR if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[1] / 'data'
+            result = deploy_clamav(cache_root=cache, existing=saved, cancel_event=cancel, progress=task.report)
+            published = result['status'] == 'ready'  # core may already have committed the managed files
+        else:
+            result = dict(validate_clamav(*task.paths, cancel_event=cancel), custom=True)
         if cancel.is_set():
             raise InterruptedError
         if result['status'] != 'ready':
             return result
-        if not save_clamav_paths(result['engine_dir'], result['database_dir'], custom=True,
+        if not save_clamav_paths(result['engine_dir'], result['database_dir'], custom=result.get('custom', False),
                                  expected=saved, cancel_event=cancel):
-            return dict(status='conflict', message='另一窗口修改了 ClamAV 位置，本次未保存，请重试。')
+            message = '另一窗口修改了 ClamAV 位置，本次未保存，请重试。'
+            if published:
+                message = '部署检查已通过；另一窗口修改了 ClamAV 位置，本次未保存。扫描时会重新检查。'
+            return dict(status='conflict', message=message)
         return result
     except InterruptedError:
-        return dict(status='cancelled', message='已取消验证 ClamAV 位置。')
+        message = ('ClamAV 已就绪，但已取消保存位置；扫描时会重新检查。' if published else '已取消准备 ClamAV。')
+        return dict(status='cancelled', message=message)
     except Exception as exc:
-        return dict(status='failed', message=f'未能验证或保存 ClamAV 位置：{exc}')
+        message = 'ClamAV 已就绪，但未能保存位置' if published else '未能准备或保存 ClamAV 位置'
+        return dict(status='failed', message=f'{message}：{exc}')
+
+
+def _signature_status(win, path, cancel, deadline):
+    """Pin a physical fixed-volume file, then run a literal-path Authenticode check."""
+    def check():
+        if cancel.is_set() or time.monotonic() >= deadline:
+            raise InterruptedError
+
+    try:
+        path = clamav._path(path)
+        with ExitStack() as pinned:
+            volume = clamav._dir_chain(win, ntpath.dirname(path), pinned, check)
+            _, _, path = win.lock(path, volume, pinned, directory=False)
+            check()
+            windows = win.windows_dir()
+            system = ntpath.join(windows, 'System32')
+            home = ntpath.join(system, 'WindowsPowerShell', 'v1.0')
+            powershell = ntpath.join(home, 'powershell.exe')
+            # The legacy checker interpolates filenames into PowerShell source.
+            # Use a fixed command and pass the untrusted path as environment data instead.
+            command = r"""
+$ErrorActionPreference = 'Stop'
+$sig = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:VW_SIGNED_FILE
+switch ($sig.Status.ToString()) {
+    'Valid' { exit 0 }
+    'NotSigned' { exit 11 }
+    'HashMismatch' { exit 12 }
+    'NotTrusted' { exit 12 }
+    default { exit 13 }
+}
+"""
+            result = subprocess.run([powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
+                                    executable=powershell, cwd=system, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=min(5, max(0.01, deadline - time.monotonic())),
+                                    creationflags=subprocess.CREATE_NO_WINDOW,
+                                    env={'SystemRoot': windows, 'WINDIR': windows, 'PATH': system,
+                                         'PSModulePath': ntpath.join(home, 'Modules'), 'VW_SIGNED_FILE': path})
+            check()
+            return _SIGNATURE_LABELS.get(result.returncode, '无法验证')
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        check()
+        return '无法验证'
+
+
+def _add_signatures(task, outcome):
+    report = outcome.get('clamav') or {}
+    stats = report.get('statistics') or {}
+    single_file = task.mode == 'file' and outcome['status'] == 'completed' and stats.get('confirmed_files') == 1
+    changed = {ntpath.normcase(item['path']) for item in report.get('skip_examples', ())
+               if item['reason'] == 'target_changed'}
+    rows = [row for row in outcome.get('results', ())
+            if ntpath.normcase(row['path']) not in changed and (row['verdict'] == 'malicious' or
+                (single_file and row['verdict'] == 'not_flagged'))]
+    if not rows:
+        return
+    with task.lock:
+        task.verifying = True
+    results = outcome['signatures'] = {}
+    deadline = time.monotonic() + _SIGNATURE_BUDGET
+    checked = {}
+    try:
+        win = clamav._Windows()
+        for row in rows:
+            if task.cancel.is_set() or time.monotonic() >= deadline:
+                raise InterruptedError
+            path = row['path']
+            key = ntpath.normcase(path)
+            if key not in checked:
+                checked[key] = _signature_status(win, path, task.cancel, deadline)
+            results[row['item_id']] = checked[key]
+    except InterruptedError:
+        outcome['signature_note'] = '已取消签名验证。' if task.cancel.is_set() else '签名验证达到时间限制，部分项目未验证。'
+    except Exception:
+        # Optional metadata must not replace a completed ClamAV result.
+        outcome['signature_note'] = '无法使用 Windows 数字签名验证。'
 
 
 def _run_scan(task):
@@ -119,6 +233,8 @@ def _run_scan(task):
                             authorize_archives=authorize_archives)
         if task.cancel.is_set() and outcome['status'] != 'cancelled':
             return dict(outcome, status='cancelled', message='已取消 · 保留已扫描结果')
+        if task.verify_signatures and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
+            _add_signatures(task, outcome)
         return outcome
     except Exception as exc:
         if task.cancel.is_set():
@@ -168,7 +284,8 @@ class ScanPage:
         self._workspace_available = workspace_available
         self._task = None
         self._worker = None
-        self._setup_worker = self._setup_cancel = None
+        self._setup_worker = self._setup_task = None
+        self._engine_status = None
         self._closing = self._picking = False
         self._archive_dialog = self._archive_request = None
         self._paths = []
@@ -182,8 +299,11 @@ class ScanPage:
                 else:
                     engine_status = f'ClamAV 手动扫描已禁用：{self._restricted_reason} 请重启并授予管理员权限。'
                 self._engine = ui.label(engine_status).classes('vw-muted break-all')
-                self._custom_paths = ui.button('设置引擎与病毒库位置', icon='settings',
-                                               on_click=self._configure_paths).props('outline')
+                with ui.row().classes('items-center'):
+                    self._custom_paths = ui.button('设置引擎与病毒库位置', icon='settings',
+                                                   on_click=self._configure_paths).props('outline')
+                    self._deploy = ui.button('部署 ClamAV', icon='download', on_click=self._request_deploy)
+                    self._setup_stop = ui.button('取消 ClamAV 准备', on_click=self._cancel_setup).props('flat')
                 self._custom_paths.set_visibility(self._restricted_reason is None)
                 self._mode = ui.select(_MODES, value='file', label='扫描范围',
                                        on_change=self._mode_changed).classes('w-48')
@@ -193,6 +313,9 @@ class ScanPage:
                     self._pick_folder = ui.button('选择文件夹', on_click=partial(self._pick, folder=True),
                                                   icon='folder_open').props('outline')
                     self._start = ui.button('开始扫描', on_click=self._start_clicked, icon='play_arrow')
+                self._signature_option = ui.checkbox('验证数字签名（已扫描的单文件及命中的本机文件）')
+                self._signature_option.set_visibility(self._restricted_reason is None)
+                self._signature_option.tooltip('验证的是当前文件的 Windows 签名；签名有效不代表文件安全。')
                 self._targets = ui.column().classes('w-full gap-1 max-h-44 overflow-y-auto')
 
             with ui.card().classes('vw-card w-full'):
@@ -216,6 +339,7 @@ class ScanPage:
                          style='white-space:normal; overflow-wrap:anywhere; min-width:12rem'),
                     dict(name='detail', label='检测或说明', field='detail', align='left',
                          style='white-space:normal; overflow-wrap:anywhere; min-width:8rem'),
+                    dict(name='signature', label='数字签名', field='signature', align='left'),
                 ], rows=[], row_key='id', pagination=10).classes('w-full')
                 self._table.set_visibility(False)
 
@@ -225,6 +349,13 @@ class ScanPage:
                 with ui.row().classes('w-full justify-end'):
                     ui.button('返回', on_click=self._full_dialog.close).props('flat')
                     ui.button('确认全盘扫描', on_click=self._confirm_full)
+            with ui.dialog().props('persistent') as self._deploy_dialog, ui.card().classes('vw-card'):
+                ui.label('确认部署 ClamAV').classes('text-lg font-medium')
+                ui.label('优先验证现有安装和本机缓存；缺失时可能联网获取官方引擎和病毒库。'
+                         '只发布通过检查的组件，不覆盖现有文件，也不上传扫描目标。')
+                with ui.row().classes('w-full justify-end'):
+                    ui.button('返回', on_click=self._deploy_dialog.close).props('flat')
+                    ui.button('确认部署', on_click=self._confirm_deploy)
             with ui.dialog() as self._details_dialog, ui.card().classes('vw-card w-full max-w-2xl'):
                 ui.label('ClamAV 扫描详情').classes('text-lg font-medium')
                 self._details = ui.label('').classes('w-full whitespace-pre-wrap break-all max-h-96 overflow-y-auto')
@@ -236,7 +367,14 @@ class ScanPage:
 
     def _controls(self):
         idle = not (self._closing or self._picking or self.busy)
-        self._custom_paths.set_enabled(self._can_start())
+        available = self._can_start()
+        self._custom_paths.set_enabled(available)
+        self._deploy.set_visibility(self._restricted_reason is None and self._engine_status != 'ready')
+        self._deploy.set_text('准备病毒库' if self._engine_status == 'database_missing' else '部署 ClamAV')
+        self._deploy.set_enabled(available)
+        self._setup_stop.set_visibility(self._setup_task is not None)
+        self._setup_stop.set_enabled(bool(self._setup_task and not self._setup_task.cancel.is_set()))
+        self._signature_option.set_enabled(available)
         mode = self._mode.value
         self._mode.set_enabled(idle)
         self._pick_file.set_visibility(mode in ('file', 'custom'))
@@ -264,18 +402,18 @@ class ScanPage:
         self._controls()
 
     def _mode_changed(self):
-        if self._closing or self._task or self._picking:
+        if self._closing or self.busy or self._picking:
             return
         self._paths.clear()
         self._render_targets()
 
     def _remove(self, path):
-        if not (self._closing or self._task or self._picking) and path in self._paths:
+        if not (self._closing or self.busy or self._picking) and path in self._paths:
             self._paths.remove(path)
             self._render_targets()
 
     async def _pick(self, *, folder):
-        if self._closing or self._task or self._picking:
+        if self._closing or self.busy or self._picking:
             return
         mode = self._mode.value
         if mode not in (('folder', 'custom') if folder else ('file', 'custom')):
@@ -326,30 +464,61 @@ class ScanPage:
             database = await window.create_file_dialog(FileDialog.FOLDER, allow_multiple=False)
             if not database or self._closing or not self._workspace_available():
                 return
-            self._engine.set_text('正在离线验证引擎和病毒库…')
-            self._setup_cancel = cancel = threading.Event()
-            self._setup_worker = asyncio.create_task(asyncio.to_thread(
-                _save_validated_paths, engine[0], database[0], cancel))
-            result = await asyncio.shield(self._setup_worker)
-            if self._closing:
-                return
-            if result['status'] == 'ready':
-                self._engine.set_text(f"已保存 · 引擎：{result['engine_dir']} · 病毒库：{result['database_dir']}")
-            else:
-                self._engine.set_text(result.get('message') or '未能验证 ClamAV 安装。')
-        except asyncio.CancelledError:
-            if self._setup_cancel is not None:
-                self._setup_cancel.set()
-                await asyncio.shield(self._setup_worker)
-            raise
         except Exception:
             if not self._closing:
                 ui.notify('无法设置 ClamAV 位置，请重试。', type='negative')
+            return
         finally:
-            self._setup_worker = self._setup_cancel = None
             self._picking = False
             if not self._closing:
                 self._controls()
+        self._begin_setup((engine[0], database[0]))
+
+    def _request_deploy(self):
+        if self._can_start() and self._engine_status != 'ready':
+            self._deploy_dialog.open()
+
+    def _confirm_deploy(self):
+        if not self._deploy_dialog.value:
+            return
+        self._deploy_dialog.close()
+        if self._engine_status != 'ready':
+            self._begin_setup()
+
+    def _begin_setup(self, paths=None):
+        if not self._can_start():
+            return
+        self._full_dialog.close()
+        self._setup_task = task = _SetupTask(paths)
+        self._engine.set_text('正在准备 ClamAV…' if paths is None else '正在离线验证引擎和病毒库…')
+        self._setup_worker = asyncio.create_task(asyncio.to_thread(_run_setup, task))
+        self._controls()
+        self._timer.activate()
+
+    def _cancel_setup(self):
+        if not self._closing and self._setup_task is not None and not self._setup_worker.done():
+            self._setup_task.cancel.set()
+            self._engine.set_text('正在取消 ClamAV 准备，等待收尾…')
+            self._controls()
+
+    def _drain_setup(self):
+        task, worker = self._setup_task, self._setup_worker
+        if worker.done():
+            self._timer.deactivate()
+            self._setup_task = self._setup_worker = None
+            result = worker.result()
+            self._engine_status = result['status']
+            if self._engine_status == 'ready':
+                self._engine.set_text(f"{result['message']} · 引擎：{result['engine_dir']} · 病毒库：{result['database_dir']}")
+            else:
+                self._engine.set_text(result.get('message') or '未能准备 ClamAV。')
+            self._controls()
+            return
+        if not task.cancel.is_set():
+            with task.lock:
+                progress, task.progress = task.progress, ''
+            if progress:
+                self._engine.set_text(progress)
 
     @property
     def busy(self):
@@ -379,7 +548,8 @@ class ScanPage:
     def _begin(self, mode, target):
         if not self._can_start():
             return
-        self._task = task = _ScanTask(mode, target)
+        self._deploy_dialog.close()
+        self._task = task = _ScanTask(mode, target, verify_signatures=bool(self._signature_option.value))
         self._engine.set_text('正在检查现有 ClamAV 安装…')
         self._phase.set_text('正在准备扫描')
         self._bar.set_value(0)
@@ -400,7 +570,7 @@ class ScanPage:
         if self._task and not self._worker.done():
             self._task.cancel.set()
             self._close_archive()
-            self._phase.set_text('正在取消，等待引擎收尾…')
+            self._phase.set_text('正在停止签名验证…' if self._task.verifying else '正在取消，等待引擎收尾…')
             self._controls()
 
     def _show_archive(self, task_id, request):
@@ -438,11 +608,17 @@ class ScanPage:
             dialog.delete()
 
     def _drain(self):
-        task, worker = self._task, self._worker
-        if self._closing or task is None:
+        if self._closing:
             return
-        info, progress, request = task.take_updates()
+        if self._setup_task is not None:
+            self._drain_setup()
+            return
+        task, worker = self._task, self._worker
+        if task is None:
+            return
+        info, progress, request, verifying = task.take_updates()
         if info:
+            self._engine_status = info['status']
             if info['status'] == 'ready':
                 self._engine.set_text(f"引擎：{info['engine_dir']} · 病毒库：{info['database_dir']}")
             else:
@@ -454,6 +630,9 @@ class ScanPage:
             if progress['total']:
                 self._bar.props(remove='indeterminate')
                 self._bar.set_value(min(1, progress['scanned'] / progress['total']))
+        if verifying and not task.cancel.is_set():
+            self._phase.set_text('正在验证数字签名…')
+            self._current.set_text('')
         if worker.done():
             self._timer.deactivate()
             self._task = self._worker = None
@@ -475,13 +654,20 @@ class ScanPage:
         elif status == 'completed' and outcome.get('verdict') == 'not_flagged':
             message += ' · 在已扫描范围内未发现威胁。'
         elif status == 'unavailable':
-            message += ' 请回旧版设置检查 ClamAV 引擎和病毒库，或使用旧版扫描。'
+            message += ' 请部署 ClamAV 或设置有效的引擎和病毒库位置后重试。'
         elif status != 'completed':
             message += ' · 未扫描或未完成的项目不能判定为安全。'
+        signature_note = outcome.get('signature_note')
+        if signature_note:
+            message += f' · {signature_note}'
+        signatures = outcome.get('signatures', {})
+        if signatures:
+            message += ' · 数字签名不代表文件安全。'
         self._summary.set_text(message)
         self._details.set_text(_format_details(outcome))
         self._details_button.enable()
         rows = [dict(id=item['item_id'], path=item['path'], detail=item.get('type') or item.get('error') or '',
+                     signature=signatures.get(item['item_id'], '—'),
                      verdict={'malicious': '发现威胁', 'not_flagged': '未发现威胁'}.get(
                          item['verdict'], '未判定')) for item in outcome.get('results', ())]
         self._table.rows = rows
@@ -497,9 +683,9 @@ class ScanPage:
         self._closing = True
         self._timer.deactivate()
         task, worker = self._task, self._worker
-        setup_worker, setup_cancel = self._setup_worker, self._setup_cancel
-        if setup_cancel is not None:
-            setup_cancel.set()
+        setup_worker, setup_task = self._setup_worker, self._setup_task
+        if setup_task is not None:
+            setup_task.cancel.set()
         if task is not None:
             task.cancel.set()
         self._close_archive()
@@ -509,3 +695,4 @@ class ScanPage:
             self._task = self._worker = None
         if setup_worker is not None:
             await asyncio.shield(setup_worker)
+            self._setup_task = self._setup_worker = None

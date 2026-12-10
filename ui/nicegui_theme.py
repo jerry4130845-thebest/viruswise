@@ -49,7 +49,28 @@ body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 
 """
 
 
-def apply_theme():
-    ui.colors(primary='#24569e', secondary='#4c61a0', accent='#315e97',
+_PALETTES = {
+    'light-blue': ('#dbeeff', '#185c9e', '#d1e6fb', '#eff7ff', '#b8d5ef'),
+    'light-green': ('#e8f4e9', '#256743', '#cdebd2', '#f7fff8', '#bdd9c3'),
+    'dark-green': ('#151f1a', '#7ac598', '#284635', '#202e28', '#3e5549'),
+    'warm-yellow': ('#251f16', '#edc675', '#57442a', '#352a1c', '#655339'),
+}
+
+
+def apply_theme(theme='default'):
+    palette = _PALETTES.get(theme)
+    dark = theme in ('dark-green', 'warm-yellow')
+    ui.dark_mode(dark)
+    ui.colors(primary=palette[1] if palette else '#24569e', secondary='#4c61a0', accent='#315e97',
               positive='#237252', negative='#b3261e', info='#28638b', warning='#a95900')
     ui.add_css(_CSS)
+    if palette:
+        bg, primary, picked, surface, border = palette
+        ink, muted = ('#f0eee5', '#cdc9bd') if dark else ('#192337', '#4e5c72')
+        ui.add_css(f'''
+:root {{ color-scheme: {'dark' if dark else 'light'}; --vw-bg: {bg}; --vw-primary: {primary};
+  --vw-picked: {picked}; --vw-border: {border}; --vw-ink: {ink}; --vw-muted: {muted}; }}
+.vw-card, .vw-top, .vw-pill {{ background: {surface}; }}
+.vw-hero, .vw-log {{ background: {picked}; color: {ink}; }}
+.vw-logo, .vw-nav-active, .vw-kicker {{ color: {primary}; }}
+''')

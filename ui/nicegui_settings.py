@@ -1,15 +1,24 @@
-"""Scan and VirusTotal settings for the persistent NiceGUI desktop."""
+"""Local settings for the persistent NiceGUI desktop."""
 from collections.abc import Callable, Mapping
 
 from nicegui import ui
 
+from ui.i18n import LANGUAGE_NAMES, t
+from ui.nicegui_preferences import (THEME_LABELS, desktop_preferences_from_config,
+                                   save_desktop_preferences)
 from utils.config import load_config, save_config
 
 
 AUTO_QUARANTINE_KEY = 'nicegui_auto_quarantine_v1'
 _SENSITIVE_KEY = 'sensitive'
+SAFE_BROWSING_KEY = 'safe_browsing_api_key'
 _PREVIEW_TYPES = {'defense': '主动防御', 'download': '下载扫描', 'manual': '手动扫描'}
 
+
+
+def _text(chinese: str, english: str) -> str:
+    """Reuse the startup locale, with English fallback for NiceGUI-only text."""
+    return chinese if t('默认') == '默认' else english
 
 
 def auto_quarantine_enabled(config: Mapping[str, object]) -> bool:
@@ -34,7 +43,7 @@ class SettingsPage:
         self._on_popup_preview = on_popup_preview
         with ui.card().classes('vw-card gap-3'):
             with ui.row().classes('w-full items-center justify-between gap-2'):
-                ui.label('设置').classes('vw-title')
+                ui.label(_text('设置', 'Settings')).classes('vw-title')
                 self._developer = ui.switch('开发者模式', value=False, on_change=self._toggle_developer)
 
             with ui.row().classes('items-center gap-2'):
@@ -51,6 +60,27 @@ class SettingsPage:
                 ui.button('前往 VirusTotal 扫描', icon='arrow_forward', on_click=open_scan).props(
                     'flat rounded no-caps'
                 )
+        with ui.card().classes('vw-card gap-3'):
+            with ui.row().classes('items-center gap-2'):
+                ui.icon('palette', size='21px').classes('text-primary')
+                ui.label(_text('语言与外观', 'Language and appearance')).classes('text-lg font-semibold')
+            with ui.row().classes('w-full items-end gap-3 flex-wrap'):
+                self._language = ui.select(dict(LANGUAGE_NAMES), label='Language / 语言').props(
+                    'outlined options-dense').classes('w-44')
+                self._theme = ui.select({key: t(label) for key, label in THEME_LABELS.items()},
+                                        label=t('界面主题 (重启生效)')).props('outlined options-dense').classes('w-56')
+                self._save_appearance_button = ui.button(
+                    _text('保存外观设置', 'Save appearance'), icon='save', on_click=self._save_appearance
+                ).props('rounded unelevated no-caps')
+            ui.label(t('语言将在下次启动时生效。')).classes('vw-muted text-sm')
+            self._appearance_status = ui.label().props('role=status').classes('vw-muted text-sm')
+        with ui.card().classes('vw-card gap-3'):
+            ui.label('关闭窗口时').classes('text-lg font-semibold')
+            self._close_action = ui.select({'exit': '直接退出', 'tray': '收进系统托盘'}, value='exit',
+                                           label='点击 × 时').classes('w-56')
+            ui.button('保存关闭行为', on_click=self._save_close_action).props('rounded unelevated no-caps')
+        with ui.card().classes('vw-card gap-3'):
+            self._build_safe_browsing()
         with ui.card().classes('vw-card gap-3'):
             with ui.row().classes('items-center gap-2'):
                 ui.icon('tune', size='21px').classes('text-primary')
@@ -79,6 +109,94 @@ class SettingsPage:
         self._toggle_developer()
         self.refresh()
 
+    def _save_close_action(self) -> None:
+        mode = self._close_action.value
+        if not isinstance(mode, str) or mode not in ('exit', 'tray'):
+            return
+        try:
+            saved = save_config({'nicegui_close_action': mode}, strict=True) is True
+        except (OSError, UnicodeError, ValueError):
+            saved = False
+        ui.notify('关闭行为已保存。' if saved else '关闭行为保存失败。',
+                  type='positive' if saved else 'negative')
+
+    def _build_safe_browsing(self) -> None:
+        with ui.row().classes('items-center gap-2'):
+            ui.icon('public', size='21px').classes('text-primary')
+            ui.label(_text('Google Safe Browsing API 密钥（可选）', 'Google Safe Browsing API key (optional)')).classes('text-lg font-semibold')
+        self._sb_status = ui.label().props('role=status').classes('font-semibold')
+        ui.label(_text(
+            '启用浏览器网址检查后，桌面端会向 Google 查询网址。已保存的密钥不会显示；留空不修改。',
+            'When browser URL checks are enabled, the desktop app checks URLs with Google. '
+            'Saved keys are not shown. Leaving this blank keeps the existing key.',
+        )).classes('vw-muted text-sm')
+        # Use a native password field with no NiceGUI value binding. Submit only on
+        # demand, and clear the DOM input before sending the submitted value.
+        self._sb_input = ui.element('input').props(
+            'type=password autocomplete=new-password spellcheck=false maxlength=256 '
+            f'aria-label="{_text("新 Safe Browsing API 密钥", "New Safe Browsing API key")}"'
+        ).classes('w-full max-w-lg rounded px-3 py-2 bg-transparent').style('border: 1px solid var(--vw-border)')
+        submit = (f'() => {{ const field = document.getElementById("{self._sb_input.html_id}"); '
+                  'if (field && !field.disabled) { const value = field.value; field.value = ""; emit(value); } }')
+        with ui.row().classes('items-center gap-2 flex-wrap'):
+            self._sb_save_button = ui.button(_text('保存密钥', 'Save key'), icon='save').props('rounded unelevated no-caps')
+            self._sb_save_button.on('click', self._save_safe_browsing, js_handler=submit)
+            self._sb_clear_button = ui.button(_text('移除密钥', 'Remove key'), on_click=self._clear_safe_browsing).props(
+                'flat rounded no-caps')
+        self._sb_input.on('keydown.enter', self._save_safe_browsing, js_handler=submit)
+
+    def _save_appearance(self) -> None:
+        if not self._prefs_loaded or self._restricted:
+            return
+        locale, theme = self._language.value, self._theme.value
+        if not save_desktop_preferences(locale, theme):
+            self._appearance_status.set_text(_text('无法保存外观设置，请重试。', 'Could not save appearance settings.'))
+            return
+        self._appearance_status.set_text(_text('已保存，语言和主题将在下次启动时生效。',
+                                               'Saved. Language and theme apply after restarting.'))
+
+    def _set_safe_browsing_status(self, config: Mapping[str, object] | None) -> None:
+        value = config.get(SAFE_BROWSING_KEY) if config is not None else None
+        has_key = isinstance(value, str) and bool(value.strip())
+        can_edit = config is not None and not self._restricted
+        if config is None:
+            self._sb_status.set_text(_text('无法读取密钥配置', 'Key configuration could not be read'))
+        else:
+            self._sb_status.set_text(_text('已配置', 'Configured') if has_key else _text('未配置', 'Not configured'))
+        if can_edit:
+            self._sb_input.props(remove='disabled')
+        else:
+            self._sb_input.props('disabled')
+        self._sb_save_button.set_enabled(can_edit)
+        self._sb_clear_button.set_enabled(can_edit and has_key)
+
+    def _save_safe_browsing(self, event) -> None:
+        if not self._prefs_loaded or self._restricted:
+            return
+        value = event.args
+        if not isinstance(value, str) or not value.strip():
+            ui.notify('请输入新密钥；留空不会修改当前配置。', type='warning')
+            return
+        if len(value) > 256 or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            ui.notify('密钥过长或含有控制字符。', type='warning')
+            return
+        self._persist_safe_browsing(value.strip())
+
+    def _clear_safe_browsing(self) -> None:
+        if self._prefs_loaded and not self._restricted:
+            self._persist_safe_browsing('')
+
+    def _persist_safe_browsing(self, key: str) -> None:
+        try:
+            saved = save_config({SAFE_BROWSING_KEY: key}, strict=True)
+        except (OSError, UnicodeError, ValueError):
+            saved = False
+        if saved is not True:
+            ui.notify('无法保存 Safe Browsing 密钥。', type='negative')
+            return
+        self._set_safe_browsing_status({SAFE_BROWSING_KEY: key})
+        ui.notify('Safe Browsing 密钥已保存。' if key else 'Safe Browsing 密钥已移除。', type='positive')
+
     def _toggle_developer(self) -> None:
         enabled = self._developer.value is True
         self._developer_options.set_visibility(enabled)
@@ -98,11 +216,26 @@ class SettingsPage:
         """Reload saved preferences and key presence; discard unsaved input."""
         self.dismiss_consent()
         self._replacement.set_value('')
+        if self._sb_input.client.has_socket_connection:
+            self._sb_input.client.run_javascript(
+                f'const field = document.getElementById("{self._sb_input.html_id}"); if (field) field.value = "";')
         try:
             config = load_config(strict=True)
         except (OSError, UnicodeError, ValueError):
             config = None
         self._prefs_loaded = config is not None
+        close_mode = (config or {}).get('nicegui_close_action')
+        self._close_action.set_value('tray' if close_mode == 'tray' else 'exit')
+        appearance = desktop_preferences_from_config(config or {})
+        self._language.set_value(appearance.locale)
+        self._theme.set_value(appearance.theme)
+        can_edit = self._prefs_loaded and not self._restricted
+        self._language.set_enabled(can_edit)
+        self._theme.set_enabled(can_edit)
+        self._save_appearance_button.set_enabled(can_edit)
+        self._appearance_status.set_text(_text('无法读取界面偏好。', 'Could not read appearance settings.')
+                                         if config is None else '')
+        self._set_safe_browsing_status(config)
         self._saved_sensitive = config is not None and config.get(_SENSITIVE_KEY) is True
         self._saved_auto = config is not None and auto_quarantine_enabled(config)
         self._restore_switches()

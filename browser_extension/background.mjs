@@ -1,204 +1,207 @@
-import { SafeBrowsing } from './safe_browsing.mjs';
-import { handleDownloadMessage } from './download_scan.mjs';
+import { completedDownloadPath, DOWNLOAD_PERMISSION } from './download_scan.mjs';
+import { pairWithDesktop, reportableUrl, sendReport, validToken } from './loopback.mjs';
 
-const LABEL = {
-  waiting: ['等待打开或跳转到网页', ''],
-  disabled: ['自动检查未启用', ''],
-  checking: ['正在检查', ''],
-  skipped: ['此地址未检查', ''],
-  no_match: ['未发现已知威胁', ''],
-  unavailable: ['暂未检查：服务不可用或请求受限', '?', '#a36313'],
-  threat: ['此网页可能存在风险（Google Safe Browsing）', '!', '#b42318'],
+const KEY = 'localReporting';
+const OFF = { token: '', visit: false, download: false };
+const POPUP = chrome.runtime.getURL('popup.html');
+const OPTIONS = chrome.runtime.getURL('options.html');
+const MAX_IN_FLIGHT = 4;
+const FILTER = { url: [{ schemes: ['http', 'https'] }] };
+const streams = {
+  visit: { controller: new AbortController(), result: 'waiting', latest: 0 },
+  download: { controller: new AbortController(), result: 'waiting', latest: 0 },
 };
-const URL_FOR_POPUP = chrome.runtime.getURL('popup.html');
-const STORAGE_KEY = 'webProtection';
-const jobs = new Map();
-let settings = { enabled: false, apiKey: '' };
-let session = null;
-let writes = Promise.resolve();
-let connectionTest = null;
+let settings = OFF;
+let connection = 'unpaired';
+let operations = Promise.resolve();
+let inFlight = 0;
+let downloadListener;
+let permissionRevision = 0;
 
-const GOOGLE_ERROR_LABELS = {
-  API_KEY_INVALID: 'Google 拒绝了这个 API Key',
-  API_KEY_SERVICE_BLOCKED: 'API Key 的 API 限制不允许 Safe Browsing',
-  API_KEY_HTTP_REFERRER_BLOCKED: 'API Key 的网站来源限制拒绝了请求',
-  API_KEY_IP_ADDRESS_BLOCKED: 'API Key 的 IP 限制拒绝了请求',
-  SERVICE_DISABLED: 'API Key 所属项目未启用 Safe Browsing API',
-  CONSUMER_INVALID: 'Google 无法识别 API Key 所属项目',
-  QUOTA_EXCEEDED: 'Google 报告配额超限',
-};
-
-function explainFailure(result) {
-  const reason = result.reason;
-  if (reason === 'backoff') {
-    return result.previousReason
-      ? '暂缓重试；上次：' + explainFailure({ ...result, reason: result.previousReason })
-      : '暂缓重试';
-  }
-  const status = Number.isInteger(result.httpStatus) && result.httpStatus >= 100 && result.httpStatus <= 599
-    ? 'HTTP ' + result.httpStatus : '';
-  const google = Object.hasOwn(GOOGLE_ERROR_LABELS, result.googleReason)
-    ? GOOGLE_ERROR_LABELS[result.googleReason] + ' · ' + result.googleReason : '';
-  const labels = {
-    missing_api_key: '未保存 API Key', invalid_api_key: 'API Key 格式无效',
-    unsupported_runtime: '当前浏览器不支持查询', network_error: '无法连接 Google Safe Browsing',
-    timeout: 'Google Safe Browsing 请求超时', quota: 'Google 限流或配额不足',
-    rate_limited: '扩展暂缓并发查询', invalid_response: 'Google 响应格式异常',
-    service_error: 'Google 服务暂时异常', client_error: '扩展查询失败',
-  };
-  const hint = google || (reason === 'api_error'
-    ? ([401, 403].includes(result.httpStatus) ? 'Google 拒绝访问' : 'Google 拒绝请求')
-    : (Object.hasOwn(labels, reason) ? labels[reason] : '查询失败'));
-  return [status, hint].filter(Boolean).join(' · ');
+function reset(stream) {
+  stream.controller.abort();
+  stream.controller = new AbortController();
+  stream.result = 'waiting';
 }
 
-const ready = chrome.storage.local.get(STORAGE_KEY).then((result) => {
-  const saved = result[STORAGE_KEY];
-  if (saved?.enabled === true && validKey(saved.apiKey)) install({ enabled: true, apiKey: saved.apiKey });
-  else if (validKey(saved?.apiKey)) install({ enabled: false, apiKey: saved.apiKey });
+function apply(next) {
+  for (const kind of ['visit', 'download']) {
+    if (settings.token !== next.token || settings[kind] !== next[kind]) reset(streams[kind]);
+  }
+  settings = next;
+}
+
+function serialize(task) {
+  const result = operations.then(task);
+  operations = result.catch(() => {});
+  return result;
+}
+
+const ready = chrome.storage.local.get(KEY).then(async (stored) => {
+  const saved = stored[KEY];
+  if (!validToken(saved?.token)) return;
+  const revision = permissionRevision;
+  const downloadsAllowed = saved.download === true && await chrome.permissions.contains(DOWNLOAD_PERMISSION).catch(() => false);
+  apply({ token: saved.token, visit: saved.visit === true, download: downloadsAllowed && revision === permissionRevision });
+  connection = 'paired';
 }).catch(() => {});
 
-function validKey(key) {
-  return typeof key === 'string' && /^[A-Za-z0-9_-]{20,100}$/.test(key);
-}
-
-function install(next) {
-  session?.abort.abort();
-  connectionTest?.abort.abort();
-  settings = next;
-  session = null;
-  if (!next.enabled || !next.apiKey) return;
-  const abort = new AbortController();
-  const scanner = new SafeBrowsing(next.apiKey, {
-    fetch: (url, options = {}) => {
-      abort.signal.throwIfAborted();
-      const signal = options.signal ? AbortSignal.any([abort.signal, options.signal]) : abort.signal;
-      return fetch(url, { ...options, signal });
-    },
-  });
-  session = { scanner, abort };
-}
-
-function setAction(tabId, state, result) {
-  const [defaultLabel, text, color] = LABEL[state] ?? LABEL.unavailable;
-  const label = state === 'unavailable' && result ? '暂未检查：' + explainFailure(result) : defaultLabel;
-  const operations = [chrome.action.setTitle({ tabId, title: 'VirusWise · ' + label })];
-  if (color) operations.push(chrome.action.setBadgeBackgroundColor({ tabId, color }));
-  operations.push(chrome.action.setBadgeText({ tabId, text }));
-  return Promise.allSettled(operations);
-}
-
-function isMain(details) {
-  return details.frameId === 0 && details.tabId >= 0
-    && (!details.documentLifecycle || details.documentLifecycle === 'active');
-}
-
-chrome.webNavigation.onBeforeNavigate.addListener((details) => {
-  if (!isMain(details)) return;
-  jobs.delete(details.tabId);
-  void setAction(details.tabId, 'waiting');
+chrome.runtime.onInstalled.addListener(() => {
+  // Old opt-ins are not consent to the new protocol. Remove obsolete extension-owned data.
+  void chrome.storage.local.remove(['webProtection', 'downloadScanEnabled']).catch(() => {});
+  void chrome.storage.session.remove(['downloadSubmissionHistory', 'downloadScanHistory']).catch(() => {});
 });
 
-async function checkNavigation(details, job) {
-  const { tabId, url } = details;
+function status() {
+  return {
+    ok: true, connection, paired: Boolean(settings.token), visit: settings.visit, download: settings.download,
+    visitResult: streams.visit.result, downloadResult: streams.download.result,
+  };
+}
+
+async function save(next) {
+  await chrome.storage.local.set({ [KEY]: next });
+  apply(next);
+}
+
+function revoke(token) {
+  if (settings.token !== token) return;
+  apply(OFF);
+  connection = 'revoked';
+  // Re-check inside the write chain so a concurrent successful pairing isn't erased.
+  void serialize(async () => {
+    if (!settings.token && connection === 'revoked') await chrome.storage.local.remove(KEY);
+  }).catch(() => {});
+}
+
+async function report(kind, getValue) {
+  const stream = streams[kind];
+  if (inFlight >= MAX_IN_FLIGHT) {
+    // No queued event or retry: a saturated receiver just misses this report.
+    if (settings[kind]) {
+      stream.latest += 1;
+      stream.result = 'not_checked';
+    }
+    return;
+  }
+  inFlight += 1;
+  let signal;
+  let latest;
   try {
     await ready;
-    if (jobs.get(tabId) !== job) return;
-    const current = session;
-    if (!current) {
-      void setAction(tabId, 'disabled');
+    if (!settings[kind] || !settings.token) return;
+    const token = settings.token;
+    signal = stream.controller.signal;
+    latest = ++stream.latest;
+    const value = await getValue();
+    if (signal.aborted) return;
+    if (!value) {
+      if (latest === stream.latest) stream.result = 'not_checked';
       return;
     }
-    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
-      void setAction(tabId, 'skipped');
-      return;
-    }
-    const tab = await chrome.tabs.get(tabId);
-    if (jobs.get(tabId) !== job || session !== current) return;
-    if (tab.incognito) return;
-    void setAction(tabId, 'checking');
-    const result = await current.scanner.check(url);
-    if (jobs.get(tabId) === job && session === current) void setAction(tabId, result.state, result);
+    const event = kind === 'visit' ? { kind, url: value } : { kind, path: value };
+    const result = await sendReport(event, token, signal);
+    if (signal.aborted) return;
+    if (result === 'revoked') { revoke(token); return; }
+    connection = result === 'offline' ? 'offline' : 'reachable';
+    if (latest === stream.latest) stream.result = result;
   } catch {
-    if (jobs.get(tabId) === job) void setAction(tabId, 'unavailable');
+    if (signal && !signal.aborted && latest === stream.latest) stream.result = 'not_checked';
   } finally {
-    if (jobs.get(tabId) === job) jobs.delete(tabId);
+    inFlight -= 1;
   }
 }
 
 chrome.webNavigation.onCommitted.addListener((details) => {
-  if (!isMain(details)) return;
-  const job = {};
-  jobs.set(details.tabId, job);
-  void checkNavigation(details, job);
+  if (details.frameId !== 0 || !Number.isInteger(details.tabId) || details.tabId < 0
+      || (details.documentLifecycle && details.documentLifecycle !== 'active')) return;
+  // Manifest forbids incognito access; this extra check covers the tab explicitly.
+  void report('visit', async () => {
+    const tab = await chrome.tabs.get(details.tabId);
+    return tab.incognito ? null : reportableUrl(details.url);
+  });
+}, FILTER);
+
+function onDownloadChanged(delta) {
+  if (Number.isSafeInteger(delta.id) && delta.id >= 0 && delta.state?.current === 'complete') {
+    void report('download', () => completedDownloadPath(delta.id));
+  }
+}
+
+function bindDownloads() {
+  const event = chrome.downloads?.onChanged;
+  if (event && event !== downloadListener) {
+    downloadListener?.removeListener(onDownloadChanged);
+    event.addListener(onDownloadChanged);
+    downloadListener = event;
+  }
+}
+
+bindDownloads();
+chrome.permissions.onAdded.addListener(bindDownloads);
+chrome.permissions.onRemoved.addListener(({ permissions }) => {
+  if (!permissions?.includes('downloads')) return;
+  permissionRevision += 1;
+  if (settings.download) apply({ ...settings, download: false });
+  void serialize(async () => {
+    await ready;
+    if (settings.token) await chrome.storage.local.set({ [KEY]: { ...settings, download: false } });
+  }).catch(() => {});
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => { jobs.delete(tabId); });
-if (chrome.tabs.onReplaced) {
-  chrome.tabs.onReplaced.addListener((_added, removed) => { jobs.delete(removed); });
-}
-
-async function saveSettings(message) {
+async function change(message) {
   await ready;
-  let apiKey = settings.apiKey;
-  if (message.removeKey === true) apiKey = '';
-  else if (message.apiKey !== undefined) {
-    if (!validKey(message.apiKey)) return { ok: false, error: 'invalid_key' };
-    apiKey = message.apiKey;
+  switch (message.type) {
+    case 'pair': {
+      const code = typeof message.code === 'string' ? message.code.trim() : '';
+      if (!/^[\x21-\x7e]{1,128}$/.test(code)) return { ok: false, error: 'invalid_code' };
+      if (settings.token) return { ok: false, error: 'already_paired' };
+      const outcome = await pairWithDesktop(code);
+      if (!outcome.ok) return outcome;
+      // Pairing never enables any event reporting.
+      await save({ ...OFF, token: outcome.token });
+      connection = 'reachable';
+      return status();
+    }
+    case 'set_reporting': {
+      if (!settings.token) return { ok: false, error: 'unpaired' };
+      const download = message.download === true;
+      const revision = permissionRevision;
+      if (download && (!await chrome.permissions.contains(DOWNLOAD_PERMISSION) || revision !== permissionRevision)) {
+        return { ok: false, error: 'permission' };
+      }
+      // Stop opted-out streams immediately; an unsuccessful write must not resume them in this worker.
+      const visit = message.visit === true;
+      const token = settings.token;
+      apply({ token, visit: settings.visit && visit, download: settings.download && download });
+      await chrome.storage.local.set({ [KEY]: { token, visit, download } });
+      if (settings.token !== token) return { ok: false, error: 'unpaired' };
+      if (download && revision !== permissionRevision) {
+        apply({ token, visit, download: false });
+        return { ok: false, error: 'permission' };
+      }
+      apply({ token, visit, download });
+      return status();
+    }
+    case 'disconnect':
+      apply(OFF);
+      connection = 'unpaired';
+      await chrome.storage.local.remove(KEY);
+      return status();
+    default:
+      return { ok: false };
   }
-  if (message.enabled === true && !apiKey) return { ok: false, error: 'missing_key' };
-  const next = { enabled: message.enabled === true, apiKey };
-  if (next.enabled !== settings.enabled || next.apiKey !== settings.apiKey) {
-    // Persist the user's choice first; if it fails, leave the old state intact.
-    await chrome.storage.local.set({ [STORAGE_KEY]: next });
-    install(next);
-    jobs.clear();
-    const tabs = await chrome.tabs.query({}).catch(() => []);
-    await Promise.all(tabs.filter((tab) => !tab.incognito && Number.isInteger(tab.id) && !jobs.has(tab.id))
-      .map((tab) => setAction(tab.id, next.enabled ? 'waiting' : 'disabled')));
-  }
-  return { ok: true, enabled: settings.enabled, hasKey: Boolean(settings.apiKey) };
-}
-
-async function testConnection() {
-  await ready;
-  if (!settings.apiKey) return { ok: false, message: '请先保存 API Key，再测试连接。' };
-  if (connectionTest && !connectionTest.abort.signal.aborted) return connectionTest.result;
-  const abort = new AbortController();
-  const scanner = new SafeBrowsing(settings.apiKey, {
-    fetch: (url, options) => {
-      const signal = AbortSignal.any([abort.signal, options.signal]);
-      return fetch(url, { ...options, signal });
-    },
-  });
-  const result = scanner.testConnection().then((outcome) => {
-    if (abort.signal.aborted) return { ok: false, message: '设置已更改，请重新测试。' };
-    return outcome.ok ? { ok: true, message: '连接成功 · HTTP 200' }
-      : { ok: false, message: explainFailure(outcome) };
-  }).finally(() => {
-    if (connectionTest?.abort === abort) connectionTest = null;
-  });
-  connectionTest = { abort, result };
-  return result;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== URL_FOR_POPUP) return false;
-  if (typeof message?.type === 'string' && message.type.startsWith('downloads_')) {
-    void handleDownloadMessage(message).then(reply, () => reply({ ok: false }));
+  if (sender.id !== chrome.runtime.id || sender.incognito || sender.tab?.incognito) return false;
+  const fromOptions = sender.url === OPTIONS;
+  if (!fromOptions && sender.url !== POPUP) return false;
+  if (message?.type === 'status') {
+    void ready.then(() => reply(status()));
     return true;
   }
-  if (message?.type === 'get_settings') {
-    void ready.then(() => reply({ ok: true, enabled: settings.enabled, hasKey: Boolean(settings.apiKey) }));
-    return true;
-  }
-  if (message?.type === 'test_connection') {
-    void testConnection().then(reply, () => reply({ ok: false, message: '未能完成连接测试。' }));
-    return true;
-  }
-  if (message?.type !== 'set_settings') return false;
-  const result = writes.then(() => saveSettings(message));
-  writes = result.catch(() => {});
-  void result.then(reply, () => reply({ ok: false, error: 'storage' }));
+  if (!fromOptions || !['pair', 'set_reporting', 'disconnect'].includes(message?.type)) return false;
+  void serialize(() => change(message)).then(reply, () => reply({ ok: false, error: 'storage' }));
   return true;
 });

@@ -117,6 +117,12 @@ class _WorkerConnection:
 def _event(data):
     if not isinstance(data, dict):
         return None
+    if data == {'kind': 'web_test', 'domain': 'example.com'}:
+        return data
+    if (data.keys() == {'kind', 'domain'} and data.get('kind') == 'web_threat'
+            and isinstance(data['domain'], str) and 0 < len(data['domain']) <= 253
+            and re.fullmatch(r'[a-zA-Z0-9.-]+', data['domain'])):
+        return data
     if data.keys() == {'kind', 'state'} and data.get('kind') == 'state':
         state = data['state']
         if isinstance(state, str):
@@ -134,8 +140,8 @@ def _event(data):
     return None
 
 
-def _serve_display(pipe, child, child_pid, token, stop_handle, stop, worker):
-    scan_thread = None
+def _serve_display(pipe, child, child_pid, token, stop_handle, stop, worker, browser_loopback=False):
+    scan_thread = relay = None
     try:
         ipc._connect(pipe, stop_handle)
         _peer(pipe, child, child_pid, server=False)
@@ -144,12 +150,20 @@ def _serve_display(pipe, child, child_pid, token, stop_handle, stop, worker):
             return
         ipc._write(pipe, _json({'hello': token}), limit, stop_handle)
         from .download_inbox_session import run_worker
-        scan_thread = threading.Thread(target=run_worker, args=(worker, stop), name='VirusWise scan receiver', daemon=True)
+        if browser_loopback:
+            from .browser_relay import BrowserRelay
+            relay = BrowserRelay(worker, stop)
+        scan_thread = threading.Thread(target=run_worker, args=(worker, stop), kwargs={'loopback': relay},
+                                       name='VirusWise scan receiver', daemon=True)
         scan_thread.start()
         while not stop.is_set():
             limit = time.monotonic() + 4
             request = _decode(ipc._read(pipe, _LIMIT, limit, stop_handle))
-            if isinstance(request, dict) and request.get('kind') == 'binding':
+            if browser_loopback and request in ({'kind': 'pair'}, {'kind': 'revoke'}):
+                status = relay.manage(request['kind'])
+                ipc._write(pipe, _json({'binding': status}), time.monotonic() + 3, stop_handle)
+                continue
+            if not browser_loopback and isinstance(request, dict) and request.get('kind') == 'binding':
                 if (request.keys() != {'kind', 'action', 'browser'} or
                         not _valid_binding(request['action'], request['browser'])):
                     return
@@ -171,11 +185,13 @@ def _serve_display(pipe, child, child_pid, token, stop_handle, stop, worker):
         pass
     finally:
         stop.set()
+        if relay is not None:
+            relay.close()
         if scan_thread is not None and scan_thread.ident is not None:
             scan_thread.join(timeout=2.0)
 
 
-def launch(executable, args, directory):
+def launch(executable, args, directory, *, browser_loopback=False):
     """Run before UAC. The launcher owns both the receiver and the GUI handle."""
     ipc._windows()
     from win32com.shell import shell, shellcon
@@ -200,7 +216,8 @@ def launch(executable, args, directory):
                 stop = threading.Event()
                 worker = _WorkerConnection(stop)
                 thread = threading.Thread(target=_serve_display,
-                    args=(pipe, child, child_pid, token, stop_handle, stop, worker), daemon=True)
+                    args=(pipe, child, child_pid, token, stop_handle, stop, worker, browser_loopback),
+                    daemon=True)
                 thread.start()
                 try:
                     ipc.win32event.WaitForSingleObject(child, ipc.win32event.INFINITE)
@@ -225,12 +242,17 @@ def _pid(handle):
 
 class LocalSession:
     """Same display-only API for a GUI that stays at ordinary privilege."""
-    def __init__(self):
+    def __init__(self, *, browser_loopback=False):
         from .download_inbox_session import run_worker
         self._stop = threading.Event()
         self._worker = _WorkerConnection(self._stop)
+        self._relay = None
+        self.browser_loopback = browser_loopback
+        if browser_loopback:
+            from .browser_relay import BrowserRelay
+            self._relay = BrowserRelay(self._worker, self._stop)
         self._thread = threading.Thread(target=run_worker, args=(self._worker, self._stop),
-                                        name='VirusWise ordinary download receiver', daemon=True)
+                                        kwargs={'loopback': self._relay}, name='VirusWise ordinary download receiver', daemon=True)
         self._thread.start()
 
     def read_events(self):
@@ -257,21 +279,26 @@ class LocalSession:
     async def manage_binding(self, action, browser):
         if self._stop.is_set() or not self._thread.is_alive():
             return 'unavailable'
+        if self.browser_loopback:
+            return await asyncio.to_thread(self._relay.manage, action)
         return await asyncio.to_thread(_binding_result, action, browser)
 
     def close(self):
         self._stop.set()
+        if self._relay is not None:
+            self._relay.close()
         self._thread.join(timeout=2)
 
 
 class Session:
     """Nonblocking display API. The worker cannot request file operations."""
-    def __init__(self, pid, token):
+    def __init__(self, pid, token, *, browser_loopback=False):
         if not 0 < pid < 2**32 or not _ID.fullmatch(token):
             raise ValueError('Invalid inbox session')
         self._stop = threading.Event()
         self._events, self._commands = queue.Queue(64), queue.Queue(16)
         self._bindings = queue.Queue(1)
+        self.browser_loopback = browser_loopback
         self._thread = threading.Thread(target=self._run, args=(pid, token), daemon=True)
         self._thread.start()
 
@@ -294,13 +321,14 @@ class Session:
             return False
 
     async def manage_binding(self, action, browser):
-        if not _valid_binding(action, browser):
+        if (action not in ('pair', 'revoke') if self.browser_loopback else not _valid_binding(action, browser)):
             return 'unsupported'
         if self._stop.is_set() or not self._thread.is_alive():
             return 'unavailable'
         response = queue.Queue(1)
         try:
-            self._bindings.put_nowait(({'kind': 'binding', 'action': action, 'browser': browser}, response))
+            command = {'kind': action} if self.browser_loopback else {'kind': 'binding', 'action': action, 'browser': browser}
+            self._bindings.put_nowait((command, response))
         except queue.Full:
             return 'unavailable'
 
@@ -342,7 +370,7 @@ class Session:
                                 reply = _decode(ipc._read(pipe, _LIMIT, deadline))
                                 if isinstance(reply, dict) and reply.keys() == {'binding'}:
                                     code = reply['binding']
-                                    if isinstance(code, str) and code in _BIND_CODES:
+                                    if isinstance(code, str) and (code in _BIND_CODES or (self.browser_loopback and re.fullmatch(r'[0-9]{8}|revoked', code))):
                                         status = code
                             finally:
                                 response.put_nowait(status)

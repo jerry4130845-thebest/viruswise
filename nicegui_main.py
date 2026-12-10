@@ -57,7 +57,7 @@ def _launch_desktop():
         session = None
         if len(args) == 4 and args[:2] == [_UAC_RELAUNCH, '--inbox-ui']:
             try:
-                session = Session(int(args[2]), args[3])
+                session = Session(int(args[2]), args[3], browser_loopback=True)
             except ValueError:
                 pass
         _run_desktop(restricted_reason=None, inbox_session=session)
@@ -71,7 +71,8 @@ def _launch_desktop():
             entry = Path(__file__).resolve()
             try:
                 return launch(str(Path(sys.executable).resolve()),
-                              ['-E', '-s', str(entry), _UAC_RELAUNCH], str(entry.parent))
+                              ['-E', '-s', str(entry), _UAC_RELAUNCH], str(entry.parent),
+                              browser_loopback=True)
             except ImportError:
                 # Keep the manual-scan startup available without the inbox dependencies.
                 _request_elevation()
@@ -82,7 +83,7 @@ def _launch_desktop():
                 reason = '你没有授予管理员权限。'
             else:
                 reason = '无法请求管理员权限。' if not error else f'无法请求管理员权限（Windows 错误 {error}）。'
-    _run_desktop(restricted_reason=reason, inbox_session=LocalSession())
+    _run_desktop(restricted_reason=reason, inbox_session=LocalSession(browser_loopback=True))
     return 0
 
 
@@ -147,7 +148,9 @@ def _run_desktop(*, restricted_reason, inbox_session=None):
     desktop = Desktop(restricted_reason=restricted_reason, inbox_session=inbox_session)
     ui.page('/')(desktop.render)
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
-    app.native.start_args.update(gui='edgechromium', private_mode=True, debug=False)
+    from ui.nicegui_tray import install_tray
+
+    app.native.start_args.update(gui='edgechromium', private_mode=True, debug=False, func=install_tray)
 
     async def navigate_when_bound():
         from nicegui.server import Server

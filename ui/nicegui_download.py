@@ -88,9 +88,12 @@ def _extension_operation(action, browser):
 class DownloadPage:
     """Own the given Session until shutdown; report the latest new hit per poll."""
 
-    def __init__(self, *, session, on_threat, unavailable_reason=None):
+    def __init__(self, *, session, on_threat, on_web_threat=None, on_web_test=None, unavailable_reason=None):
         self._session = session
         self._on_threat = on_threat
+        self._on_web_threat = on_web_threat
+        self._on_web_test = on_web_test
+        self._loopback = session is None or getattr(session, 'browser_loopback', False) is True
         self._unavailable_reason = unavailable_reason
         self._state = 'connecting' if session is not None else 'unavailable'
         self._rows = OrderedDict()
@@ -110,7 +113,10 @@ class DownloadPage:
                     self._state_icon = ui.icon('info', size='22px')
                     self._state_label = ui.label().classes('font-medium')
                 self._state_note = ui.label().classes('vw-muted break-words')
-            self._render_extension()
+            if self._loopback:
+                self._render_pairing()
+            else:
+                self._render_extension()
             with ui.card().classes('vw-card w-full min-w-0 gap-2'):
                 ui.label(f'最近任务（最多 {_ROW_LIMIT} 条）').classes('text-lg font-bold')
                 self._archive_note = ui.label().classes('vw-muted text-sm')
@@ -160,6 +166,13 @@ class DownloadPage:
                         self._pending.clear()
                     self._render_state()
                     changed = True
+            elif event == {'kind': 'web_test', 'domain': 'example.com'}:
+                if self._on_web_test is not None:
+                    self._on_web_test('example.com')
+            elif event.get('kind') == 'web_threat' and self._on_web_threat is not None:
+                domain = event.get('domain')
+                if isinstance(domain, str) and domain:
+                    self._on_web_threat(domain)
             elif event.get('kind') == 'row':
                 updated, threat = self._apply_row(event)
                 changed |= updated
@@ -235,6 +248,38 @@ class DownloadPage:
                 self._archive_note.set_text('未能提交确认，请稍后重试。')
         finally:
             self._archive_offer = None
+
+    def _render_pairing(self):
+        with ui.card().classes('vw-card w-full gap-2'):
+            ui.label('浏览器扩展').classes('text-lg font-bold')
+            ui.link('下载扩展 ZIP', extension.RELEASE_URL, new_tab=True)
+            ui.label('在新版扩展中输入这里生成的配对码。旧版 ZIP 不支持此配对方式。').classes('vw-muted text-sm')
+            with ui.row().classes('items-center gap-2'):
+                ui.button('生成配对码', on_click=self._request_pairing).set_enabled(self._session is not None)
+                ui.button('撤销配对', on_click=self._revoke_pairing).set_enabled(self._session is not None)
+            self._pair_status = ui.label().classes('vw-muted text-sm')
+
+    async def _request_pairing(self):
+        await self._pair_operation('pair')
+
+    async def _revoke_pairing(self):
+        await self._pair_operation('revoke')
+
+    async def _pair_operation(self, action):
+        if self._session is None or self._closing or self._extension_busy:
+            return
+        self._extension_busy = True
+        try:
+            result = await self._binding_operation(self._binding_manager(), action, '')
+            if not self._closing:
+                if len(result) == 8 and result.isascii() and result.isdigit():
+                    self._pair_status.set_text(f'配对码：{result}（5 分钟内有效，仅能使用一次）')
+                elif result == 'revoked':
+                    self._pair_status.set_text('配对已撤销。')
+                else:
+                    self._pair_status.set_text('本机接收端不可用。请从普通权限终端启动。')
+        finally:
+            self._extension_busy = False
 
     def _render_extension(self):
         with ui.card().classes('vw-card w-full gap-2'):

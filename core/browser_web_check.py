@@ -1,656 +1,453 @@
-// Safe Browsing v5 hash-prefix client for a Manifest V3 service worker.
-// https://developers.google.com/safe-browsing/reference/URLs.and.Hashing
-// https://developers.google.com/safe-browsing/reference/rest/v5/hashes/search
-const ENDPOINT = "https://safebrowsing.googleapis.com/v5/hashes:search";
-const MAX_URL_LENGTH = 8192;
-const MAX_CACHE_PREFIXES = 1024;
-const MAX_CACHED_HASHES = 4096;
-const MAX_RESPONSE_BYTES = 256 * 1024;
-const MAX_RESPONSE_HASHES = 1024;
-const MAX_INFLIGHT_REQUESTS = 4;
-const MAX_ATTEMPTS_PER_WINDOW = 8;
-const WINDOW_MS = 10_000;
-const TIMEOUT_MS = 2500;
-// Public four-byte fixture; this probe does not read or hash a real tab.
-const TEST_PREFIX = "AAAAAA==";
-const KNOWN_GOOGLE_REASONS = new Set([
-  "API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED",
-  "API_KEY_IP_ADDRESS_BLOCKED", "SERVICE_DISABLED", "CONSUMER_INVALID", "QUOTA_EXCEEDED",
-]);
-const RETRY_DELAY_MS = 200;
-const THREAT_TYPES = new Set([
-  "MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION",
-]);
-const PRIVATE_ROOTS = new Set([
-  "alt", "arpa", "corp", "example", "home", "internal", "intranet", "invalid", "lan",
-  "local", "localdomain", "localhost", "onion", "private", "test",
-]);
-const LOCAL_DNS_SUFFIXES = ["localtest.me", "localhost.direct", "lvh.me", "nip.io", "sslip.io"];
-const CREDENTIAL_PARAM = /(?:^|[?&#;/\s{,])['"]?([a-z][a-z\d._+[\]-]{0,63})['"]?\s*(?:=|:)/gi;
-const CREDENTIAL_NAME = /^(?:xamz.*|xgoog.*|awssignature.*|access(?:key|token|code)|auth(?:entication|orization|code|key|token)?|bearer|captcha|clientsecret|code|assertion|credential[s]?|csrf(?:token)?|email|fbclid|gclid|idtoken|jwt|key|login(?:code|hint|token)|nonce|oauth(?:.*)|otp|pass(?:code|word)?|pin|pwd|refresh(?:token)?|reset(?:code|token)|saml(?:request|response)|secret|session(?:id|key|token)?|sid|sig(?:nature)?|sso(?:token)?|state|ticket|token|user(?:id|name)?|verification(?:code|token)|apikey|xapikey)$/i;
-const CREDENTIAL_PATH = /(?:^|\/)(?:verify|activate|invitation|invite|magic[-_]?link|reset[-_]?password|password[-_]?reset|access[-_]?token|token|oauth\/callback|session|credentials)[/:;=]+[^/?#;&\s]+/i;
-const EMBEDDED_USERINFO = /(?:https?:)?\/\/[^\s/?#]+@/i;
-const EMAIL_ADDRESS = /[\w.+%-]+@[\w.-]+\.[a-z]{2,}/i;
-const OPAQUE_VALUE = /(?:^|[^\w-])(?:[0-9a-fA-F]{32,}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|(?=[\w-]*[A-Z])(?=[\w-]*[a-z])(?=[\w-]*\d)[\w-]{32,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)(?![\w-])/;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-let suffixRules;
+"""Privacy-preserving Safe Browsing v5 URL checks for the desktop.
 
-function base64(bytes) {
-  return btoa(String.fromCharCode(...bytes));
-}
+Only the four-byte hash prefixes are sent to Google, with the caller's API key.
+The destination is never visited or resolved, and no URL history is kept.
+Canonicalization and privacy filtering follow browser_extension/safe_browsing.mjs.
+"""
 
-// Decode at the byte level (including invalid UTF-8 in paths). Reducing each
-// complete %HH on a stack is linear even for deeply nested %2525... encoding.
-function unescapeBytes(text) {
-  const bytes = [];
-  for (const byte of encoder.encode(text)) {
-    bytes.push(byte);
-    while (bytes.length >= 3 && bytes.at(-3) === 37) {
-      const high = hexDigit(bytes.at(-2));
-      const low = hexDigit(bytes.at(-1));
-      if (high < 0 || low < 0) break;
-      bytes.splice(-3, 3, high * 16 + low);
-    }
-  }
-  return String.fromCharCode(...bytes);
-}
+from __future__ import annotations
 
-function hexDigit(byte) {
-  if (byte >= 48 && byte <= 57) return byte - 48;
-  byte |= 32;
-  return byte >= 97 && byte <= 102 ? byte - 87 : -1;
-}
+import base64
+import hashlib
+import http.client
+import ipaddress
+import json
+import re
+import threading
+import time
+import unicodedata
+from urllib.parse import urlencode
 
-function textFromBytes(binary, utf8 = decoder) {
-  return utf8.decode(Uint8Array.from(binary, char => char.charCodeAt(0)));
-}
+__all__ = ["check_site"]
 
-function escapeBytes(bytes) {
-  return bytes.replace(/[\x00-\x20\x7f-\xff#%]/g, char =>
-    "%" + char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
-}
+_API_HOST = "safebrowsing.googleapis.com"
+_API_PATH = "/v5/hashes:search"
+_TIMEOUT = 2.5
+_REQUEST_SLOTS = threading.BoundedSemaphore(4)
+_MAX_URL_LENGTH = 8192
+_MAX_RESPONSE_BYTES = 256 * 1024
+_MAX_RESPONSE_HASHES = 1024
+_MAX_DURATION = 315_576_000_000
+_THREATS = ("MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION")
+_PRIVATE_ROOTS = frozenset((
+    "alt", "arpa", "corp", "example", "home", "internal", "intranet", "invalid", "lan",
+    "local", "localdomain", "localhost", "onion", "private", "test",
+))
+_LOCAL_DNS_SUFFIXES = ("localtest.me", "localhost.direct", "lvh.me", "nip.io", "sslip.io")
+_PUBLIC_V6 = ipaddress.IPv6Network("2000::/3")
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+_SPECIAL_V6 = tuple(map(ipaddress.IPv6Network, ("2002::/16", "2001::/23", "2001:db8::/32", "3fff::/20")))
+_SPECIAL_V4 = tuple(map(ipaddress.IPv4Network, ("192.0.0.0/24", "192.88.99.0/24")))
+_URL = re.compile(r"https?://([^/?#\\]*)([\s\S]*)", re.I | re.ASCII)
+_AUTHORITY = re.compile(r"(\[[0-9a-f:.]+\]|[^:[\]]+)(?::([0-9]*))?", re.I | re.ASCII)
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_C0_SPACE = "".join(map(chr, range(33)))
+_LINE_BREAKS = str.maketrans("", "", "\t\n\r")
+_DOTS = str.maketrans("\u3002\uff0e\uff61", "...")
+_HEX_DIGITS = {char: value for value, char in enumerate(b"0123456789abcdef")}
+_HEX_DIGITS.update({char: value for value, char in enumerate(b"0123456789ABCDEF")})
+_ESCAPE = tuple(f"%{i:02X}" if i <= 32 or i >= 127 or i in (35, 37) else chr(i) for i in range(256))
 
-function looksSensitive(text) {
-  const normalized = text.normalize("NFKC").replace(/[\x00-\x1f\x7f\u200b-\u200f\u2060\ufeff]/g, "")
-    .replace(/&amp;|&#0*38;|&#x0*26;/gi, "&").replace(/\\/g, "/");
-  if (CREDENTIAL_PATH.test(normalized) || EMBEDDED_USERINFO.test(normalized) ||
-      EMAIL_ADDRESS.test(normalized) || OPAQUE_VALUE.test(normalized)) return true;
-  for (const [, field] of normalized.matchAll(CREDENTIAL_PARAM)) {
-    if (CREDENTIAL_NAME.test(field.replace(/[^a-z\d]/gi, "")) ||
-        /(?:token|secret|password|passwd|signature|credential)(?:\]|$)/i.test(field)) return true;
-  }
-  return false;
-}
+_CREDENTIAL_PARAM = re.compile(r'''(?:^|[?&#;/\s{,])['"]?([a-z][a-z\d._+\[\]-]{0,63})['"]?\s*(?:=|:)''', re.I | re.ASCII)
+_CREDENTIAL_NAME = re.compile(
+    r"xamz.*|xgoog.*|awssignature.*|access(?:key|token|code)|auth(?:entication|orization|code|key|token)?|"
+    r"bearer|captcha|clientsecret|code|assertion|credentials?|csrf(?:token)?|email|fbclid|gclid|idtoken|jwt|key|"
+    r"login(?:code|hint|token)|nonce|oauth.*|otp|pass(?:code|word)?|pin|pwd|refresh(?:token)?|reset(?:code|token)|"
+    r"saml(?:request|response)|secret|session(?:id|key|token)?|sid|sig(?:nature)?|sso(?:token)?|state|ticket|"
+    r"token|user(?:id|name)?|verification(?:code|token)|apikey|xapikey", re.I | re.ASCII,
+)
+_CREDENTIAL_TAIL = re.compile(r"(?:token|secret|password|passwd|signature|credential)(?:\]|$)", re.I | re.ASCII)
+_CREDENTIAL_PATH = re.compile(
+    r"(?:^|/)(?:verify|activate|invitation|invite|magic[-_]?link|reset[-_]?password|password[-_]?reset|"
+    r"access[-_]?token|token|oauth/callback|session|credentials)[/:;=]+[^/?#;&\s]+", re.I | re.ASCII,
+)
+_EMBEDDED_USERINFO = re.compile(r"(?:https?:)?//[^\s/?#]+@", re.I | re.ASCII)
+_EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}", re.I | re.ASCII)
+_OPAQUE_VALUE = re.compile(
+    r"(?:^|[^\w-])(?:[0-9a-fA-F]{32,}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|"
+    r"(?=[\w-]*[A-Z])(?=[\w-]*[a-z])(?=[\w-]*\d)[\w-]{32,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)(?![\w-])", re.ASCII,
+)
 
-function publicIPv4(address) {
-  const [a, b, c] = address.split(".").map(Number);
-  return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b < 32) ||
-    (a === 192 && ((b === 0 && (c === 0 || c === 2)) || b === 168 || (b === 88 && c === 99))) ||
-    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-    (a === 203 && b === 0 && c === 113));
-}
 
-function ipv6Words(host) {
-  const [head, tail] = host.slice(1, -1).split("::");
-  const first = head ? head.split(":") : [];
-  const last = tail ? tail.split(":") : [];
-  if (tail !== undefined) first.push(...Array(8 - first.length - last.length).fill("0"));
-  return first.concat(last).map(word => Number.parseInt(word, 16));
-}
+def _unescape(data: bytes) -> bytes:
+    """Repeatedly decode %HH at the byte level, in linear time."""
+    out = bytearray()
+    for byte in data:
+        out.append(byte)
+        while len(out) >= 3 and out[-3] == 37:
+            high = _HEX_DIGITS.get(out[-2])
+            low = _HEX_DIGITS.get(out[-1])
+            if high is None or low is None:
+                break
+            del out[-3:]
+            out.append(high * 16 + low)
+    return bytes(out)
 
-function classifyHost(host) {
-  if (host.startsWith("[")) {
-    const [a, b, c, d, e, f, g, h] = ipv6Words(host);
-    if ((a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) ||
-        (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0)) {
-      host = [g >> 8, g & 255, h >> 8, h & 255].join(".");
-    } else {
-      // Only global unicast, excluding special/protocol/documentation space.
-      const pub = (a & 0xe000) === 0x2000 && a !== 0x2002 &&
-        !(a === 0x2001 && (b < 0x0200 || b === 0x0db8)) &&
-        !(a === 0x3fff && b < 0x1000);
-      return pub ? { host } : null;
-    }
-  }
-  if (/^\d+(?:\.\d+){3}$/.test(host)) return publicIPv4(host) ? { host } : null;
-  const labels = host.split(".");
-  if (host.length > 253 || labels.length < 2 || labels.includes("localhost") ||
-      labels.some(label => !/^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/.test(label))) return null;
-  if (!suffixRules) {
-    const rules = PSL_ICANN.trim().split(/\s+/);
-    const roots = rules.map(rule => rule.split(".").at(-1).replace(/^!/, ""));
-    suffixRules = { rules: new Set(rules), roots: new Set(roots) };
-  }
-  const root = labels.at(-1);
-  if (PRIVATE_ROOTS.has(root) || !suffixRules.roots.has(root) ||
-      LOCAL_DNS_SUFFIXES.some(suffix => host === suffix || host.endsWith("." + suffix))) return null;
-  return { host, labels };
-}
 
-function canonicalize(value) {
-  if (typeof value !== "string" || value.length > MAX_URL_LENGTH) return "invalid_url";
-  const raw = value.replace(/[\t\n\r]/g, "").replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "");
-  if (!/^https?:\/\//i.test(raw)) return "unsupported_url";
-  const [, authority, rest] = /^https?:\/\/([^/?#\\]*)([\s\S]*)$/i.exec(raw);
-  if (!authority || rest.startsWith("\\")) return "invalid_url";
-  const rawAuthority = unescapeBytes(authority);
-  if (authority.includes("@") || rawAuthority.includes("@")) return "sensitive_url";
-  const authorityParts = /^(\[[\da-f:.]+\]|[^:[\]]+)(:\d*)?$/i.exec(authority);
-  if (!authorityParts) return "invalid_url";
-  let host;
-  let parsed;
-  try {
-    host = textFromBytes(unescapeBytes(authorityParts[1]), strictUtf8)
-      .replace(/[\u3002\uff0e\uff61]/g, ".").replace(/^\.+|\.+$/g, "").replace(/\.{2,}/g, ".");
-    if (!host || /[\x00-\x20\x7f/?#\\%@]/.test(host) ||
-        (host.includes(":") && !authorityParts[1].startsWith("["))) return "invalid_url";
-    // Let the browser normalize IDNs, IPv6, IPv4 alternative syntax, and the
-    // initial path. Use the unmodified tail for privacy checks first.
-    if (looksSensitive(rest) || looksSensitive(textFromBytes(unescapeBytes(rest)))) return "sensitive_url";
-    parsed = new URL("http://" + host + (authorityParts[2] || "") + rest);
-    if (parsed.username || parsed.password) return "sensitive_url";
-  } catch {
-    return "invalid_url";
-  }
-  const classified = classifyHost(parsed.hostname);
-  if (!classified) return "non_public_host";
-  if (classified.labels && OPAQUE_VALUE.test(classified.host)) return "sensitive_url";
-  const tail = unescapeBytes(parsed.pathname + parsed.search);
-  const queryStart = tail.indexOf("?");
-  const query = queryStart < 0 ? "" : tail.slice(queryStart + 1);
-  const rawPath = (queryStart < 0 ? tail : tail.slice(0, queryStart)).replace(/\\/g, "/");
-  const components = [];
-  for (const part of rawPath.split("/")) {
-    if (part === "..") components.pop();
-    else if (part !== "." && part !== "") components.push(part);
-  }
-  const slash = components.length > 0 && /(?:\/|\/\.{1,2})$/.test(rawPath) ? "/" : "";
-  const path = "/" + components.join("/") + slash;
-  if (looksSensitive(textFromBytes(path + (query ? "?" + query : "")))) return "sensitive_url";
-  return { ...classified, path: escapeBytes(path), query: escapeBytes(query) };
-}
+def _sensitive(text: str) -> bool:
+    text = unicodedata.normalize("NFKC", text).replace("\\", "/")
+    text = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u2060\ufeff]", "", text)
+    text = re.sub(r"&amp;|&#0*38;|&#x0*26;", "&", text, flags=re.I)
+    if any(rule.search(text) for rule in (_CREDENTIAL_PATH, _EMBEDDED_USERINFO, _EMAIL, _OPAQUE_VALUE)):
+        return True
+    return any(
+        _CREDENTIAL_NAME.fullmatch(re.sub(r"[^a-zA-Z0-9]", "", field)) or _CREDENTIAL_TAIL.search(field)
+        for field in _CREDENTIAL_PARAM.findall(text)
+    )
 
-function expressions({ host, labels, path, query }) {
-  const hosts = [host];
-  if (labels) {
-    let suffixLength = 1;
-    for (let start = 0; start < labels.length; start++) {
-      const suffix = labels.slice(start).join(".");
-      const length = labels.length - start;
-      if (suffixRules.rules.has("!" + suffix)) {
-        suffixLength = length - 1;
-        break;
-      }
-      if (suffixRules.rules.has(suffix)) suffixLength = Math.max(suffixLength, length);
-      if (start > 0 && suffixRules.rules.has("*." + suffix)) suffixLength = Math.max(suffixLength, length + 1);
-    }
-    for (let length = Math.min(suffixLength + 4, labels.length - 1); length > suffixLength; length--) {
-      hosts.push(labels.slice(-length).join("."));
-    }
-  }
-  const paths = new Set(query ? [path + "?" + query, path] : [path]);
-  let slash = 0;
-  for (let i = 0; i < 4 && slash >= 0; i++) {
-    paths.add(path.slice(0, slash + 1));
-    slash = path.indexOf("/", slash + 1);
-  }
-  return hosts.flatMap(name => Array.from(paths, part => name + part));
-}
 
-export function urlExpressions(url) {
-  const canonical = canonicalize(url);
-  return typeof canonical === "string" ? [] : expressions(canonical);
-}
+def _ipv4_number(label: str) -> int:
+    if label.startswith("0x") and re.fullmatch(r"0x[0-9a-f]*", label):
+        return int(label[2:] or "0", 16)
+    if label.startswith("0") and re.fullmatch(r"[0-7]+", label):
+        return int(label, 8)
+    if re.fullmatch(r"[1-9][0-9]*", label):
+        return int(label)
+    raise ValueError("invalid IPv4 component")
 
-function durationMs(value) {
-  if (typeof value !== "string" || !/^\d{1,12}(?:\.\d{1,9})?s$/.test(value)) return null;
-  const seconds = Number(value.slice(0, -1));
-  // protobuf Duration has a maximum magnitude of 10,000 years.
-  return seconds <= 315_576_000_000 ? seconds * 1000 : null;
-}
 
-function retryAfterMs(value, now) {
-  if (!value) return 0;
-  const text = value.trim();
-  if (/^\d+$/.test(text)) return Math.min(Number(text) * 1000, Number.MAX_SAFE_INTEGER - now);
-  const date = Date.parse(text);
-  return Number.isFinite(date) ? Math.max(0, date - now) : 0;
-}
+def _public_ipv4(ip: ipaddress.IPv4Address) -> str | None:
+    if ip.is_global and not (ip.is_multicast or ip.is_reserved or any(ip in net for net in _SPECIAL_V4)):
+        return str(ip)
+    return None
 
-function parseHashes(data, prefixes) {
-  if (!data || typeof data !== "object" || Array.isArray(data) || "error" in data) return null;
-  const ttl = durationMs(data.cacheDuration);
-  const hashes = data.fullHashes === undefined ? [] : data.fullHashes;
-  if (ttl === null || !Array.isArray(hashes) || hashes.length > MAX_RESPONSE_HASHES) return null;
-  const buckets = new Map(prefixes.map(prefix => [prefix, new Map()]));
-  for (const item of hashes) {
-    const full = item?.fullHash;
-    if (typeof full !== "string" || !/^[A-Za-z0-9+/_-]{43}=?$/.test(full) ||
-        !Array.isArray(item.fullHashDetails) || !item.fullHashDetails.length) return null;
-    const decoded = atob(full.replace(/-/g, "+").replace(/_/g, "/"));
-    if (decoded.length !== 32) return null;
-    const bucket = buckets.get(btoa(decoded.slice(0, 4)));
-    if (!bucket) continue;
-    const key = btoa(decoded);
-    for (const detail of item.fullHashDetails) {
-      // Unknown enum values, canary hits and frame-only hits do not support
-      // a warning on a top-level navigation.
-      if (!THREAT_TYPES.has(detail?.threatType)) continue;
-      const attributes = detail.attributes === undefined ? [] : detail.attributes;
-      if (!Array.isArray(attributes) || attributes.length) continue;
-      if (!bucket.has(key)) bucket.set(key, new Set());
-      bucket.get(key).add(detail.threatType);
-    }
-  }
-  return { ttl, buckets };
-}
 
-// Safe Browsing v5 can return binary SearchHashesResponse rather than JSON.
-// Decode only the fields used by the existing hash and duration validator.
-function readVarint(bytes, cursor) {
-  let value = 0n;
-  for (let shift = 0n; shift <= 63n; shift += 7n) {
-    const byte = bytes[cursor.pos++];
-    if (byte === undefined || (shift === 63n && byte > 1)) break;
-    value |= BigInt(byte & 127) << shift;
-    if (byte < 128) return value;
-  }
-  throw new Error("invalid protobuf varint");
-}
+def _public_host(raw: str) -> tuple[str, list[str]] | None:
+    host = raw.translate(_DOTS)
+    if host.startswith("[") and host.endswith("]"):
+        ip = ipaddress.IPv6Address(host[1:-1])
+        mapped = ip.ipv4_mapped
+        if ip in _NAT64:
+            mapped = ipaddress.IPv4Address(int(ip) & 0xffffffff)
+        if mapped is not None:
+            address = _public_ipv4(mapped)
+            return (address, []) if address else None
+        if ip in _PUBLIC_V6 and not any(ip in net for net in _SPECIAL_V6):
+            return f"[{ip.compressed}]", []
+        return None
+    host = re.sub(r"\.{2,}", ".", host.strip("."))
+    if not host or re.search(r"[\x00-\x20\x7f:/?#\\%@\[\]]", host):
+        return None
+    # The stdlib supports IDNA 2003. Skip its deviation characters rather than
+    # hashing a different hostname than the browser (e.g. faß -> fass).
+    if re.search(r"[ßẞς\u200c\u200d]", host):
+        return None
+    host = host.encode("idna").decode("ascii").lower()
+    labels = host.split(".")
+    last = labels[-1]
+    if len(host) > 253 or any(not _LABEL.fullmatch(label) for label in labels):
+        return None
+    if last.isdigit() or re.fullmatch(r"0x[0-9a-f]*", last):
+        # Browser IPv4 rules include octal, hex and shortened addresses.
+        if len(labels) > 4:
+            return None
+        parts = [_ipv4_number(label) for label in labels]
+        if any(part > 255 for part in parts[:-1]) or parts[-1] >= 256 ** (5 - len(parts)):
+            return None
+        number = parts[-1] + sum(part << (8 * (3 - i)) for i, part in enumerate(parts[:-1]))
+        address = _public_ipv4(ipaddress.IPv4Address(number))
+        return (address, []) if address else None
+    if len(labels) < 2 or "localhost" in labels or last in _PRIVATE_ROOTS or last not in _PSL_ROOTS:
+        return None
+    if _OPAQUE_VALUE.search(host) or any(host == name or host.endswith("." + name) for name in _LOCAL_DNS_SUFFIXES):
+        return None
+    return host, labels
 
-function* protoFields(bytes) {
-  const cursor = { pos: 0 };
-  while (cursor.pos < bytes.length) {
-    const tag = readVarint(bytes, cursor);
-    if (tag < 8n || tag > 0xffffffffn) throw new Error("invalid protobuf tag");
-    const field = Number(tag >> 3n);
-    const wire = Number(tag & 7n);
-    if (wire === 0) {
-      yield [field, readVarint(bytes, cursor)];
-      continue;
-    }
-    const length = wire === 1 ? 8 : wire === 5 ? 4 : wire === 2 ? Number(readVarint(bytes, cursor)) : -1;
-    const start = cursor.pos;
-    if (length < 0 || length > bytes.length - start) throw new Error("invalid protobuf field");
-    cursor.pos += length;
-    yield [field, wire === 2 ? bytes.subarray(start, cursor.pos) : null];
-  }
-}
 
-function protoBytes(value) {
-  if (!(value instanceof Uint8Array)) throw new Error("expected protobuf bytes");
-  return value;
-}
+def _browser_path(path: str) -> str:
+    """Apply browser dot-segment handling before repeated percent decoding."""
+    parts = path.replace("\\", "/").split("/")[1:]
+    out = []
+    for index, part in enumerate(parts):
+        dot = re.sub(r"%2e", ".", part, flags=re.I)
+        if dot in (".", ".."):
+            if dot == ".." and out:
+                out.pop()
+            if index == len(parts) - 1:
+                out.append("")
+        else:
+            out.append(part)
+    return "/" + "/".join(out)
 
-function protoDuration(bytes) {
-  let seconds = 0n;
-  let nanos = 0n;
-  for (const [field, value] of protoFields(bytes)) {
-    if (field !== 1 && field !== 2) continue;
-    if (typeof value !== "bigint") throw new Error("invalid protobuf duration");
-    if (field === 1) seconds = value;
-    else nanos = value;
-  }
-  if (seconds > 315_576_000_000n || nanos >= 1_000_000_000n || (seconds === 315_576_000_000n && nanos)) {
-    throw new Error("invalid protobuf duration");
-  }
-  return nanos ? seconds + "." + String(nanos).padStart(9, "0") + "s" : seconds + "s";
-}
 
-const PROTO_THREATS = [null, "MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"];
+def _expressions(url: str) -> tuple[str, list[str]] | None:
+    match = _URL.fullmatch(url.translate(_LINE_BREAKS).strip(_C0_SPACE))
+    if not match:
+        return None
+    authority, tail = match.groups()
+    parts = _AUTHORITY.fullmatch(authority)
+    if not parts or tail.startswith("\\"):
+        return None
+    raw_host, port = parts.groups()
+    if port and (len(port.lstrip("0")) > 5 or int(port.lstrip("0") or "0") > 65535):
+        return None
+    host = _unescape(raw_host.encode()).decode("utf-8")
+    # An encoded bracketed host is not browser-valid IPv6 syntax.
+    if host.startswith("[") and not raw_host.startswith("["):
+        return None
+    parsed_host = _public_host(host)
+    if not parsed_host or _sensitive(tail) or _sensitive(_unescape(tail.encode()).decode("utf-8", "replace")):
+        return None
+    host, labels = parsed_host
+    path_text, sep, query_text = tail.split("#", 1)[0].partition("?")
+    path_part, _, query = _unescape((_browser_path(path_text) + sep + query_text).encode()).partition(b"?")
+    path_part = path_part.replace(b"\\", b"/")
+    out = []
+    for part in path_part.split(b"/"):
+        if part == b"..":
+            if out:
+                out.pop()
+        elif part not in (b"", b"."):
+            out.append(part)
+    path = b"/" + b"/".join(out)
+    if out and path_part.endswith((b"/", b"/.", b"/..")):
+        path += b"/"
+    if _sensitive((path + (b"?" + query if query else b"")).decode("utf-8", "replace")):
+        return None
+    path = "".join(_ESCAPE[byte] for byte in path)
+    paths = [path + "?" + "".join(_ESCAPE[byte] for byte in query), path] if query else [path]
+    slash = 0
+    for _ in range(4):
+        paths.append(path[:slash + 1])
+        slash = path.find("/", slash + 1)
+        if slash < 0:
+            break
+    hosts = [host]
+    if labels:
+        suffix_len = 1
+        for start in range(len(labels)):
+            suffix = ".".join(labels[start:])
+            length = len(labels) - start
+            if "!" + suffix in _PSL_RULES:
+                suffix_len = length - 1
+                break
+            if suffix in _PSL_RULES:
+                suffix_len = max(suffix_len, length)
+            if start and "*." + suffix in _PSL_RULES:
+                suffix_len = max(suffix_len, length + 1)
+        for length in range(min(suffix_len + 4, len(labels) - 1), suffix_len, -1):
+            hosts.append(".".join(labels[-length:]))
+    return host, [name + part for name in hosts for part in dict.fromkeys(paths)]
 
-function protoFullHash(bytes) {
-  const fullHashDetails = [];
-  let fullHash;
-  for (const [field, value] of protoFields(bytes)) {
-    if (field === 1) {
-      if (protoBytes(value).length !== 32) throw new Error("invalid protobuf hash length");
-      fullHash = base64(value);
-    } else if (field === 2) {
-      let threatType;
-      let hasAttributes = false;
-      for (const [detailField, detailValue] of protoFields(protoBytes(value))) {
-        if (detailField === 1) {
-          if (typeof detailValue !== "bigint") throw new Error("invalid protobuf threat type");
-          threatType = PROTO_THREATS[Number(detailValue)];
-        } else if (detailField === 2) {
-          if (typeof detailValue === "bigint") hasAttributes = true;
-          else {
-            const packed = protoBytes(detailValue);
-            const cursor = { pos: 0 };
-            while (cursor.pos < packed.length) {
-              readVarint(packed, cursor);
-              hasAttributes = true;
-            }
-          }
-        }
-      }
-      fullHashDetails.push({ threatType, attributes: hasAttributes ? [true] : [] });
-    }
-  }
-  return { fullHash, fullHashDetails };
-}
 
-async function responseProto(response) {
-  if (!response.body?.getReader) throw new Error("missing protobuf body");
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_RESPONSE_BYTES) {
-        void reader.cancel().catch(() => {});
-        throw new Error("response too large");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  const fullHashes = [];
-  let cacheDuration;
-  for (const [field, value] of protoFields(bytes)) {
-    if (field === 1) {
-      if (fullHashes.length >= MAX_RESPONSE_HASHES) throw new Error("too many protobuf hashes");
-      fullHashes.push(protoFullHash(protoBytes(value)));
-    } else if (field === 2) {
-      if (cacheDuration !== undefined) throw new Error("duplicate protobuf duration");
-      cacheDuration = protoDuration(protoBytes(value));
-    }
-  }
-  return { fullHashes, cacheDuration };
-}
+def _json_threats(body: bytes) -> set[bytes]:
+    data = json.loads(body.decode("utf-8-sig"))
+    if not isinstance(data, dict) or "error" in data:
+        return set()
+    duration = data.get("cacheDuration")
+    if not isinstance(duration, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,9})?s", duration):
+        return set()
+    seconds, _, nanos = duration[:-1].partition(".")
+    if int(seconds) > _MAX_DURATION or (int(seconds) == _MAX_DURATION and nanos.strip("0")):
+        return set()
+    items = data.get("fullHashes", [])
+    if not isinstance(items, list) or len(items) > _MAX_RESPONSE_HASHES:
+        return set()
+    threats = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return set()
+        value, details = item.get("fullHash"), item.get("fullHashDetails")
+        if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9+/_-]{43}=?", value)
+                or not isinstance(details, list) or not details):
+            return set()
+        digest = base64.b64decode(value.rstrip("=") + "=", altchars=b"-_", validate=True)
+        if any(isinstance(detail, dict) and detail.get("threatType") in _THREATS
+               and detail.get("attributes", []) == [] for detail in details):
+            threats.add(digest)
+    return threats
 
-async function responseJson(response) {
-  // Real Fetch responses have a stream; also allow simple json() mocks.
-  if (!response.body?.getReader) return response.json();
-  const reader = response.body.getReader();
-  const utf8 = new TextDecoder("utf-8", { fatal: true });
-  let size = 0;
-  let text = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return JSON.parse(text + utf8.decode());
-      size += value.byteLength;
-      if (size > MAX_RESPONSE_BYTES) {
-        void reader.cancel().catch(() => {});
-        throw new Error("response too large");
-      }
-      text += utf8.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
 
-async function googleErrorReason(response) {
-  try {
-    const payload = await responseJson(response);
-    const details = payload?.error?.details;
-    if (Array.isArray(details)) {
-      return details.find(detail => detail?.["@type"] === "type.googleapis.com/google.rpc.ErrorInfo"
-        && KNOWN_GOOGLE_REASONS.has(detail.reason))?.reason;
-    }
-  } catch {
-    // Error bodies are optional; never forward arbitrary server strings.
-  }
-}
+def _varint(data: memoryview, pos: int) -> tuple[int, int]:
+    value = 0
+    for shift in range(0, 64, 7):
+        if pos == len(data):
+            break
+        byte = data[pos]
+        pos += 1
+        if shift == 63 and byte > 1:
+            break
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, pos
+    raise ValueError("invalid protobuf varint")
 
-export class SafeBrowsing {
-  #key;
-  #fetch;
-  #now;
-  #cache = new Map();
-  #cachedHashes = 0;
-  #inflight = new Map();
-  #attempts = [];
-  #activeRequests = 0;
-  #activeChecks = 0;
-  #backoffUntil = 0;
-  #failures = 0;
-  #lastFailure;
 
-  constructor(apiKey, options = {}) {
-    this.#key = typeof apiKey === "string" ? apiKey.trim() : "";
-    this.#fetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
-    this.#now = options.now ?? Date.now;
-  }
+def _fields(data: memoryview):
+    pos = 0
+    while pos < len(data):
+        tag, pos = _varint(data, pos)
+        field, wire = divmod(tag, 8)
+        if not 0 < field <= 0x1fffffff:
+            raise ValueError("invalid protobuf tag")
+        if wire == 0:
+            value, pos = _varint(data, pos)
+        elif wire == 2:
+            length, pos = _varint(data, pos)
+            if length > len(data) - pos:
+                raise ValueError("truncated protobuf field")
+            value = data[pos:pos + length]
+            pos += length
+        elif wire in (1, 5):
+            pos += 8 if wire == 1 else 4
+            if pos > len(data):
+                raise ValueError("truncated protobuf field")
+            value = None
+        else:
+            raise ValueError("unsupported protobuf wire type")
+        yield field, value
 
-  async testConnection() {
-    const reason = this.#configurationIssue();
-    if (reason) return { ok: false, reason };
-    const prefixes = [TEST_PREFIX];
-    const result = await this.#fetchOnce(this.#requestUrl(prefixes), prefixes);
-    return result.buckets ? { ok: true, httpStatus: result.httpStatus }
-      : { ok: false, reason: result.reason, httpStatus: result.httpStatus, googleReason: result.googleReason };
-  }
 
-  #configurationIssue() {
-    if (!this.#key) return "missing_api_key";
-    if (this.#key.length > 256 || /[\x00-\x20\x7f]/.test(this.#key)) return "invalid_api_key";
-    if (typeof this.#fetch !== "function") return "unsupported_runtime";
-  }
+def _message(value) -> memoryview:
+    if not isinstance(value, memoryview):
+        raise ValueError("expected protobuf message")
+    return value
 
-  async check(url) {
-    try {
-      const canonical = canonicalize(url);
-      if (typeof canonical === "string") return { state: "skipped", reason: canonical };
-      const reason = this.#configurationIssue() ?? (!globalThis.crypto?.subtle ? "unsupported_runtime" : undefined);
-      if (reason) return { state: "unavailable", reason };
-      // Bound outstanding digests and waiters as well as network requests.
-      if (this.#activeChecks >= 32) return { state: "unavailable", reason: "rate_limited" };
-      this.#activeChecks++;
-      try {
-        return await this.#checkExpressions(expressions(canonical));
-      } finally {
-        this.#activeChecks--;
-      }
-    } catch {
-      return { state: "unavailable", reason: "client_error" };
-    }
-  }
 
-  async #checkExpressions(values) {
-    const hashes = await Promise.all(values.map(async expression => {
-      const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", encoder.encode(expression)));
-      return [base64(hash.subarray(0, 4)), base64(hash)];
-    }));
-    const byPrefix = new Map();
-    for (const [prefix, full] of hashes) {
-      if (!byPrefix.has(prefix)) byPrefix.set(prefix, new Set());
-      byPrefix.get(prefix).add(full);
-    }
-    const missing = [];
-    const waiting = new Map();
-    const threats = new Set();
-    const match = (prefix, matches) => {
-      for (const full of byPrefix.get(prefix)) {
-        for (const threat of matches.get(full) ?? []) threats.add(threat);
-      }
-    };
-    const now = this.#now();
-    for (const prefix of byPrefix.keys()) {
-      const cached = this.#cache.get(prefix);
-      if (cached) {
-        this.#cache.delete(prefix);
-        if (cached.expires > now) {
-          // Move a live hit to the most-recently-used end of the cache.
-          this.#cache.set(prefix, cached);
-          match(prefix, cached.matches);
-          continue;
-        }
-        this.#cachedHashes -= cached.matches.size;
-      }
-      const existing = this.#inflight.get(prefix);
-      if (existing) waiting.set(prefix, existing);
-      else missing.push(prefix);
-    }
+def _proto_detail(data: memoryview) -> bool:
+    threat_type, attributed = 0, False
+    for field, value in _fields(data):
+        if field == 1:
+            if not isinstance(value, int):
+                raise ValueError("invalid threat type")
+            threat_type = value
+        elif field == 2:
+            if isinstance(value, int):  # Unpacked enum.
+                attributed = True
+            else:
+                packed = _message(value)
+                pos = 0
+                while pos < len(packed):
+                    _, pos = _varint(packed, pos)
+                    attributed = True
+    return 1 <= threat_type <= len(_THREATS) and not attributed
 
-    let failure;
-    if (missing.length) {
-      if (now < this.#backoffUntil) failure = this.#backoffFailure();
-      else if (this.#activeRequests >= MAX_INFLIGHT_REQUESTS) failure = { reason: "rate_limited" };
-      else {
-        const shared = this.#startBatch(missing);
-        for (const prefix of missing) waiting.set(prefix, shared);
-      }
-    }
-    await Promise.all(Array.from(waiting, async ([prefix, batch]) => {
-      const outcome = await batch;
-      if (outcome.buckets) match(prefix, outcome.buckets.get(prefix));
-      else failure ??= outcome;
-    }));
-    if (threats.size) return { state: "threat", threats: [...threats].sort() };
-    return failure ? { state: "unavailable", reason: failure.reason, httpStatus: failure.httpStatus,
-      googleReason: failure.googleReason, previousReason: failure.previousReason } : { state: "no_match" };
-  }
 
-  #startBatch(prefixes) {
-    this.#activeRequests++;
-    const job = this.#lookup(prefixes).then(outcome => {
-      if (outcome.ttl > 0) {
-        const expires = this.#now() + outcome.ttl;
-        for (const [prefix, matches] of outcome.buckets) {
-          this.#cache.set(prefix, { expires, matches });
-          this.#cachedHashes += matches.size;
-        }
-        while (this.#cache.size > MAX_CACHE_PREFIXES || this.#cachedHashes > MAX_CACHED_HASHES) {
-          const oldest = this.#cache.keys().next().value;
-          this.#cachedHashes -= this.#cache.get(oldest).matches.size;
-          this.#cache.delete(oldest);
-        }
-      }
-      return outcome;
-    }).catch(() => ({ reason: "client_error" })).finally(() => {
-      for (const prefix of prefixes) this.#inflight.delete(prefix);
-      this.#activeRequests--;
-    });
-    for (const prefix of prefixes) this.#inflight.set(prefix, job);
-    return job;
-  }
+def _proto_threats(body: bytes) -> set[bytes]:
+    threats = set()
+    duration_seen, count = False, 0
+    for field, value in _fields(memoryview(body)):
+        if field == 1:
+            count += 1
+            if count > _MAX_RESPONSE_HASHES:
+                return set()
+            digest, details, match = None, 0, False
+            for prop, value in _fields(_message(value)):
+                if prop == 1:
+                    digest = bytes(_message(value))
+                    if len(digest) != 32:
+                        return set()
+                elif prop == 2:
+                    details += 1
+                    match = _proto_detail(_message(value)) or match
+            if digest is None or not details:
+                return set()
+            if match:
+                threats.add(digest)
+        elif field == 2:
+            if duration_seen:
+                return set()
+            duration_seen = True
+            seconds, nanos = 0, 0
+            for prop, value in _fields(_message(value)):
+                if prop in (1, 2) and not isinstance(value, int):
+                    return set()
+                if prop == 1:
+                    seconds = value
+                elif prop == 2:
+                    nanos = value
+            if seconds > _MAX_DURATION or nanos >= 1_000_000_000 or (seconds == _MAX_DURATION and nanos):
+                return set()
+    return threats if duration_seen else set()
 
-  #allowAttempt(now) {
-    while (this.#attempts.length && this.#attempts[0] <= now - WINDOW_MS) this.#attempts.shift();
-    if (this.#attempts.length >= MAX_ATTEMPTS_PER_WINDOW) return false;
-    this.#attempts.push(now);
-    return true;
-  }
 
-  #requestUrl(prefixes) {
-    const url = new URL(ENDPOINT);
-    url.searchParams.set("key", this.#key);
-    for (const prefix of prefixes) url.searchParams.append("hashPrefixes", prefix);
-    return url.href;
-  }
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
 
-  #backoffFailure() {
-    const previous = this.#lastFailure;
-    return { reason: "backoff", previousReason: previous?.reason, httpStatus: previous?.httpStatus,
-      googleReason: previous?.googleReason };
-  }
 
-  async #lookup(prefixes) {
-    const url = this.#requestUrl(prefixes);
-    let outcome;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const now = this.#now();
-      if (now < this.#backoffUntil || !this.#allowAttempt(now)) {
-        if (!outcome) return now < this.#backoffUntil ? this.#backoffFailure() : { reason: "rate_limited" };
-        break;
-      }
-      outcome = await this.#fetchOnce(url, prefixes);
-      if (outcome.buckets) {
-        if (this.#now() >= this.#backoffUntil) this.#failures = 0;
-        return outcome;
-      }
-      if (!outcome.retry || attempt > 0) break;
-      await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
-    }
-    // Shared cooldown stops other navigations from hammering an unavailable
-    // or quota-limited service. Do not sleep until Retry-After in a worker.
-    this.#failures = Math.min(7, this.#failures + 1);
-    const floor = outcome.reason === "quota" || outcome.reason === "api_error" ? 30_000 : 1000;
-    const delay = Math.max(outcome.retryAfter || 0, floor, 1000 * 2 ** (this.#failures - 1));
-    const until = this.#now() + delay;
-    if (until >= this.#backoffUntil) {
-      this.#backoffUntil = until;
-      this.#lastFailure = outcome;
-    }
-    return outcome;
-  }
+def _lookup(hashes: set[bytes], key: str, deadline: float) -> bool:
+    prefixes = sorted({base64.b64encode(digest[:4]).decode("ascii") for digest in hashes})
+    query = urlencode({"key": key, "hashPrefixes": prefixes}, doseq=True)
+    # No URL opener: never follows redirects, reads proxy settings or adds
+    # cookies/referer. HTTPSConnection verifies Google's certificate by default.
+    conn = http.client.HTTPSConnection(_API_HOST, timeout=_remaining(deadline))
+    try:
+        conn.connect()
+        conn.sock.settimeout(_remaining(deadline))
+        conn.request("GET", _API_PATH + "?" + query, headers={"Cache-Control": "no-store", "Connection": "close"})
+        with conn.getresponse() as response:
+            if response.status != 200 or (response.length is not None and response.length > _MAX_RESPONSE_BYTES):
+                return False
+            media = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+            body = bytearray()
+            while len(body) <= _MAX_RESPONSE_BYTES:
+                _remaining(deadline)
+                chunk = response.read1(min(16384, _MAX_RESPONSE_BYTES + 1 - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+            if len(body) > _MAX_RESPONSE_BYTES or response.length:
+                return False
+    finally:
+        conn.close()
+    parse = _proto_threats if media in ("application/x-protobuf", "application/protobuf") else _json_threats
+    return not hashes.isdisjoint(parse(bytes(body)))
 
-  async #fetchOnce(url, prefixes) {
-    const controller = new AbortController();
-    let timer;
-    const timeout = new Promise(resolve => {
-      timer = setTimeout(() => {
-        resolve({ reason: "timeout", retry: true });
-        controller.abort();
-      }, TIMEOUT_MS);
-    });
-    const request = async () => {
-      try {
-        const response = await this.#fetch(url, {
-          method: "GET", signal: controller.signal, credentials: "omit", redirect: "error",
-          referrerPolicy: "no-referrer", cache: "no-store",
-        });
-        if (controller.signal.aborted) {
-          if (response.body?.cancel) void response.body.cancel().catch(() => {});
-          return { reason: "timeout", retry: true };
-        }
-        const status = response.status;
-        if (response.ok === false || (status !== undefined && status !== 200)) {
-          const retryAfter = retryAfterMs(response.headers?.get("Retry-After"), this.#now());
-          if (status === 429 || status === 408 || (status >= 500 && status <= 599)) {
-            if (response.body?.cancel) void response.body.cancel().catch(() => {});
-            return { reason: status === 429 ? "quota" : "service_error", httpStatus: status,
-              retry: status !== 429 && retryAfter === 0, retryAfter };
-          }
-          const googleReason = await googleErrorReason(response);
-          return { reason: "api_error", httpStatus: status, googleReason, retryAfter };
-        }
-        try {
-          const type = response.headers?.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
-          const payload = type === "application/x-protobuf" || type === "application/protobuf"
-            ? await responseProto(response) : await responseJson(response);
-          const parsed = parseHashes(payload, prefixes);
-          return parsed ? { ...parsed, httpStatus: status }
-            : { reason: "invalid_response", httpStatus: status };
-        } catch {
-          return { reason: "invalid_response", httpStatus: status };
-        }
-      } catch {
-        return { reason: "network_error", retry: true };
-      }
-    };
-    try {
-      return await Promise.race([timeout, request()]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-}
 
-// The ICANN PSL rules below are subject to the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, obtain it at
-// https://mozilla.org/MPL/2.0/. Source: https://publicsuffix.org/list/public_suffix_list.dat
-// Chromium Safe Browsing v5 excludes private registries from suffix calculation.
-// Snapshot: 2026-11-29_08-21-45_UTC (a41d76414645d0089818616ea680f45238f35c83). Rules are packed and IDNs are in ASCII form.
-const PSL_ICANN = `
+def check_site(url: str, key: str) -> str | None:
+    """Return the canonical host on a confirmed top-level threat, otherwise None.
+
+    None includes skipped and unavailable checks; it is not a safety guarantee.
+    The API key is supplied by the caller, never loaded or saved here.
+    """
+    deadline = time.monotonic() + _TIMEOUT
+    if not isinstance(url, str) or len(url) > _MAX_URL_LENGTH or not isinstance(key, str):
+        return None
+    key = key.strip()
+    if not key or len(key) > 256 or re.search(r"[\x00-\x20\x7f]", key):
+        return None
+    try:
+        parsed = _expressions(url)
+        if not parsed:
+            return None
+        host, expressions = parsed
+        hashes = {hashlib.sha256(value.encode("ascii")).digest() for value in expressions}
+    except ValueError:
+        return None
+    if time.monotonic() >= deadline or not _REQUEST_SLOTS.acquire(blocking=False):
+        return None
+    finished = threading.Event()
+    match = False
+
+    def work() -> None:
+        # The worker sees hashes and the key, not the original URL. The separate
+        # deadline protects the caller even while OS DNS or socket I/O is stuck.
+        nonlocal match
+        try:
+            match = _lookup(hashes, key, deadline)
+        except (OSError, ValueError, http.client.HTTPException, RecursionError):
+            pass
+        finally:
+            _REQUEST_SLOTS.release()
+            finished.set()
+
+    try:
+        threading.Thread(target=work, daemon=True).start()
+    except RuntimeError:
+        _REQUEST_SLOTS.release()
+        return None
+    return host if finished.wait(max(0.0, deadline - time.monotonic())) and match and time.monotonic() <= deadline else None
+
+
+# The ICANN PSL rules below are subject to the Mozilla Public License, v. 2.0.
+# If a copy of the MPL was not distributed with this file, obtain it at
+# https://mozilla.org/MPL/2.0/. Source: https://publicsuffix.org/list/public_suffix_list.dat
+# Chromium Safe Browsing v5 excludes private registries from suffix calculation.
+# Snapshot: 2026-11-29_08-21-45_UTC (a41d76414645d0089818616ea680f45238f35c83). Rules are packed and IDNs are in ASCII form.
+_PSL_RULES = frozenset("""
 ac com.ac edu.ac gov.ac mil.ac net.ac org.ac ad ae ac.ae co.ae gov.ae mil.ae net.ae org.ae sch.ae aero
 airline.aero airport.aero accident-investigation.aero accident-prevention.aero aerobatic.aero aeroclub.aero
 aerodrome.aero agents.aero air-surveillance.aero air-traffic-control.aero aircraft.aero airtraffic.aero
@@ -1393,4 +1190,5 @@ xn--nqv7f xn--nqv7fs00ema xn--nyqy26a xn--otu796d xn--p1acf xn--pssy2u xn--q9jyb
 xn--rovu88b xn--ses554g xn--t60b56a xn--tckwe xn--tiq49xqyj xn--unup4y xn--vermgensberater-ctb
 xn--vermgensberatung-pwb xn--vhquv xn--vuq861b xn--w4r85el8fhu5dnra xn--w4rs40l xn--xhq521b xn--zfr164b xyz
 yachts yahoo yamaxun yandex yodobashi yoga yokohama you youtube yun zappos zara zero zip zone zuerich
-`;
+""".split())
+_PSL_ROOTS = frozenset(rule.rsplit(".", 1)[-1].lstrip("!") for rule in _PSL_RULES)

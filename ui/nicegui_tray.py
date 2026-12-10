@@ -1,0 +1,173 @@
+"""Windows-only tray integration for the NiceGUI native window process."""
+
+import logging
+import sys
+
+
+_LOG = logging.getLogger(__name__)
+_UNAVAILABLE = '无法收进系统托盘，主窗口将保持打开。可在设置中选择「直接退出」。'
+__all__ = ['install_tray']
+
+
+def install_tray() -> None:
+    """Pass as app.native.start_args['func']; requires the main WinForms window."""
+    if sys.platform != 'win32':
+        return
+
+    import webview
+
+    window = webview.windows[0]
+
+    def report_install_failure():
+        _LOG.exception('Could not install the VirusWise tray handler')
+        if not window.events.closed.is_set():
+            import ctypes
+            from threading import Thread
+
+            # A warning must not keep the native process alive after close.
+            Thread(target=ctypes.windll.user32.MessageBoxW, daemon=True,
+                   args=(None, '无法启用系统托盘；关闭窗口将直接退出。', 'VirusWise', 0x30)).start()
+
+    def bind():
+        if form.IsDisposed:
+            return
+        try:
+            _bind(form)
+        except Exception:
+            report_install_failure()
+
+    try:
+        # pywebview starts this callback on a worker before creating its form.
+        if not window.events.shown.wait(10):
+            raise RuntimeError('Timed out waiting for the main native window')
+        from System import Action
+        from System.Windows.Forms import Form
+
+        form = window.native
+        if not isinstance(form, Form):
+            raise RuntimeError('The main native window is not a WinForms form')
+        form.BeginInvoke(Action(bind))
+    except Exception:
+        report_install_failure()
+
+
+def _registration_field(notify_icon_type):
+    import clr
+    from System.Reflection import BindingFlags
+
+    # NotifyIcon.Visible is just the requested state. WinForms does not expose
+    # the Shell_NotifyIcon(NIM_ADD) result publicly; if we cannot verify that
+    # result, don't hide the main window. Field names differ across runtimes.
+    clr_type = clr.GetClrType(notify_icon_type)
+    for name in ('added', '_added'):
+        field = clr_type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+        if field is not None and field.FieldType.FullName == 'System.Boolean':
+            return field
+    raise RuntimeError('This WinForms runtime does not expose NotifyIcon registration status')
+
+
+def _bind(form) -> None:
+    from System.Drawing import SystemIcons
+    from System.Windows.Forms import (
+        CloseReason, ContextMenuStrip, FormWindowState, MessageBox,
+        MessageBoxButtons, MessageBoxIcon, NotifyIcon,
+    )
+    from utils.config import load_config
+
+    icon = None
+    menu = None
+    exiting = False
+    warning_open = False
+
+    def warn(message):
+        nonlocal warning_open
+        if warning_open or form.IsDisposed:
+            return
+        warning_open = True
+        try:
+            MessageBox.Show(form, message, 'VirusWise', MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        finally:
+            warning_open = False
+
+    def remove_icon(*_):
+        nonlocal icon, menu
+        current_icon, current_menu = icon, menu
+        icon = menu = None
+        if current_icon is not None:
+            try:
+                current_icon.Dispose()
+            except Exception:
+                _LOG.exception('Could not dispose the VirusWise notification icon')
+        if current_menu is not None:
+            try:
+                current_menu.Dispose()
+            except Exception:
+                _LOG.exception('Could not dispose the VirusWise tray menu')
+
+    def open_window(*_):
+        try:
+            if form.WindowState == FormWindowState.Minimized:
+                form.WindowState = FormWindowState.Normal
+            form.Show()
+            form.Activate()
+        except Exception:
+            _LOG.exception('Could not restore the VirusWise main window')
+            warn('无法打开主窗口。仍可从系统托盘菜单退出程序。')
+        else:
+            remove_icon()
+
+    def exit_program(*_):
+        nonlocal exiting
+        if exiting:
+            return
+        exiting = True
+        try:
+            # Follow the ordinary WinForms / pywebview close path so NiceGUI
+            # runs its existing shutdown handlers in the parent process.
+            form.Close()
+        finally:
+            exiting = False
+
+    def on_closing(_, args):
+        nonlocal icon, menu
+        # Never veto logoff, system shutdown or Application.Exit. Honor any
+        # earlier veto from pywebview (e.g. a declined close confirmation).
+        if args.CloseReason != CloseReason.UserClosing or exiting or args.Cancel:
+            return
+        if warning_open:
+            args.Cancel = True
+            return
+        try:
+            mode = load_config(strict=True).get('nicegui_close_action', 'exit')
+            if mode == 'exit':
+                return
+            if mode != 'tray':
+                raise ValueError('Unknown nicegui_close_action')
+            if icon is None:
+                registered = _registration_field(NotifyIcon)
+                menu = ContextMenuStrip()
+                menu.Items.Add('打开主窗口').Click += open_window
+                menu.Items.Add('退出程序').Click += exit_program
+                icon = NotifyIcon()
+                icon.Text = 'VirusWise'
+                icon.Icon = form.Icon or SystemIcons.Application
+                icon.ContextMenuStrip = menu
+                icon.DoubleClick += open_window
+                icon.Visible = True
+                if not registered.GetValue(icon):
+                    raise RuntimeError('Windows Shell rejected the notification icon')
+            form.Hide()
+            args.Cancel = True
+        except Exception:
+            args.Cancel = True
+            _LOG.exception('Could not hide the VirusWise main window to the tray')
+            remove_icon()
+            if not form.Visible:
+                form.Show()
+            warn(_UNAVAILABLE)
+
+    # A vetoed close (including a cancelled Windows session end) must leave
+    # the icon intact. Dispose only once the form actually closes or is disposed.
+    form.FormClosed += remove_icon
+    form.Disposed += remove_icon
+    form.FormClosing += on_closing
