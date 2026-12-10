@@ -38,6 +38,7 @@ _MAX_CVD = 256 * _CHUNK
 _MAX_SIGN = 64 * 1024
 _MAX_EXPANDED = 1024 * _CHUNK
 _PROBE_LIMIT = 90
+_LOCAL_PROBE_LIMIT = 2
 _DEPLOY_LIMIT = 900
 _READY = "ClamAV 1.5.5 已就绪；官方签名病毒库已验证并成功加载。"
 _MISSING = "未找到受保护的 ClamAV 1.5.5 x64 引擎。"
@@ -262,7 +263,7 @@ def _defaults(root):
     return managed, ntpath.join(managed, "engine"), ntpath.join(managed, "database")
 
 
-def _discover(win, root, saved, deadline, cancel_event):
+def _discovery_candidates(root, saved):
     _, managed_engine, managed_db = _defaults(root)
     official = ntpath.join(root, "ClamAV")
     candidates = []
@@ -270,17 +271,21 @@ def _discover(win, root, saved, deadline, cancel_event):
         candidates.append((saved["engine_dir"], (saved.get("database_dir"), managed_db), saved.get("custom") is True))
     candidates.extend(((managed_engine, (managed_db,), False),
                        (official, (ntpath.join(official, "database"), official, managed_db), False)))
-    problem = engine_only = None
     seen = set()
     for engine, folders, custom in candidates:
-        _cli._check(deadline, cancel_event)
-        # Avoid loading the same candidate twice when saved equals the default.
+        # Avoid checking the same pair twice when saved equals the default.
         normalized = ntpath.normcase(engine) if isinstance(engine, str) else None
         folders = tuple(dict.fromkeys(folder for folder in folders if isinstance(folder, str) and folder))
         folders = tuple(folder for folder in folders if (normalized, ntpath.normcase(folder)) not in seen)
         seen.update((normalized, ntpath.normcase(folder)) for folder in folders)
-        if not folders:
-            continue
+        if folders:
+            yield engine, folders, custom
+
+
+def _discover(win, root, saved, deadline, cancel_event):
+    problem = engine_only = None
+    for engine, folders, custom in _discovery_candidates(root, saved):
+        _cli._check(deadline, cancel_event)
         result, engine_ok = _inspect(win, root, engine, folders, deadline, cancel_event, custom)
         if result["status"] in ("ready", "cancelled"):
             return result
@@ -290,6 +295,80 @@ def _discover(win, root, saved, deadline, cancel_event):
             problem = result
     _cli._check(deadline, cancel_event)
     return engine_only or problem or _result("missing", _MISSING)
+
+
+def probe_local_clamav(saved=None, *, cancel_event=None):
+    """Look for readable local files, not a ready or validated installation.
+
+    Only fixed paths, handles and CVD headers; no tree walk, process, scratch,
+    download, signature verification or full CVD reads. Manual operations must
+    perform their existing independent validation.
+    """
+    deadline = time.monotonic() + _LOCAL_PROBE_LIMIT
+
+    def check():
+        _cli._check(deadline, cancel_event)
+
+    incomplete = unreadable = False
+    try:
+        check()
+        win, root = _windows()
+        for engine, folders, custom in _discovery_candidates(root, saved):
+            check()
+            try:
+                engine = _cli._path(engine)
+                if not _cli._below(engine, root):
+                    raise ValueError("engine outside Program Files")
+                with ExitStack() as locks:
+                    volume = _cli._dir_chain(win, engine, locks, check, trusted=True)
+                    exe = ntpath.join(engine, "clamscan.exe")
+                    check()
+                    _, info, _ = win.lock(exe, volume, locks, trusted=True, directory=False)
+                    if not _cli._size(info):
+                        raise ValueError("empty executable")
+                    certs = ntpath.join(engine, "certs")
+                    check()
+                    win.lock(certs, volume, locks, trusted=True, directory=True)
+                    check()
+                    _, info, _ = win.lock(ntpath.join(certs, "clamav.crt"), volume, locks,
+                                          trusted=True, directory=False)
+                    if not 0 < _cli._size(info) <= _MAX_SIGN:
+                        raise ValueError("unexpected certificate size")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, TypeError):
+                unreadable = True
+                continue
+            incomplete = True
+            for folder in folders:
+                check()
+                try:
+                    folder = _cli._path(folder)
+                    with ExitStack() as locks:
+                        # Validates paths and reads only the fixed 512-byte headers;
+                        # detached signatures are opened, not read or authenticated.
+                        _cli._trusted_databases(win, root, folder, locks, check)
+                except _cli._Stop as exc:
+                    if exc.issue not in ("missing_database", "invalid_database"):
+                        raise
+                    unreadable |= exc.issue == "invalid_database"
+                except (OSError, ValueError, TypeError):
+                    unreadable = True
+                else:
+                    check()
+                    return _result("files_found", "已找到 ClamAV 本地文件；扫描时将完整验证。",
+                                   engine, folder, custom)
+        check()
+        if not unreadable:
+            if incomplete:
+                return _result("database_missing", "已找到 ClamAV 引擎，但本地病毒库文件不完整。")
+            return _result("missing", "未找到完整的 ClamAV 本地引擎文件。")
+    except (_Problem, _cli._Stop, OSError, ValueError, TypeError, ImportError) as exc:
+        if isinstance(exc, _cli._Stop) and exc.issue == "cancelled":
+            return _result("cancelled", "已取消 ClamAV 本地文件检查。")
+        if isinstance(exc, _cli._Stop) and exc.issue == "timeout":
+            return _result("failed", "ClamAV 本地文件检查超时；扫描时将重新检查。")
+    return _result("failed", "无法读取 ClamAV 本地文件；扫描时将重新检查。")
 
 
 def discover_clamav(saved=None, *, cancel_event=None):

@@ -1,9 +1,9 @@
-"""Standalone, on-demand quarantine workspace for the NiceGUI desktop."""
+"""Pending service leases and on-demand quarantine workspace for the NiceGUI desktop."""
 import asyncio
 from contextlib import nullcontext
 import re
 
-from nicegui import ui
+from nicegui import run, ui
 
 from utils.quarantine import list_quarantine_records, restore_quarantine
 
@@ -16,18 +16,29 @@ def _display(value):
     return _UNSAFE_TEXT.sub(lambda match: f"\\u{ord(match[0]):04x}", value)
 
 
+PENDING_TITLE = '待处理&隔离项'
+
+
 class QuarantinePage:
-    def __init__(self, content=None, *, restricted_reason=None):
+    def __init__(self, content=None, *, restricted_reason=None, runtime=None):
         self._closed = False
         self._busy = False
         self._restricted_reason = restricted_reason
+        self._runtime = runtime if restricted_reason is None else None
+        self._client = ui.context.client
+        self._active = False
+        self._pause_generation = 0
+        self._pause_busy = False
+        self._pause_decision = None
         self._rows = {}
         self._pending = None
         self._task = None
         self._content = content if content is not None else nullcontext()
         with self._content:
+            ui.label(PENDING_TITLE).classes('vw-title')
+            self._render_pause()
             with ui.card().classes('vw-card gap-3 w-full'):
-                ui.label('隔离区').classes('vw-title')
+                ui.label('隔离项').classes('text-lg font-semibold')
                 ui.label('仅可还原已核实的记录。还原回原位置，不会覆盖已有文件；旧记录或无法核实的记录仅供查看。').classes('vw-muted')
                 if restricted_reason is not None:
                     ui.label(f'受限模式：只能查看记录。{restricted_reason}').classes('vw-muted')
@@ -50,7 +61,85 @@ class QuarantinePage:
                         ui.button('取消', on_click=self.dismiss_confirmation).props('flat autofocus no-caps')
                         ui.button('确认还原', on_click=self._apply).props('no-caps')
         self._controls()
-        ui.context.client.on_disconnect(self.close)
+        self._client.on_disconnect(self.close)
+
+    def _render_pause(self):
+        with ui.card().classes('vw-card gap-3 w-full'):
+            ui.label('已挂起进程').classes('text-lg font-semibold')
+            ui.label('只可恢复防御服务已核验的本次挂起，不会修改规则或白名单。').classes('vw-muted')
+            self._pause_status = ui.label('尚未查询。' if self._runtime is not None else
+                                          '当前会话不能查询或恢复已挂起进程。').props('role=status').classes('vw-muted')
+            self._pause_button = ui.button('查看当前挂起', icon='pause_circle_outline',
+                                           on_click=self._inspect_service_pause).props('outline rounded no-caps')
+            self._pause_button.set_enabled(self._runtime is not None)
+
+    def set_active(self, active):
+        if self._active and not active:
+            self.dismiss_confirmation()
+            self._pause_generation += 1
+            if self._pause_decision is not None:
+                self._pause_decision.submit(False)
+            self._pause_status.set_text('请重新查询当前挂起。' if self._runtime is not None else
+                                        '当前会话不能查询或恢复已挂起进程。')
+        self._active = active
+
+    def _can_request_pause(self):
+        return (not self._closed and self._active and self._runtime is not None
+                and self._restricted_reason is None and self._client.has_socket_connection)
+
+    async def _inspect_service_pause(self):
+        if not self._can_request_pause() or self._pause_busy:
+            return
+        from core.defense_pause_protocol import desktop_pause_request
+
+        generation = self._pause_generation
+
+        def current():
+            return generation == self._pause_generation and self._can_request_pause()
+
+        self._pause_busy = True
+        self._pause_button.disable()
+        self._pause_status.set_text('正在查询已挂起进程…')
+        try:
+            reply = await run.io_bound(desktop_pause_request)
+            if not current():
+                return
+            match = re.fullmatch(rb'VW1 pending ([0-9a-f]{32})', reply) if isinstance(reply, bytes) else None
+            if match is None:
+                # The protocol deliberately uses the same reply for no lease and failed verification.
+                self._pause_status.set_text('没有可处置的挂起，或无法验证防御服务。')
+                return
+            event_id = match[1].decode('ascii')
+            self._pause_status.set_text('已核验：本次 PowerShell 进程暂时挂起。')
+            with ui.dialog() as decision, ui.card().classes('vw-card gap-3'):
+                ui.label('Windows 防御服务暂时挂起了一个 PowerShell 进程。')
+                ui.label('可以立即恢复本次挂起。此操作不修改规则或白名单。')
+                with ui.row():
+                    ui.button('不操作', on_click=lambda: decision.submit(False)).props('flat autofocus no-caps')
+                    ui.button('恢复本次', on_click=lambda: decision.submit(True)).props('no-caps')
+            self._pause_decision = decision
+            try:
+                # Match existing confirmation timeout; the service still validates lease freshness itself.
+                async with asyncio.timeout(30):
+                    confirmed = await decision
+            except TimeoutError:
+                confirmed = False
+            finally:
+                self._pause_decision = None
+                decision.delete()
+            if not current():
+                return
+            if confirmed is not True:
+                self._pause_status.set_text('未请求恢复。请重新查询当前挂起。')
+                return
+            reply = await run.io_bound(desktop_pause_request, event_id)
+            if current():
+                self._pause_status.set_text('已恢复本次进程。' if reply == b'VW1 resumed' else
+                                            '未确认恢复：事件可能已经结束或服务不可用。')
+        finally:
+            self._pause_busy = False
+            if not self._closed and self._runtime is not None:
+                self._pause_button.enable()
 
     def _selected(self):
         selected = self._table.selected
@@ -141,6 +230,7 @@ class QuarantinePage:
     def close(self):
         if not self._closed:
             self._closed = True
+            self.set_active(False)
             self.dismiss_confirmation()
 
     async def shutdown(self):

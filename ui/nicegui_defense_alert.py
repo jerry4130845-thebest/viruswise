@@ -150,7 +150,7 @@ def _run_window(runtime, stopped, notice):
                         if key != current:
                             if service_id is not None:
                                 title.configure(text='防御服务暂时挂起了 PowerShell')
-                                body.configure(text='如需提前恢复，请到「设置 → Windows 防御服务」查看当前挂起。关闭提醒不影响进程。')
+                                body.configure(text='如需提前恢复，请到「待处理&隔离项 → 已挂起进程」查看当前挂起。关闭提醒不影响进程。')
                             else:
                                 title.configure(text=(f'检测到批量删除活动（{event.count} 次）'
                                                       if event.kind == 'deleted' else '检测到目录内修改活动'))

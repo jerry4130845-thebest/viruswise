@@ -9,7 +9,7 @@ import sys
 
 
 DEPENDENCIES = {
-    "gui": ("tkinter", "customtkinter"),
+    "gui": ("nicegui", "webview", "tkinter"),
     "cloud_scan": ("requests",),
     "active_defense": (
         "psutil", "win32serviceutil", "win32service", "win32event",

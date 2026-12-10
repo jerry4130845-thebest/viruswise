@@ -1,11 +1,13 @@
 """Local settings for the persistent NiceGUI desktop."""
+import asyncio
 from collections.abc import Callable, Mapping
+from functools import partial
 
 from nicegui import ui
 
+from core.scanning import CLAMAV_MULTICORE_KEY, clamav_multicore_enabled
 from ui.i18n import LANGUAGE_NAMES, t
-from ui.nicegui_preferences import (THEME_LABELS, desktop_preferences_from_config,
-                                   save_desktop_preferences)
+from ui.nicegui_preferences import DESKTOP_LANGUAGE_KEY, DESKTOP_THEME_KEY, THEME_LABELS, desktop_preferences_from_config
 from utils.config import load_config, save_config
 
 
@@ -13,7 +15,11 @@ AUTO_QUARANTINE_KEY = 'nicegui_auto_quarantine_v1'
 _SENSITIVE_KEY = 'sensitive'
 SAFE_BROWSING_KEY = 'safe_browsing_api_key'
 _PREVIEW_TYPES = {'defense': '主动防御', 'download': '下载扫描', 'manual': '手动扫描'}
-
+_CLOSE_ACTION_KEY = 'nicegui_close_action'
+_CLOSE_ACTIONS = {'exit': '直接退出', 'tray': '收进系统托盘'}
+_AUTOSAVE_OPTIONS = {DESKTOP_LANGUAGE_KEY: LANGUAGE_NAMES, DESKTOP_THEME_KEY: THEME_LABELS,
+                     _CLOSE_ACTION_KEY: _CLOSE_ACTIONS}
+_AUTOSAVE_DELAY = 0.25
 
 
 def _text(chinese: str, english: str) -> str:
@@ -38,7 +44,12 @@ class SettingsPage:
         self._prefs_loaded = False
         self._saved_sensitive = False
         self._saved_auto = False
+        self._saved_multicore = False
         self._syncing_prefs = False
+        self._syncing_desktop = False
+        self._saved_desktop: dict[str, str] = {}
+        self._pending_desktop: dict[str, str] = {}
+        self._autosave_handle: asyncio.TimerHandle | None = None
         self._on_saved = on_saved
         self._on_popup_preview = on_popup_preview
         with ui.card().classes('vw-card gap-3'):
@@ -61,6 +72,8 @@ class SettingsPage:
                     'flat rounded no-caps'
                 )
         with ui.card().classes('vw-card gap-3'):
+            self._build_safe_browsing()
+        with ui.card().classes('vw-card gap-3'):
             with ui.row().classes('items-center gap-2'):
                 ui.icon('palette', size='21px').classes('text-primary')
                 ui.label(_text('语言与外观', 'Language and appearance')).classes('text-lg font-semibold')
@@ -69,18 +82,16 @@ class SettingsPage:
                     'outlined options-dense').classes('w-44')
                 self._theme = ui.select({key: t(label) for key, label in THEME_LABELS.items()},
                                         label=t('界面主题 (重启生效)')).props('outlined options-dense').classes('w-56')
-                self._save_appearance_button = ui.button(
-                    _text('保存外观设置', 'Save appearance'), icon='save', on_click=self._save_appearance
-                ).props('rounded unelevated no-caps')
             ui.label(t('语言将在下次启动时生效。')).classes('vw-muted text-sm')
             self._appearance_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with ui.card().classes('vw-card gap-3'):
             ui.label('关闭窗口时').classes('text-lg font-semibold')
-            self._close_action = ui.select({'exit': '直接退出', 'tray': '收进系统托盘'}, value='exit',
-                                           label='点击 × 时').classes('w-56')
-            ui.button('保存关闭行为', on_click=self._save_close_action).props('rounded unelevated no-caps')
-        with ui.card().classes('vw-card gap-3'):
-            self._build_safe_browsing()
+            self._close_action = ui.select(_CLOSE_ACTIONS, label='点击 × 时').classes('w-56')
+            self._close_status = ui.label().props('role=status').classes('vw-muted text-sm')
+        self._desktop_selects = {DESKTOP_LANGUAGE_KEY: self._language, DESKTOP_THEME_KEY: self._theme,
+                                 _CLOSE_ACTION_KEY: self._close_action}
+        for key, select in self._desktop_selects.items():
+            select.on_value_change(partial(self._desktop_changed, key))
         with ui.card().classes('vw-card gap-3'):
             with ui.row().classes('items-center gap-2'):
                 ui.icon('tune', size='21px').classes('text-primary')
@@ -90,15 +101,36 @@ class SettingsPage:
             self._auto = ui.switch('自动处理', value=False, on_change=self._auto_changed)
             ui.label('目前仅支持符合条件的 VirusTotal 手动单文件扫描。ClamAV、文件夹扫描、下载扫描和主动防御复扫不自动隔离；'
                      '不会直接删除文件。').classes('vw-muted text-sm')
+            self._multicore = ui.switch(
+                _text('ClamAV 多核扫描', 'ClamAV multicore scanning'), value=False, on_change=self._multicore_changed)
+            ui.label(_text('默认关闭。仅适用于符合条件的手动 ClamAV 扫描，变更从下次扫描生效。',
+                           'Off by default. Only applies to eligible manual ClamAV scans. '
+                           'Changes take effect from the next scan.')).classes('vw-muted text-sm')
             self._prefs_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with ui.dialog() as self._consent, ui.card().classes('vw-card w-full max-w-md gap-3'):
             with ui.row().classes('w-full items-center justify-between'):
                 ui.label('确认自动处理').classes('text-lg font-semibold')
-                ui.button(icon='close', on_click=self.dismiss_consent).props('flat round dense aria-label=关闭')
+                ui.button(icon='close', on_click=self._consent.close).props('flat round dense aria-label=关闭')
             ui.label('开启自动处理会增大误杀风险，确认开启吗？')
             with ui.row().classes('w-full justify-end gap-2'):
-                ui.button('取消', on_click=self.dismiss_consent).props('flat rounded autofocus')
+                ui.button('取消', on_click=self._consent.close).props('flat rounded autofocus')
                 ui.button('确认开启', on_click=self._confirm_auto).props('rounded unelevated color=negative')
+        with ui.dialog() as self._multicore_consent, ui.card().classes('vw-card w-full max-w-md gap-3'):
+            with ui.row().classes('w-full items-center justify-between'):
+                ui.label(_text('确认开启 ClamAV 多核扫描', 'Enable ClamAV multicore scanning?')).classes(
+                    'text-lg font-semibold')
+                ui.button(icon='close', on_click=self._multicore_consent.close).props(
+                    f'flat round dense aria-label="{_text("关闭", "Close")}"')
+            ui.label(_text(
+                '并行时，每个扫描子进程都会单独加载病毒库。本机曾测得单个子进程峰值工作集约 971 MiB；'
+                '同时运行两个子进程时，扫描进程的内存占用可能接近两倍。CPU 和磁盘竞争可能让小任务更慢。',
+                'Each concurrent scan process loads its own signature database. A previous local test measured '
+                'a peak working set of about 971 MiB for one process. Two processes may use nearly twice as much '
+                'scan-process memory, and CPU and disk contention can make small jobs slower.',
+            ))
+            with ui.row().classes('w-full justify-end gap-2'):
+                ui.button(_text('取消', 'Cancel'), on_click=self._multicore_consent.close).props('flat rounded autofocus')
+                ui.button(_text('确认开启', 'Enable'), on_click=self._confirm_multicore).props('rounded unelevated')
         with ui.card().classes('vw-card gap-3') as self._developer_options:
             ui.label('弹窗预览').classes('text-lg font-semibold')
             ui.label('只显示模拟告警，不执行实际操作。').classes('vw-muted text-sm')
@@ -108,17 +140,6 @@ class SettingsPage:
                 self._preview_button.props('rounded unelevated no-caps')
         self._toggle_developer()
         self.refresh()
-
-    def _save_close_action(self) -> None:
-        mode = self._close_action.value
-        if not isinstance(mode, str) or mode not in ('exit', 'tray'):
-            return
-        try:
-            saved = save_config({'nicegui_close_action': mode}, strict=True) is True
-        except (OSError, UnicodeError, ValueError):
-            saved = False
-        ui.notify('关闭行为已保存。' if saved else '关闭行为保存失败。',
-                  type='positive' if saved else 'negative')
 
     def _build_safe_browsing(self) -> None:
         with ui.row().classes('items-center gap-2'):
@@ -145,15 +166,61 @@ class SettingsPage:
                 'flat rounded no-caps')
         self._sb_input.on('keydown.enter', self._save_safe_browsing, js_handler=submit)
 
-    def _save_appearance(self) -> None:
-        if not self._prefs_loaded or self._restricted:
+    def _can_edit_desktop(self, key: str) -> bool:
+        # The close action has always been available in restricted mode.
+        return self._prefs_loaded and (not self._restricted or key == _CLOSE_ACTION_KEY)
+
+    def _desktop_changed(self, key: str, event) -> None:
+        if self._syncing_desktop:
             return
-        locale, theme = self._language.value, self._theme.value
-        if not save_desktop_preferences(locale, theme):
-            self._appearance_status.set_text(_text('无法保存外观设置，请重试。', 'Could not save appearance settings.'))
+        value = event.value
+        if not self._can_edit_desktop(key) or not isinstance(value, str) or value not in _AUTOSAVE_OPTIONS[key]:
+            self._restore_desktop()
             return
-        self._appearance_status.set_text(_text('已保存，语言和主题将在下次启动时生效。',
-                                               'Saved. Language and theme apply after restarting.'))
+        if value == self._saved_desktop[key]:
+            self._pending_desktop.pop(key, None)
+        else:
+            self._pending_desktop[key] = value
+        self._cancel_autosave()
+        if self._pending_desktop:
+            self._autosave_handle = asyncio.get_running_loop().call_later(_AUTOSAVE_DELAY, self._flush_desktop)
+        status = self._close_status if key == _CLOSE_ACTION_KEY else self._appearance_status
+        pending = any((field == _CLOSE_ACTION_KEY) == (key == _CLOSE_ACTION_KEY) for field in self._pending_desktop)
+        status.set_text(_text('正在保存…', 'Saving…') if pending else '')
+
+    def _cancel_autosave(self) -> None:
+        if self._autosave_handle is not None:
+            self._autosave_handle.cancel()
+            self._autosave_handle = None
+
+    def _restore_desktop(self) -> None:
+        self._syncing_desktop = True
+        try:
+            for key, select in self._desktop_selects.items():
+                if not select.is_deleted:
+                    select.set_value(self._pending_desktop.get(key, self._saved_desktop[key]))
+        finally:
+            self._syncing_desktop = False
+
+    def _flush_desktop(self) -> None:
+        self._autosave_handle = None
+        patch, self._pending_desktop = self._pending_desktop, {}
+        if not patch:
+            return
+        try:
+            saved = save_config(patch, strict=True) is True
+        except (OSError, UnicodeError, ValueError):
+            saved = False
+        if saved:
+            self._saved_desktop.update(patch)
+        else:
+            self._restore_desktop()
+        failed = _text('无法保存，已恢复上次保存的设置。', 'Could not save. The last saved settings were restored.')
+        if (DESKTOP_LANGUAGE_KEY in patch or DESKTOP_THEME_KEY in patch) and not self._appearance_status.is_deleted:
+            self._appearance_status.set_text(_text('已保存，语言和主题将在下次启动时生效。',
+                                                   'Saved. Language and theme apply after restarting.') if saved else failed)
+        if _CLOSE_ACTION_KEY in patch and not self._close_status.is_deleted:
+            self._close_status.set_text(_text('关闭行为已保存。', 'Close behavior saved.') if saved else failed)
 
     def _set_safe_browsing_status(self, config: Mapping[str, object] | None) -> None:
         value = config.get(SAFE_BROWSING_KEY) if config is not None else None
@@ -209,11 +276,12 @@ class SettingsPage:
             self._on_popup_preview(kind)
 
     def dismiss_consent(self) -> None:
-        """Close the prompt without saving (also safe to call when navigating away)."""
+        """Close scanning prompts without saving, including when navigating away."""
         self._consent.close()
+        self._multicore_consent.close()
 
     def refresh(self) -> None:
-        """Reload saved preferences and key presence; discard unsaved input."""
+        """Reload saved preferences and key presence; discard unsaved key input."""
         self.dismiss_consent()
         self._replacement.set_value('')
         if self._sb_input.client.has_socket_connection:
@@ -224,23 +292,15 @@ class SettingsPage:
         except (OSError, UnicodeError, ValueError):
             config = None
         self._prefs_loaded = config is not None
-        close_mode = (config or {}).get('nicegui_close_action')
-        self._close_action.set_value('tray' if close_mode == 'tray' else 'exit')
-        appearance = desktop_preferences_from_config(config or {})
-        self._language.set_value(appearance.locale)
-        self._theme.set_value(appearance.theme)
-        can_edit = self._prefs_loaded and not self._restricted
-        self._language.set_enabled(can_edit)
-        self._theme.set_enabled(can_edit)
-        self._save_appearance_button.set_enabled(can_edit)
-        self._appearance_status.set_text(_text('无法读取界面偏好。', 'Could not read appearance settings.')
-                                         if config is None else '')
+        self._refresh_desktop(config)
         self._set_safe_browsing_status(config)
         self._saved_sensitive = config is not None and config.get(_SENSITIVE_KEY) is True
         self._saved_auto = config is not None and auto_quarantine_enabled(config)
+        self._saved_multicore = config is not None and clamav_multicore_enabled(config)
         self._restore_switches()
         self._sensitive.set_enabled(self._prefs_loaded and not self._restricted)
         self._auto.set_enabled(self._prefs_loaded and not self._restricted)
+        self._multicore.set_enabled(self._prefs_loaded and not self._restricted)
         if config is None:
             self._status.set_text('无法读取密钥配置')
             self._prefs_status.set_text('无法读取扫描设置，不能保存偏好。')
@@ -248,11 +308,32 @@ class SettingsPage:
             self._status.set_text('已配置' if config.get('apikey', '').strip() else '未配置')
             self._prefs_status.set_text('受限模式下仅可查看扫描偏好。' if self._restricted else '')
 
+    def _refresh_desktop(self, config: Mapping[str, object] | None) -> None:
+        if config is not None or not self._saved_desktop:
+            appearance = desktop_preferences_from_config(config or {})
+            self._saved_desktop = {DESKTOP_LANGUAGE_KEY: appearance.locale, DESKTOP_THEME_KEY: appearance.theme,
+                                   _CLOSE_ACTION_KEY: 'tray' if (config or {}).get(_CLOSE_ACTION_KEY) == 'tray' else 'exit'}
+        # Keep queued user edits across navigation and key saves, but never
+        # turn a failed read or a programmatic refill into a write.
+        self._pending_desktop = {key: value for key, value in self._pending_desktop.items()
+                                 if config is not None and value != self._saved_desktop[key]}
+        if not self._pending_desktop:
+            self._cancel_autosave()
+        self._restore_desktop()
+        for key, select in self._desktop_selects.items():
+            select.set_enabled(self._can_edit_desktop(key))
+        pending = _text('正在保存…', 'Saving…')
+        unreadable = _text('无法读取设置，不能保存。', 'Could not read settings. Changes cannot be saved.')
+        appearance_pending = any(key != _CLOSE_ACTION_KEY for key in self._pending_desktop)
+        self._appearance_status.set_text(unreadable if config is None else pending if appearance_pending else '')
+        self._close_status.set_text(unreadable if config is None else pending if _CLOSE_ACTION_KEY in self._pending_desktop else '')
+
     def _restore_switches(self) -> None:
         self._syncing_prefs = True
         try:
             self._sensitive.set_value(self._saved_sensitive)
             self._auto.set_value(self._saved_auto)
+            self._multicore.set_value(self._saved_multicore)
         finally:
             self._syncing_prefs = False
 
@@ -280,9 +361,31 @@ class SettingsPage:
     def _confirm_auto(self) -> None:
         if not self._consent.value:
             return
-        self.dismiss_consent()
+        self._consent.close()
         if self._prefs_loaded and not self._restricted and not self._saved_auto:
             self._save_preference(AUTO_QUARANTINE_KEY, True)
+            self._restore_switches()
+
+    def _multicore_changed(self, event) -> None:
+        if self._syncing_prefs:
+            return
+        # Do not display an enabled preference until consent is saved.
+        self._restore_switches()
+        if (not self._prefs_loaded or self._restricted or type(event.value) is not bool
+                or event.value == self._saved_multicore):
+            return
+        if event.value:
+            self._multicore_consent.open()
+        else:
+            self._save_preference(CLAMAV_MULTICORE_KEY, False)
+            self._restore_switches()
+
+    def _confirm_multicore(self) -> None:
+        if self._multicore_consent.value is not True:
+            return
+        self._multicore_consent.close()
+        if self._prefs_loaded and not self._restricted and not self._saved_multicore:
+            self._save_preference(CLAMAV_MULTICORE_KEY, True)
             self._restore_switches()
 
     def _save_preference(self, key: str, value: bool) -> None:
@@ -295,6 +398,8 @@ class SettingsPage:
             return
         if key == _SENSITIVE_KEY:
             self._saved_sensitive = value
+        elif key == CLAMAV_MULTICORE_KEY:
+            self._saved_multicore = value
         else:
             self._saved_auto = value
         self._prefs_status.set_text('扫描偏好已保存。')

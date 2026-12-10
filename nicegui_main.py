@@ -14,6 +14,7 @@ import sys
 _HOST = '127.0.0.1'
 _ERROR_CANCELLED = 1223
 _SEE_MASK_NOASYNC = 0x00000100
+_HANDOFF_TIMEOUT_MS = 15_000
 
 
 class _ShellExecuteInfo(ctypes.Structure):
@@ -28,17 +29,17 @@ class _ShellExecuteInfo(ctypes.Structure):
     ]
 
 
-def _request_elevation():
+def _request_elevation(handoff):
     from main import DESKTOP_ELEVATED, ENTRY_SCRIPT, PROJECT_ROOT
 
     executable = Path(sys.executable).resolve()
     if getattr(sys, 'frozen', False):
         directory = str(executable.parent)
-        args = [DESKTOP_ELEVATED]
+        args = [DESKTOP_ELEVATED, handoff]
     else:
         # Ignore Python environment overrides and user-site packages on relaunch.
         directory = PROJECT_ROOT
-        args = ['-E', '-s', '-B', ENTRY_SCRIPT, DESKTOP_ELEVATED]
+        args = ['-E', '-s', '-B', ENTRY_SCRIPT, DESKTOP_ELEVATED, handoff]
     info = _ShellExecuteInfo(cbSize=ctypes.sizeof(_ShellExecuteInfo), fMask=_SEE_MASK_NOASYNC,
                              lpVerb='runas', lpFile=str(executable), lpDirectory=directory, nShow=1)
     info.lpParameters = list2cmdline(args)
@@ -62,19 +63,59 @@ def _has_webview2():
     return initialize('edgechromium').renderer == 'edgechromium'
 
 
-def launch_desktop(*, elevated, relaunched=False):
+def launch_desktop(*, elevated, relaunched=False, handoff=None):
+    from core.desktop_single_instance import DesktopBusy, DesktopLease, InvalidHandoff
+
+    try:
+        if handoff is None:
+            lease = DesktopLease.reserve()
+        else:
+            if not elevated:
+                raise InvalidHandoff
+            lease = DesktopLease.accept(handoff)
+    except DesktopBusy:
+        # No cross-user or cross-integrity window targeting. In particular,
+        # never trust a window title/PID or launch a browser to restore it.
+        ctypes.windll.user32.MessageBoxW(
+            None, '此 Windows 会话中的 VirusWise 已启动或正在启动。请切换到现有窗口；'
+            '如果已收进系统托盘，请从 VirusWise 托盘图标打开。', 'VirusWise', 0x40)
+        return 0
+    except InvalidHandoff:
+        return _fail('管理员启动交接无效或已结束。请从原入口重新打开 VirusWise。')
+    except OSError as exc:
+        return _fail(f'无法确认此 Windows 会话是否已有 VirusWise 桌面，已停止启动。\n\n{exc}')
+
+    with lease:
+        try:
+            return _launch_reserved(lease, elevated=elevated, relaunched=relaunched)
+        except OSError as exc:
+            return _fail(f'无法完成 VirusWise 桌面启动交接。\n\n{exc}')
+
+
+def _launch_reserved(lease, *, elevated, relaunched):
     reason = None
     if not elevated:
         if relaunched:
             reason = '管理员启动未获得管理员权限。'
         else:
+            ticket = lease.arm()
             try:
-                _request_elevation()
-                return 0
+                _request_elevation(ticket)
             except OSError as exc:
                 error = getattr(exc, 'winerror', None)
                 reason = ('你没有授予管理员权限。' if error == _ERROR_CANCELLED else
                           '无法请求管理员权限。' if not error else f'无法请求管理员权限（Windows 错误 {error}）。')
+            else:
+                if lease.child_ready(_HANDOFF_TIMEOUT_MS):
+                    return 0
+                reason = '管理员启动未在限时内完成交接。'
+
+            # Win the original one-shot signal before starting a restricted
+            # desktop. A delayed child then cannot claim this reservation.
+            if not lease.cancel_handoff():
+                if lease.child_ready(1_000):
+                    return 0
+                return _fail('管理员启动交接未能确认。请等待现有启动结束后再试。')
 
     # Do not import project paths (which initialize runtime dirs) before UAC.
     # Never redirect a protected installation to a second data directory.
@@ -93,7 +134,7 @@ def launch_desktop(*, elevated, relaunched=False):
             from utils.paths import BASE_DIR
 
             os.chdir(BASE_DIR)
-            return _run_desktop(restricted_reason=reason)
+            return _run_desktop(restricted_reason=reason, lease=lease)
     except Exception as exc:
         traceback.print_exc()
         prefix = f'{reason}\n\n' if reason else ''
@@ -145,7 +186,7 @@ class _DesktopAccess:
             await PlainTextResponse('Not found', status_code=404)(scope, receive, send)
 
 
-def _run_desktop(*, restricted_reason):
+def _run_desktop(*, restricted_reason, lease):
     from nicegui import app, ui
 
     from core.download_inbox_launch import DISABLED_REASON
@@ -164,7 +205,8 @@ def _run_desktop(*, restricted_reason):
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
     from ui.nicegui_tray import install_tray
 
-    app.native.start_args.update(gui='edgechromium', private_mode=True, debug=False, func=install_tray)
+    app.native.start_args.update(gui='edgechromium', private_mode=True, debug=False,
+                                 func=lease.native_callback(install_tray))
 
     async def navigate_when_bound():
         from nicegui.server import Server

@@ -42,7 +42,7 @@ analysis = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['ui.app', 'ui.download_inbox', 'browser_host_bootstrap',
+    excludes=['browser_host_bootstrap',
               'core.browser_loopback', 'core.browser_relay', 'core.download_inbox_session'],
     noarchive=False,
 )

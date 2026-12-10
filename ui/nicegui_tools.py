@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from html import escape
 from threading import Event
 
 from nicegui import ui
@@ -36,8 +37,11 @@ def _status(text):
 
 
 def _button(text, icon, callback, *, flat=False):
-    return ui.button(text, icon=icon, on_click=callback).props(
-        'rounded no-caps flat' if flat else 'rounded no-caps unelevated')
+    with ui.button(on_click=callback).classes('vw-tool-btn').props(
+            'rounded no-caps flat' if flat else 'rounded no-caps unelevated') as button:
+        ui.icon(icon, size='20px').classes('vw-tool-icon').props('aria-hidden=true')
+        ui.html(escape(text), tag='span').classes('vw-tool-label')
+    return button
 
 
 class ToolsPage:
@@ -84,7 +88,7 @@ class ToolsPage:
             _status(f'当前为受限模式，不能运行这些小工具。{self._restricted_reason}')
         self._tool_buttons = []
         for label, icon, reason, callback in (
-            ('创建桌面快捷方式', 'add_to_desktop', '创建旧版桌面启动脚本；不会覆盖已有文件。',
+            ('创建桌面快捷方式', 'desktop_windows', '创建旧版桌面启动脚本；不会覆盖已有文件。',
              lambda: self._start_tool(nicegui_legacy_tools.create_shortcut, '未能创建桌面启动脚本。')),
             ('打开隔离区文件夹', 'folder_open', '只打开已存在的旧版隔离目录。',
              lambda: self._start_tool(nicegui_legacy_tools.open_quarantine, '未能安全打开旧版隔离目录。')),

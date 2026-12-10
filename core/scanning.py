@@ -18,6 +18,13 @@ from uuid import uuid4
 
 BASE_URL = "https://www.virustotal.com/api/v3"
 MAX_UPLOAD_SIZE = 30 * 1024 * 1024
+CLAMAV_MULTICORE_KEY = "nicegui_clamav_multicore"
+
+
+def clamav_multicore_enabled(config):
+    """Read explicit opt-in without treating other non-empty values as true."""
+    value = config.get(CLAMAV_MULTICORE_KEY)
+    return value is True or (type(value) is str and value == "1")
 
 
 # 说明：下面名为 ScanError 的类负责实现本模块中的一项具体功能。
@@ -273,7 +280,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
               sensitive=False, poll_attempts=None, logger=None,
               clamav_engine_dir=None, clamav_database_dir=None, clamav_scope=None,
-              authorize_archives=None, collect_disposition=False):
+              authorize_archives=None, collect_disposition=False, clamav_parallel=False):
     """Scan a file/directory with the explicit engine; never fall back.
 
     ClamAV requires explicit engine and database directories and no network,
@@ -282,8 +289,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     "custom" requires a nonempty tuple of absolute Windows drive paths.
     The optional ClamAV authorize_archives callback is the only interactive
     preflight hook; it must return True to permit archive extraction.
-    collect_disposition opts in to evidence on eligible physical ClamAV hits;
-    it does not authorize any action on those files.
+    clamav_parallel opts in to bounded CPU parallelism for ClamAV only.
     collect_disposition opts in to evidence on eligible physical ClamAV hits;
     it does not authorize any action on those files.
 
@@ -296,7 +302,10 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
 
     on_event receives dictionaries with type=start/result/complete and scan_id;
     result events include result, complete events include status. ClamAV also
-    emits progress with stage, scanned, total (or None), skipped, hits, current.
+    emits progress with stage (preflight/inventory/loading/scan), scanned,
+    total (None until the inventory is sealed), skipped, hits, current and
+    current_kind (file/batch/None). current is a confirmed file or batch directory,
+    never inferred from volume statistics. The report exposes localized reasons.
     Callbacks run synchronously and should not block or raise. Deadline is shared by traversal,
     hashing, lookup, upload and polls; in-flight blocking I/O is cooperative only.
     """
@@ -304,6 +313,10 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
         raise ScanError("engine must be vt (virustotal) or clamav")
     engine = 'vt' if engine.lower() in ('vt', 'virustotal') else engine.lower()
     _authorize(engine, allow_network, allow_upload, allow_system_effects)
+    if type(clamav_parallel) is not bool:
+        raise ScanError("clamav_parallel must be a boolean")
+    if clamav_parallel and engine != 'clamav':
+        raise ScanError("ClamAV parallelism requires the ClamAV engine")
     if engine == 'clamav':
         if not clamav_engine_dir or not clamav_database_dir:
             raise ScanError("ClamAV requires both engine and database directories")
@@ -376,12 +389,14 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                                  cancel_event=cancel, logger=logger, scope=clamav_scope,
                                  on_progress=(lambda **data: emit('progress', **data)) if on_event else None,
                                  authorize_archives=authorize_archives,
-                                  **({"collect_disposition": True} if collect_disposition is True else {}))
+                                 **({"collect_disposition": True} if collect_disposition is True else {}),
+                                 **({"parallel": True} if clamav_parallel else {}))
             status = report['status']
             message = report.get('message') or 'ClamAV 未返回可用说明'
             clamav_details = {key: report[key] for key in (
                 'engine_version', 'database', 'statistics', 'issues', 'exit_code',
-                'volumes', 'skip_counts', 'skip_examples') if key in report}
+                'volumes', 'skip_counts', 'skip_examples', 'reasons', 'scan_mode',
+                'parallel_fallback_reason') if key in report}
             daily = clamav_details.get('database', {}).get('daily.cvd')
             if daily:
                 message += f" 日库版本：{daily['version']}（{daily['build_time'][:10]} UTC）。"
@@ -400,6 +415,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                 display_path = ('全盘' if clamav_scope == 'full' else
                                 '自定义范围' if clamav_scope == 'custom' else path)
                 item = _result(task, display_path, status, verdict, 'ClamAV')
+                item['result_kind'] = 'scan_summary'
                 item['type'] = message
                 results.append(item)
                 emit('result', result=item)

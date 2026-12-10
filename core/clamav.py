@@ -13,20 +13,24 @@ import ntpath
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import struct
 import subprocess
 import time
 import uuid
-from collections import Counter, OrderedDict
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from threading import Event, Lock
 
 _MAX_ENTRIES = 4096  # protected installation tree, not scan coverage
 _BATCH_FILES = 1024
 _BATCH_DIRECTORIES = 1024
 _MAX_BATCHES = 65536
-_DEDUP_FILES = 65536
+_INVENTORY_PAGES = 262144  # 1 GiB in the task-private scratch directory
+_MAX_INVENTORY_ENTRIES = 8_000_000  # visits, including skipped and repeated entries
 _SKIP_EXAMPLES = 32
 _MAX_DIR_DEPTH = 128
 _MIB = 1024 * 1024
@@ -38,6 +42,7 @@ _BATCH_BYTES_FLOOR = 64 * _MIB
 _BATCH_FILES_FLOOR = 128
 _MAX_OUTPUT = 2 * 1024 * 1024
 _MAX_PROCESS_MEMORY = 2 * 1024 * 1024 * 1024
+_PARALLEL_MEMORY = 2 * _MAX_PROCESS_MEMORY + 512 * _MIB  # two ceilings plus system headroom
 _MAX_THREATS = 256
 _ENGINE_VERSION = "1.5.5"
 _DATABASES = ("main.cvd", "daily.cvd", "bytecode.cvd")
@@ -64,6 +69,28 @@ _MESSAGES = {
     "target_changed": "扫描目标发生变化",
     "archive_cleanup_error": "无法清理本次扫描的临时解包目录",
     "archive_setup_error": "无法安全建立临时解包目录",
+    "archive_declined": "未授权扫描归档",
+    "archive_authorization_error": "无法确认归档扫描授权",
+    "archive_limit": "归档或内容超过引擎扫描限制",
+    "broken_content": "内容损坏或引擎无法完整解析",
+    "encrypted": "文件或内容已加密",
+    "file_size_limit": "文件超过 1 GiB",
+    "too_small_to_scan": "文件不超过 5 字节，引擎不扫描",
+    "unreadable_or_unsafe_entry": "条目无法安全读取（权限、链接或类型不受支持）",
+    "directory_limit": "目录深度超限",
+    "unsupported_volume_mount": "不支持无盘符的卷挂载点",
+    "volume_enumeration_error": "无法完整枚举卷挂载点",
+    "inventory_limit": "清点达到安全上限，未建立完整清单",
+    "inventory_storage_error": "无法安全读写本次扫描清单",
+    "incomplete_coverage": "引擎输出未确认全部清单项",
+    "engine_unreadable": "引擎无法读取文件",
+    "engine_errors": "引擎报告扫描错误",
+    "engine_diagnostic": "引擎报告未识别的诊断",
+    "invalid_output": "引擎输出无效或截断",
+    "database_error": "引擎报告病毒库校验或加载错误",
+    "stale_database": "引擎报告病毒库超过 7 天未更新",
+    "threat_limit": "命中明细达到显示上限",
+    "unfinished_batch": "已列入批次但未完成扫描",
 }
 
 
@@ -542,7 +569,7 @@ class _Windows:
                     # failed cleanup, and don't hide scan/cancel progress.
                     issues.add("archive_cleanup_error")
 
-    def run(self, exe, args, cwd, deadline, cancel_event, *, on_output=None, extraction=False):
+    def run(self, exe, args, cwd, deadline, cancel_event, *, on_output=None, extraction=False, children=None):
         """Launch suspended, contain before executing, and drain a bounded pipe."""
         c, w, k = self.c, self.w, self.kernel
         D, H, P, U = w.DWORD, w.HANDLE, c.c_void_p, c.c_size_t
@@ -614,6 +641,8 @@ class _Windows:
             self.require(k.AssignProcessToJobObject(job, proc.process))
             _check(deadline, cancel_event)
             self.require(k.ResumeThread(proc.thread) != 0xFFFFFFFF)
+            if children is not None:
+                children.started(proc.process, k.WaitForSingleObject)
             while True:
                 _check(deadline, cancel_event)
                 available = D()
@@ -652,9 +681,11 @@ class _Windows:
             if job:
                 k.CloseHandle(job)
             if proc.process:
-                # Extraction scratch must outlive all child file operations,
-                # including asynchronous termination on cancellation/timeout.
-                k.WaitForSingleObject(proc.process, 0xFFFFFFFF if extraction else 1000)
+                # Extraction and reused worker slots must outlive all child
+                # operations, including asynchronous termination.
+                k.WaitForSingleObject(proc.process, 0xFFFFFFFF if extraction or children is not None else 1000)
+                if children is not None:
+                    children.finished(proc.process)
             if attributes is not None:
                 k.DeleteProcThreadAttributeList(attributes)
             for handle in (proc.thread, proc.process, read, write, input_read, input_write):
@@ -885,12 +916,39 @@ def _inventory(win, target, volume, check, skip, visit, excluded):
         yield from walk(target, None, 0)
 
 
+def _file_stamp(win, h, info):
+    ident = win.identity(h, info)
+    stamp = struct.pack("<7Q", *_snapshot(info))
+    if ident is None:
+        return stamp, None
+    return stamp, struct.pack("<24s3qQ", *ident)
+
+
+@contextmanager
+def _inventory_store(scratch):
+    # This is disposable task state, never resumed or shared. Keep both the
+    # page cache and on-disk size bounded, without a rollback/WAL side file.
+    with closing(sqlite3.connect(ntpath.join(scratch, "inventory.sqlite"), timeout=0)) as db:
+        db.executescript(f"""
+            PRAGMA page_size = 4096;
+            PRAGMA max_page_count = {_INVENTORY_PAGES};
+            PRAGMA cache_size = -4096;
+            PRAGMA journal_mode = OFF;
+            CREATE TABLE candidates (
+                seq INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, volume TEXT NOT NULL,
+                stamp BLOB NOT NULL, identity BLOB, archive INTEGER NOT NULL
+            );
+            CREATE TABLE selected (seq INTEGER PRIMARY KEY, physical BLOB UNIQUE);
+        """)
+        yield db
+
+
 class _Batch:
     """Pin all listed payloads AND ancestors until clamscan finishes."""
 
     def __init__(self):
         self.stack = ExitStack()
-        self.directories, self.files, self.identities = set(), {}, set()
+        self.directories, self.files = set(), {}
         self.bytes = 0
         self.file_limit, self.byte_limit = _batch_budgets(0)
 
@@ -898,11 +956,9 @@ class _Batch:
         self.stack.close()
         self.directories.clear()
         self.files.clear()
-        self.identities.clear()
         self.bytes = 0
 
-    def add(self, win, candidate, volume, check, seen, *, archive_skip):
-        """A failed or duplicate candidate doesn't take up space in the batch."""
+    def add(self, win, candidate, volume, stamp, identity, check, *, archives):
         with ExitStack() as holder:
             dirs = set()
             for parent in reversed(tuple(_parents(candidate))):
@@ -911,20 +967,10 @@ class _Batch:
                     win.lock(parent, volume, holder, directory=True)
                     dirs.add(parent)
             h, info, path = win.lock(candidate, volume, holder, directory=False)
-            path = _path(path)  # validate the canonical spelling yielded by Windows too
-            issue = _eligible(info)
-            if issue:
-                return issue
-            if archive_skip and _archive_candidate(path, win.read_prefix(h)):
-                return archive_skip
+            if (_path(path) != candidate or _file_stamp(win, h, info) != (stamp, identity)
+                    or _eligible(info) or (not archives and _archive_candidate(path, win.read_prefix(h)))):
+                return "target_changed"
             check()
-            key = win.identity(h, info)
-            identity = (volume, key) if key is not None else None
-            if identity in seen:
-                seen.move_to_end(identity)
-                return "duplicate"
-            if identity in self.identities or path in self.files:
-                return "duplicate"  # same path is still pinned even without a physical ID
             size = _size(info)
             if self.files and (len(self.files) >= self.file_limit or self.bytes + size > self.byte_limit
                                or len(self.directories) + len(dirs) > _BATCH_DIRECTORIES):
@@ -933,11 +979,9 @@ class _Batch:
             self.stack.enter_context(holder.pop_all())
             self.bytes += size
             self.directories.update(dirs)
-            self.files[path] = h, _snapshot(info), identity
-            if identity is not None:
-                self.identities.add(identity)
+            ident = win.identity(h, info)
+            self.files[path] = h, _snapshot(info), (volume, ident) if ident is not None else None
             return None
-
 
 
 _SCAN_OPTIONS = (
@@ -1152,6 +1196,29 @@ def _disposition_identity(win, path, handle, before, pinned, engine_digest, chec
     return None
 
 
+class _Children:
+    """Per-task lifetime observations; owns no process handles or scan results."""
+
+    def __init__(self, cancel_event):
+        self.cancel_event, self.abort, self.overlap = cancel_event, Event(), Event()
+        self.lock, self.active = Lock(), set()
+
+    def is_set(self):
+        # Local abort never changes the caller's cancellation event.
+        return self.abort.is_set() or (self.cancel_event is not None and self.cancel_event.is_set())
+
+    def started(self, process, wait_for_process):
+        with self.lock:
+            if wait_for_process(process, 0) == 258 and any(
+                    wait_for_process(peer, 0) == 258 for peer in self.active):
+                self.overlap.set()
+            self.active.add(process)
+
+    def finished(self, process):
+        with self.lock:
+            self.active.discard(process)
+
+
 class _Scan:
     def __init__(self, on_progress, *, collect_disposition=False):
         self.collect_disposition = collect_disposition
@@ -1159,22 +1226,24 @@ class _Scan:
         self.progress_stage, self.last_progress = None, -math.inf
         self.statistics = dict.fromkeys(_SUMMARY.values())
         self.statistics.update(expected_files=0, skipped_files=0, confirmed_files=0,
-                               hit_files=0, duplicate_files=0, batches=0, dedup_evicted=0)
+                               hit_files=0, duplicate_files=0, batches=0, dedup_evicted=0,
+                               total_files=None, unconfirmed_files=None)
         self.issues, self.threats, self.database = set(), [], {}
         self.skip_counts, self.skip_examples, self.volumes = Counter(), [], {}
         self.exit_code = self.engine_version = self.current = None
-        self.seen = OrderedDict()
-        self.batch = _Batch()
+        self.scan_mode, self.parallel_fallback_reason = "serial", None
 
-    def progress(self, stage, *, force=False, total=None):
+    def progress(self, stage, *, force=False, current=None, current_kind=None):
         if self.on_progress is None:
             return
         now = time.monotonic()
         if force or stage != self.progress_stage or now - self.last_progress >= 0.25:
             self.last_progress, self.progress_stage = now, stage
-            self.on_progress(stage=stage, scanned=self.statistics["confirmed_files"], total=total,
+            self.on_progress(stage=stage, scanned=self.statistics["confirmed_files"],
+                             total=self.statistics["total_files"],
                              skipped=self.statistics["skipped_files"], hits=self.statistics["hit_files"],
-                             current=self.current)
+                             current=current, current_kind=current_kind, scan_mode=self.scan_mode,
+                             parallel_fallback_reason=self.parallel_fallback_reason)
 
     def counters(self):
         return self.volumes.setdefault(self.current, dict(scanned=0, skipped=0, hits=0, duplicate_files=0))
@@ -1193,10 +1262,21 @@ class _Scan:
             self.issues.add(note)
         verdict = "malicious" if self.threats else "not_flagged" if status == "completed" else "unknown"
         s = self.statistics
-        counts = f"已扫描 {s['confirmed_files']:,} 项 · 命中 {s['hit_files']:,} · 跳过 {s['skipped_files']:,}"
+        scanned = f"{s['confirmed_files']:,}"
+        if s["total_files"] is not None:
+            s["unconfirmed_files"] = s["total_files"] - s["confirmed_files"]
+            scanned += f"/{s['total_files']:,}"
+        counts = f"已扫描 {scanned} 项 · 命中 {s['hit_files']:,} · 跳过 {s['skipped_files']:,}"
+        reasons = [{"code": issue, "label": _MESSAGES.get(issue, issue), "count": self.skip_counts.get(issue)}
+                   for issue in sorted(self.issues)]
         label = _MESSAGES.get(note) or {"completed": "扫描完成", "partial": "扫描不完整",
                                         "failed": "扫描失败", "unavailable": "扫描不可用"}[status]
-        message = label if status == "cancelled" else f"{label} · {counts}"
+        message = f"{label} · {counts}"
+        if reasons:
+            details = [r["label"] + (f"（{r['count']:,}）" if r["count"] is not None else "")
+                       for r in reasons if r["code"] != note or r["count"] is not None]
+            if details:
+                message += "；原因：" + "、".join(details)
         if logger is not None:
             try:
                 log = logger if callable(logger) else logger.debug
@@ -1206,12 +1286,11 @@ class _Scan:
         return dict(status=status, verdict=verdict, message=message, threats=self.threats,
                     exit_code=self.exit_code, statistics=s, database=self.database,
                     engine_version=self.engine_version, issues=sorted(self.issues), volumes=self.volumes,
-                    skip_counts=dict(self.skip_counts), skip_examples=self.skip_examples)
+                    skip_counts=dict(self.skip_counts), skip_examples=self.skip_examples, reasons=reasons,
+                    scan_mode=self.scan_mode, parallel_fallback_reason=self.parallel_fallback_reason)
 
-    def targets(self, win, path, scope, check, *, preflight=False):
-        if scope == "full" and preflight:
-            yield from win.fixed_roots(check)
-        elif scope == "full":
+    def targets(self, win, path, scope, check):
+        if scope == "full":
             try:
                 with closing(win.folder_mounts(check)) as mounts:
                     for mount in mounts:
@@ -1225,58 +1304,91 @@ class _Scan:
         else:
             yield path
 
-    def authorize(self, win, path, scope, check, callback):
-        self.progress("preflight")
-        if callback is None:
-            return False
+    def inventory(self, db, win, path, scope, scratch, check):
+        self.progress("inventory")
+        excluded = {ntpath.normcase(scratch)}
+        found_archive = False
+        visits = 0
 
-        def ignored(*_):
-            pass  # the real inventory accounts for every skip exactly once
+        def visit():
+            nonlocal visits
+            visits += 1
+            if visits > _MAX_INVENTORY_ENTRIES:
+                raise _Stop("partial", "inventory_limit")
+            self.progress("inventory")
 
-        found = False
-        try:
-            with closing(self.targets(win, path, scope, check, preflight=True)) as selections:
-                for target in selections:
-                    check()
-                    try:
-                        target = _path(target)
-                        self.current = drive = target[:3]
-                        volume = win.volume(drive)
-                    except (OSError, TypeError, ValueError):
-                        continue
-                    with closing(_inventory(win, target, volume, check, ignored,
-                                           lambda: self.progress("preflight"), ())) as files:
-                        for candidate in files:
-                            # Inspect a fixed header, not the payload or any
-                            # nested entry, including in extensionless files.
-                            check()
+        with closing(self.targets(win, path, scope, check)) as selections:
+            for target in selections:
+                check()
+                visit()  # also bound invalid or repeated selections
+                self.current = None
+                try:
+                    target = _path(target)
+                    self.current = target[:3]
+                    volume = win.volume(self.current)
+                    self.counters()
+                except (OSError, TypeError, ValueError):
+                    self.skip("target_unreadable", target if isinstance(target, str) else None)
+                    continue
+                with closing(_inventory(win, target, volume, check, self.skip, visit, excluded)) as files:
+                    for candidate in files:
+                        check()
+                        with ExitStack() as pinned:
                             try:
-                                with ExitStack() as pinned:
-                                    # The suspended inventory generator holds the
-                                    # non-reparse directory chain while we read.
-                                    h, info, _ = win.lock(candidate, volume, pinned, directory=False)
-                                    found = not _eligible(info) and _archive_candidate(candidate, win.read_prefix(h))
+                                # The suspended walk pins the ancestor chain.
+                                h, info, canonical = win.lock(candidate, volume, pinned, directory=False)
+                                canonical = _path(canonical)
+                                issue = _eligible(info)
+                                if issue:
+                                    self.skip(issue, canonical)
+                                    continue
+                                archive = _archive_candidate(canonical, win.read_prefix(h))
+                                stamp, identity = _file_stamp(win, h, info)
                             except (OSError, ValueError):
+                                self.skip("target_unreadable" if candidate == target else
+                                          "unreadable_or_unsafe_entry", candidate)
                                 continue
-                            if found:
-                                break
-                    if found:
-                        break
-        finally:
-            self.current = None
-        if not found:
-            return False
-        check()
-        try:
-            accepted = callback() is True
-        except Exception:
-            self.issues.add("archive_authorization_error")
-            accepted = False
-        check()
-        return accepted
+                        inserted = db.execute("INSERT OR IGNORE INTO candidates(path, volume, stamp, identity, archive) "
+                                              "VALUES (?, ?, ?, ?, ?)", (canonical, volume, stamp, identity, archive))
+                        if not inserted.rowcount:
+                            prior = db.execute("SELECT volume, stamp, identity, archive FROM candidates WHERE path=?",
+                                               (canonical,)).fetchone()
+                            if prior != (volume, stamp, identity, archive):
+                                self.skip("target_changed", canonical)
+                            else:
+                                self.statistics["duplicate_files"] += 1
+                                self.counters()["duplicate_files"] += 1
+                        found_archive |= archive
+        self.current = None
+        db.commit()
+        return found_archive
 
-    def record_batch(self, win, code, output, stop, mapped, metadata, check, *, collect_disposition=False):
-        batch, s = self.batch, self.statistics
+    def seal_inventory(self, db, check, archive_skip):
+        count = 0
+        # Apply consent before physical deduplication: an unapproved archive
+        # suffix must not suppress an eligible non-archive alias of a flat file.
+        for seq, path, volume, identity, archive in db.execute(
+                "SELECT seq, path, volume, identity, archive FROM candidates ORDER BY seq"):
+            check()
+            self.current = path[:3]
+            if archive and archive_skip:
+                self.skip(archive_skip, path)
+            else:
+                key = volume.lower().encode("ascii") + b"\0" + identity if identity is not None else None
+                if db.execute("INSERT OR IGNORE INTO selected VALUES (?, ?)", (seq, key)).rowcount:
+                    count += 1
+                else:
+                    self.statistics["duplicate_files"] += 1
+                    self.counters()["duplicate_files"] += 1
+            self.progress("inventory")
+        self.current = None
+        check()
+        db.commit()
+        self.statistics["total_files"] = count
+
+    def record_batch(self, win, batch, code, output, stop, mapped, metadata, check, *,
+                     collect_disposition=False, directory=None):
+        s = self.statistics
         if code is not None:
             self.exit_code = code if self.exit_code is None else max(self.exit_code, code)
         stats = dict.fromkeys(_SUMMARY.values())
@@ -1325,7 +1437,8 @@ class _Scan:
         # Actual enumerated directories are checked by _inventory; pinned
         # ancestors outside the selection can change unrelated siblings.
         fallback = "engine_unreadable" if "engine_unreadable" in issues else "incomplete_coverage"
-        for file, (h, before, identity) in batch.files.items():
+        last_confirmed = None
+        for file, (h, before, _) in batch.files.items():
             if changed or (file in confirmed and not stopping() and _changed(win, h, before)):
                 if engine_digests is not None:
                     engine_digests.pop(file, None)
@@ -1335,11 +1448,8 @@ class _Scan:
             else:
                 s["confirmed_files"] += 1
                 counters["scanned"] += 1
-                if identity is not None and not stop and version and code in (0, 1) and "invalid_output" not in issues:
-                    self.seen[identity] = None
-                    if len(self.seen) > _DEDUP_FILES:
-                        self.seen.popitem(last=False)
-                        s["dedup_evicted"] += 1
+                last_confirmed = file
+                self.progress("scan", current=file, current_kind="file")
         if engine_digests and status == "completed" and not stop and not changed:
             by_path = {}
             for threat in threats[:remaining]:
@@ -1360,7 +1470,8 @@ class _Scan:
                         threat.update(disposition_identity=by_path[file], sha256=engine_digests[file])
         self.issues.update(issues)
         batch.clear()
-        self.progress("scanning", force=True)
+        self.progress("scan", force=True, current=last_confirmed or directory,
+                      current_kind="file" if last_confirmed else "batch" if directory else None)
         if stop:
             raise _Stop(stop if stop in ("cancelled", "timeout") else "partial", stop)
         if changed:
@@ -1371,50 +1482,128 @@ class _Scan:
                 status = "partial"
             raise _Stop(status, note or "engine_error")
 
-    def run(self, win, path, scope, exe, scratch, args, metadata, deadline, cancel_event, *, extraction, consent):
-        batch, s = self.batch, self.statistics
-        manifest = ntpath.join(scratch, "targets.txt")
-        args = [*args, "--file-list=" + manifest]
-        # Archive mode's FOUND labels can refer to inner content. Do not
-        # request evidence in that mode, even for apparently ordinary files.
-        collect_disposition = self.collect_disposition and extraction is None
-        if collect_disposition:
-            args.extend(("--log-hash=yes", "--hash-alg=sha2-256", "--log-file-type=yes"))
-        excluded = {ntpath.normcase(scratch)}
-        if extraction is not None:
-            excluded.add(ntpath.normcase(extraction))
-        archive_skip = None if extraction is not None else ("archive_setup_error" if consent else "archive_declined")
+    def run(self, db, win, exe, scratch, args, metadata, deadline, cancel_event, *, extraction,
+            secondary_scratch=None):
+        s, batch = self.statistics, _Batch()
+        # One producer and one committer, both on the scan task thread. The
+        # other threads only run contained children and signal output arrival.
+        executor = ThreadPoolExecutor(max_workers=2) if secondary_scratch is not None else None
+        children = _Children(cancel_event) if executor is not None else None
+        slots = [(scratch, extraction)]
+        in_flight = {}
         volume = None
 
         def check():
             _check(deadline, cancel_event)
 
-        def mapped():
+        def mapped(drive, expected):
             try:
-                return win.volume(self.current) == volume
+                return win.volume(drive) == expected
             except (OSError, ValueError):
                 return False
 
+        collect_disposition = self.collect_disposition and extraction is None
+        if collect_disposition:
+            args = [*args, "--log-hash=yes", "--hash-alg=sha2-256", "--log-file-type=yes"]
+
+        def commit(payload, drive, expected, directory, result):
+            code, output, stop = result
+            current, self.current = self.current, drive
+            try:
+                self.record_batch(win, payload, code, output, stop, lambda: mapped(drive, expected),
+                                  metadata, check, collect_disposition=collect_disposition, directory=directory)
+            finally:
+                self.current = current
+
+        def pending_progress():
+            changed = children.overlap.is_set() and self.scan_mode != "parallel"
+            if changed:
+                self.scan_mode = "parallel"
+            for entry in in_flight.values():
+                _, _, _, _, directory, started = entry
+                if started.is_set():
+                    started.clear()
+                    self.progress("scan", force=True, current=directory, current_kind="batch")
+                    changed = False
+            if changed and in_flight:
+                self.progress(self.progress_stage or "loading", force=True)
+
+        def reap(*, block=False):
+            while in_flight:
+                pending_progress()
+                done, _ = wait(in_flight, timeout=0.025 if block else 0, return_when=FIRST_COMPLETED)
+                if done:
+                    # Visit ready results in dispatch order, but never hold a
+                    # finished result behind a still-running sibling.
+                    for job in tuple(in_flight):
+                        if job in done:
+                            finish_job(job)
+                    return
+                if not block:
+                    return
+                check()
+
+        def finish_job(job, *, draining=False):
+            _, payload, drive, expected, directory, _ = in_flight.pop(job)
+            try:
+                result = job.result()
+                if draining and result[2] == "cancelled":
+                    try:
+                        check()
+                    except _Stop as exc:
+                        result = (*result[:2], exc.issue)
+                    else:
+                        result = (*result[:2], "unfinished_batch")
+                commit(payload, drive, expected, directory, result)
+            finally:
+                if payload.files:
+                    current, self.current = self.current, drive
+                    self.skip("unfinished_batch", next(iter(payload.files)), count=len(payload.files))
+                    self.current = current
+                    payload.clear()
+
         def flush():
+            nonlocal batch
             if not batch.files:
                 return
             check()
             if s["batches"] >= _MAX_BATCHES:
                 raise _Stop("partial", "batch_limit")
-            self.progress("loading", force=True)
+            if in_flight:
+                reap()
+            if executor is not None and in_flight and self.parallel_fallback_reason is None:
+                if (os.cpu_count() or 0) < 2 or win.available_memory() < _PARALLEL_MEMORY:
+                    self.parallel_fallback_reason = "insufficient_resources"
+                elif len(slots) == 1:
+                    try:
+                        slots.append(secondary_scratch())
+                    except (OSError, ValueError):
+                        self.parallel_fallback_reason = "scratch_unavailable"
+            if self.parallel_fallback_reason is not None and in_flight:
+                self.progress(self.progress_stage or "loading", force=True)
+                while in_flight:
+                    reap(block=True)
+            busy = {entry[0] for entry in in_flight.values()}
+            slot = 0 if 0 not in busy else 1
+            work, extract = slots[slot]
+            payload = batch
+            directory = ntpath.commonpath([ntpath.dirname(file) for file in payload.files])
+            if not in_flight or self.progress_stage != "scan":
+                self.progress("loading", force=True, current=directory, current_kind="batch")
             check()
-            if not mapped():
+            if not mapped(self.current, volume):
                 raise _Stop("partial", "target_changed")
+            manifest = ntpath.join(work, "targets.txt")
             with open(manifest, "wb") as stream:
-                for file in batch.files:
+                for file in payload.files:
                     check()
                     stream.write(file.encode("utf-8") + b"\n")
-            s["expected_files"] += len(batch.files)
+            child_args = [*args, "--tempdir=" + (extract or work), "--file-list=" + manifest]
+            check()
+            s["expected_files"] += len(payload.files)
             s["batches"] += 1
-            # The Windows pipe may deliver live lines. Change the activity
-            # label once a complete record arrives; keep counts at the last
-            # validated batch until the child summary and snapshots are checked.
-            fragment = b""
+            # Until child output can be validated, show only its batch directory.
+            started, fragment = Event(), b""
 
             def started_scanning(data):
                 nonlocal fragment
@@ -1424,87 +1613,109 @@ class _Scan:
                         file, sep, value = raw.rstrip(b"\r").decode("utf-8").partition(": ")
                     except UnicodeDecodeError:
                         continue
-                    if sep and file in batch.files and (value == "OK" or value.endswith((" FOUND", " ERROR"))):
-                        self.progress("scanning", force=True)
+                    if sep and file in payload.files and (value == "OK" or value.endswith((" FOUND", " ERROR"))):
+                        if executor is not None:
+                            started.set()
+                        else:
+                            self.progress("scan", force=True, current=directory, current_kind="batch")
                         return True
                 return False
 
             options = {"on_output": started_scanning} if self.on_progress is not None else {}
-            if extraction is not None:
+            if extract is not None:
                 options["extraction"] = True
-            code, output, stop = win.run(exe, args, scratch, deadline, cancel_event, **options)
-            self.record_batch(win, code, output, stop, mapped, metadata, check,
-                              collect_disposition=collect_disposition)
-            check()
+            if executor is None:
+                result = win.run(exe, child_args, work, deadline, cancel_event, **options)
+                commit(payload, self.current, volume, directory, result)
+                check()
+            else:
+                try:
+                    job = executor.submit(win.run, exe, child_args, work, deadline, children,
+                                          children=children, **options)
+                except RuntimeError as exc:
+                    raise OSError("Cannot dispatch ClamAV child") from exc
+                in_flight[job] = slot, payload, self.current, volume, directory, started
+                batch = _Batch()
+                if len(in_flight) == 2:
+                    reap(block=True)  # no third pinned batch or pending child
 
-        self.progress("inventory")
         try:
-            with closing(self.targets(win, path, scope, check)) as selections:
-                for target in selections:
-                    check()
-                    try:
-                        target = _path(target)
-                    except (TypeError, ValueError):
-                        self.skip("target_unreadable", None)
-                        continue
-                    drive = target[:3]
-                    if self.current != drive:
-                        flush()
-                        self.current, volume = drive, None
-                        self.counters()
-                        self.progress("inventory", force=scope == "full")
-                    try:
-                        selected_volume = win.volume(drive)
-                    except (OSError, ValueError):
-                        self.skip("target_unreadable", target)
-                        continue
-                    if volume is not None and selected_volume != volume:
+            for candidate, selected_volume, stamp, identity in db.execute(
+                    "SELECT c.path, c.volume, c.stamp, c.identity FROM selected AS s "
+                    "CROSS JOIN candidates AS c ON c.seq=s.seq ORDER BY s.seq"):
+                check()
+                if in_flight:
+                    reap()
+                drive = candidate[:3]
+                if self.current != drive or volume != selected_volume:
+                    flush()
+                    self.current, volume = drive, selected_volume
+                    if not mapped(drive, volume):
                         raise _Stop("partial", "target_changed")
-                    volume = selected_volume
-                    with closing(_inventory(win, target, volume, check, self.skip,
-                                           lambda: self.progress("inventory"), excluded)) as files:
-                        for candidate in files:
-                            while True:
-                                if not batch.files and not batch.bytes:
-                                    batch.file_limit, batch.byte_limit = _batch_budgets(win.available_memory())
-                                try:
-                                    reason = batch.add(win, candidate, volume, check, self.seen, archive_skip=archive_skip)
-                                except (OSError, ValueError):
-                                    reason = "target_unreadable" if candidate == target else "unreadable_or_unsafe_entry"
-                                if reason is not _BATCH_FULL:
-                                    break
-                                flush()
-                            if reason == "duplicate":
-                                s["duplicate_files"] += 1
-                                self.counters()["duplicate_files"] += 1
-                            elif reason:
-                                self.skip(reason, candidate)
-                            elif len(batch.files) >= batch.file_limit or batch.bytes >= batch.byte_limit:
-                                flush()
+                while True:
+                    if not batch.files:
+                        batch.file_limit, batch.byte_limit = _batch_budgets(win.available_memory())
+                    try:
+                        reason = batch.add(win, candidate, volume, stamp, identity, check,
+                                           archives=extraction is not None)
+                    except (OSError, ValueError):
+                        reason = "target_changed"  # was readable when inventoried
+                    if reason is not _BATCH_FULL:
+                        break
+                    flush()
+                if reason:
+                    self.skip(reason, candidate)
+                    self.progress("scan")
+                elif len(batch.files) >= batch.file_limit or batch.bytes >= batch.byte_limit:
+                    flush()
+            if executor is not None and self.parallel_fallback_reason is None and s["batches"] + bool(batch.files) <= 1:
+                self.parallel_fallback_reason = "single_batch" if s["batches"] or batch.files else "no_batches"
+                if not batch.files:
+                    self.progress(self.progress_stage or "loading", force=True)
             flush()
+            while in_flight:
+                reap(block=True)
+            if executor is not None and self.scan_mode == "serial" and self.parallel_fallback_reason is None:
+                self.parallel_fallback_reason = "no_overlap"
+                self.progress(self.progress_stage or "scan", force=True)
             check()
         finally:
-            # Only count observed candidates; the rest of the live tree is unknown.
+            if executor is not None:
+                children.abort.set()
+                executor.shutdown(wait=True)
+                if children.overlap.is_set():
+                    self.scan_mode = "parallel"
+                # Children are reaped before releasing their file and volume
+                # proof. Preserve complete output lines from an aborted peer.
+                for job in tuple(in_flight):
+                    try:
+                        finish_job(job, draining=True)
+                    except (_Stop, OSError, ValueError):
+                        pass  # the dispatch/scan stop remains authoritative
             pending = len(batch.files)
             if pending:
                 self.skip("unfinished_batch", next(iter(batch.files)), count=pending)
             batch.clear()
             if pending:
-                self.progress(self.progress_stage, force=True)
+                self.progress(self.progress_stage or "scan", force=True)
+
 
 
 def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None,
-                scope=None, on_progress=None, authorize_archives=None, interactive=False, collect_disposition=False):
+                scope=None, on_progress=None, authorize_archives=None, interactive=False, collect_disposition=False,
+                parallel=False):
     """Offline scan of default file streams using verified clamscan batches.
 
-    Deadline covers inventory and every child. The rolling physical-ID cache
-    permits rescans when entries are evicted or an identity is unavailable.
-    A skipped subtree counts as one entry; unknown descendants are not counted.
+    Deadline covers inventory and every child. The sealed inventory is the
+    exact denominator for that snapshot, not a count of the live filesystem.
+    Skipped subtrees count as one entry; unknown descendants are not counted.
     A synchronous authorize_archives() must return True to allow archive
     extraction. It is called at most once, before any child starts; the caller
     should honor the same cancellation/deadline while awaiting user input.
     Without consent (including late discoveries), known archives are skipped as
     archive_declined and ClamAV's native archive parsing is disabled.
+    scan_mode records observed overlap, not the requested preference. A non-null
+    parallel_fallback_reason explains serial operation of some or all batches.
     """
     scan = _Scan(on_progress, collect_disposition=collect_disposition is True)
     stage = "unsupported_platform"
@@ -1535,62 +1746,91 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
             root = win.program_files()
             exe, certs = _trusted_engine(win, root, _path(engine_dir), trusted, check)
             databases, metadata = _trusted_databases(win, root, _path(database_dir), trusted, check)
-            stage = "target_unreadable"
-            if scope == "custom":
-                # Replay a caller's one-shot iterable for the actual inventory.
-                def checked_targets():
-                    for target in path:
-                        check()
-                        yield target
-                path = tuple(checked_targets())
-            consent = scan.authorize(win, path, scope, check, authorize_archives)
-            check()
             stage = "setup_error"
-            scan.progress("loading")
             with ExitStack() as scratch_space:
                 if interactive and scope is not None:
                     return finish("unavailable", "setup_error")
                 scratch = scratch_space.enter_context(
                     win.extraction_scratch(check, scan.issues, interactive=True) if interactive else win.scratch(root))
-                extraction = None
-                if consent:
-                    try:
-                        extraction = scratch_space.enter_context(
-                            win.extraction_scratch(check, scan.issues, interactive=interactive))
-                    except (OSError, ValueError):
-                        scan.issues.add("archive_setup_error")  # keep scanning eligible non-archives
-                with open(ntpath.join(scratch, "openssl.cnf"), "xb"):
-                    pass  # no environment- or installation-wide OpenSSL config
-                code, version_output, stop = win.run(exe, ["--version", "--database=" + scratch],
-                                                     scratch, deadline, cancel_event)
-                if stop:
-                    return finish(stop if stop in ("cancelled", "timeout") else "unavailable", stop)
-                version = re.fullmatch(rb"ClamAV ([0-9.]+)(?:/[^\r\n]*)?", version_output.strip())
-                if code != 0 or not version or version[1].decode("ascii") != _ENGINE_VERSION:
-                    return finish("unavailable", "incompatible_engine")
-                budget = _ARCHIVE_SCAN_MIB if extraction is not None else _NORMAL_SCAN_MIB
-                args = [*_SCAN_OPTIONS, "--cvdcertsdir=" + certs, f"--max-scansize={budget}M",
-                        "--tempdir=" + (extraction or scratch),
-                        *("--database=" + db for db in databases)]
-                if extraction is not None:
-                    args.extend(("--scan-archive=yes", "--force-to-disk=yes"))
-                else:
-                    args.append("--scan-archive=no")
-                stage = "engine_error"
-                scan.run(win, path, scope, exe, scratch, args, metadata, deadline, cancel_event,
-                         extraction=extraction, consent=consent)
+                with _inventory_store(scratch) as db:
+                    stage = "target_unreadable"
+                    has_archives = scan.inventory(db, win, path, scope, scratch, check)
+                    check()
+                    consent = False
+                    if has_archives and authorize_archives is not None:
+                        try:
+                            consent = authorize_archives() is True
+                        except Exception:
+                            scan.issues.add("archive_authorization_error")
+                        check()
+                    extraction = None
+                    if consent:
+                        try:
+                            extraction = scratch_space.enter_context(
+                                win.extraction_scratch(check, scan.issues, interactive=interactive))
+                        except (OSError, ValueError):
+                            scan.issues.add("archive_setup_error")  # still scan non-archives
+                    scan.seal_inventory(db, check, None if extraction is not None else
+                                        "archive_setup_error" if consent else "archive_declined")
+                    total = scan.statistics["total_files"]
+                    if parallel is True and total <= 1:
+                        scan.parallel_fallback_reason = ("no_batches" if not total else
+                                                         "single_file" if scope is None else "single_batch")
+                    scan.progress("loading", force=True)
+                    check()
+                    if total:
+                        stage = "setup_error"
+                        with open(ntpath.join(scratch, "openssl.cnf"), "xb"):
+                            pass  # no environment- or installation-wide OpenSSL config
+                        code, version_output, stop = win.run(exe, ["--version", "--database=" + scratch],
+                                                             scratch, deadline, cancel_event)
+                        if stop:
+                            raise _Stop(stop if stop in ("cancelled", "timeout") else "unavailable", stop)
+                        version = re.fullmatch(rb"ClamAV ([0-9.]+)(?:/[^\r\n]*)?", version_output.strip())
+                        if code != 0 or not version or version[1].decode("ascii") != _ENGINE_VERSION:
+                            raise _Stop("unavailable", "incompatible_engine")
+                        budget = _ARCHIVE_SCAN_MIB if extraction is not None else _NORMAL_SCAN_MIB
+                        args = [*_SCAN_OPTIONS, "--cvdcertsdir=" + certs, f"--max-scansize={budget}M",
+                                *("--database=" + db_path for db_path in databases)]
+                        if extraction is not None:
+                            args.extend(("--scan-archive=yes", "--force-to-disk=yes"))
+                        else:
+                            args.append("--scan-archive=no")
+                        stage = "engine_error"
+                        def secondary_scratch():
+                            with ExitStack() as secondary:
+                                work = secondary.enter_context(
+                                    win.extraction_scratch(check, scan.issues, interactive=True)
+                                    if interactive else win.scratch(root))
+                                with open(ntpath.join(work, "openssl.cnf"), "xb"):
+                                    pass
+                                extract = (secondary.enter_context(win.extraction_scratch(
+                                    check, scan.issues, interactive=interactive)) if extraction is not None else None)
+                                scratch_space.enter_context(secondary.pop_all())
+                                return work, extract
+
+                        scan.run(db, win, exe, scratch, args, metadata, deadline, cancel_event, extraction=extraction,
+                                 secondary_scratch=secondary_scratch if parallel is True and total > 1 else None)
         check()
         if not scan.statistics["expected_files"]:
             if scope is None and "target_unreadable" in scan.issues:
                 return finish("failed", "target_unreadable")
             if not scan.issues:
                 return finish("partial", "empty_target")
+        if scan.statistics["confirmed_files"] != scan.statistics["total_files"] and not scan.issues:
+            scan.issues.add("incomplete_coverage")
         if not scan.issues and scan.statistics["confirmed_files"]:
-            scan.progress("scanning", force=True, total=scan.statistics["confirmed_files"])
             return finish("completed")
         return finish("partial")
     except _Stop as exc:
         return finish(exc.status, exc.issue)
+    except sqlite3.Error as exc:
+        try:
+            check()
+        except _Stop as stop:
+            return finish(stop.status, stop.issue)
+        return finish("partial", "inventory_limit" if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+                      else "inventory_storage_error")
     except (OSError, ValueError, TypeError, AttributeError, ImportError, OverflowError):
         try:
             check()

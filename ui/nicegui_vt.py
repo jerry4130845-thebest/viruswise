@@ -17,7 +17,8 @@ from webview import FileDialog
 from core.scanning import MAX_UPLOAD_SIZE, ScanError, scan_path
 from utils.config import load_config
 from ui.nicegui_settings import auto_quarantine_enabled
-from ui.nicegui_scan_results import ScanResults
+from ui.nicegui_scan_results import (DISPOSITIONS, MAX_ISOLATION_BATCH, ScanResults,
+                                     isolation_dialog, isolation_summary, run_manual_isolation)
 from utils.quarantine import _identity, quarantine
 from utils.whitelist import load_whitelist
 
@@ -188,14 +189,18 @@ def _run_isolation(candidates, stop, *, identities=None):
 class VirusTotalPage:
     """Render into the caller's slot and retain this instance across navigation."""
 
-    def __init__(self, *, restricted_reason=None, open_settings, workspace_available=lambda: True):
+    def __init__(self, *, restricted_reason=None, open_settings, workspace_available=lambda: True,
+                 on_quarantine_changed=None):
         self._restricted_reason = restricted_reason
         self._workspace_available = workspace_available
         self._key_ready = self._picking = self._closing = False
         self._target = None
         self._dialog = self._task = self._worker = None
         self._stop_isolation = threading.Event()
+        self._disposition_worker = None
+        self._on_quarantine_changed = on_quarantine_changed
         self._results = {}
+        self._result_task_id = None
         self._dispositions = {}
 
         with ui.column().classes('w-full gap-4 min-w-0') as self._root:
@@ -250,11 +255,11 @@ class VirusTotalPage:
         self._controls()
 
     def _idle(self):
-        return not (self._closing or self._picking or self._worker or self._dialog)
+        return not (self._closing or self._picking or self.busy or self._dialog)
 
     @property
     def busy(self):
-        return self._worker is not None
+        return self._worker is not None or self._disposition_worker is not None
 
     def refresh_controls(self):
         self._controls()
@@ -353,7 +358,8 @@ class VirusTotalPage:
         identity = _automatic_identity(target[0]) if auto_quarantine_enabled(config) and not target[1] else None
         self._task = task = _ScanTask(*target, allow_upload=allow_upload, auto_identity=identity)
         self._worker = asyncio.create_task(asyncio.to_thread(_run_scan, task, key, sensitive))
-        self._results.clear()
+        self._results = {}
+        self._result_task_id = None
         self._dispositions.clear()
         self._render_results()
         self._phase.set_text('正在扫描（本次允许上传）' if allow_upload else '正在扫描（仅哈希）')
@@ -416,6 +422,7 @@ class VirusTotalPage:
             return False
 
     def _finish_scan(self, task_id, status, rows):
+        self._result_task_id = task_id
         self._results = {f'{task_id}-{index}': row for index, row in enumerate(rows)}
         phase = _STATUSES[status]
         self._phase.set_text(phase)
@@ -437,47 +444,61 @@ class VirusTotalPage:
         row = self._results.get(item_id)
         return row is not None and row.candidate is not None and item_id not in self._dispositions
 
-    def _selected_ids(self):
-        item_id = self._result_view.selected_id()
-        return (item_id,) if item_id is not None and self._eligible(item_id) else ()
-
     def _render_results(self):
         rows = []
         for item_id, row in self._results.items():
             state = self._dispositions.get(item_id)
-            label = _DISPOSITIONS.get(state, '未隔离' if row.candidate is not None else '—')
+            label = DISPOSITIONS.get(state, '未隔离' if row.candidate is not None else '—')
             rows.append(dict(id=item_id, path=row.display_path, verdict=_VERDICTS[row.verdict],
-                             detail=row.detail, disposition=label, hit=row.verdict == 'malicious'))
+                             detail=row.detail, disposition=label,
+                             hit=row.verdict == 'malicious' and state is None))
         self._result_view.set_rows(rows)
 
     def _ask_isolation(self):
-        if not self._privileged_idle() or not (selected := self._selected_ids()):
+        if not self._privileged_idle():
+            return
+        task_id, rows = self._result_task_id, self._results
+        selected = self._result_view.selected_ids()
+        if not task_id or not 0 < len(selected) <= MAX_ISOLATION_BATCH:
+            return
+        candidates = {item_id: rows[item_id].candidate if self._eligible(item_id) else None
+                      for item_id in selected if item_id in rows and rows[item_id].verdict == 'malicious'}
+        if not any(candidates.values()):
             return
 
         def confirm():
             if dialog is not self._dialog or not dialog.value:
                 return
             self._close_dialog(dialog)
-            if not self._privileged_idle() or not all(self._eligible(item_id) for item_id in selected):
+            if not self._privileged_idle() or self._result_task_id != task_id or self._results is not rows:
                 return
-            # Only the exact records listed in this dialog are used. Browser
-            # values are opaque IDs, never a source path or expected digest.
-            candidates = {item_id: self._results[item_id].candidate for item_id in selected}
-            self._worker = asyncio.create_task(asyncio.to_thread(_run_isolation, candidates, self._stop_isolation))
-            self._isolation_status.set_text('正在复核文件并隔离…')
+            batch = {item_id: candidate if self._eligible(item_id)
+                     and self._results[item_id].candidate == candidate else None
+                     for item_id, candidate in candidates.items()}
+            self._disposition_worker = asyncio.create_task(self._isolate_batch(rows, batch))
+            self._isolation_status.set_text('正在逐项复核文件并隔离…')
             self._controls()
-            self._timer.activate()
 
-        with self._root, ui.dialog() as dialog, ui.card().classes('vw-card w-full max-w-xl'):
-            ui.label(f'确认隔离 {len(selected):,} 个文件？').classes('text-lg font-medium')
-            ui.label('将复核扫描时的 SHA-256；不匹配则拒绝隔离。成功隔离会移除原文件。')
-            with ui.column().classes('w-full max-h-48 overflow-y-auto gap-1'):
-                for item_id in selected:
-                    ui.label(self._results[item_id].display_path).classes('break-all')
-            with ui.row().classes('w-full justify-end'):
-                ui.button('取消', on_click=dialog.close).props('flat')
-                ui.button('确认隔离', on_click=confirm).props('color=negative')
+        with self._root:
+            dialog = isolation_dialog([(rows[item_id].display_path, candidate is not None)
+                                       for item_id, candidate in candidates.items()],
+                                      '将逐项复核扫描时的 SHA-256。', confirm, lambda: self._close_dialog(dialog))
         self._show_dialog(dialog)
+
+    async def _isolate_batch(self, rows, batch):
+        try:
+            dispositions = await asyncio.to_thread(run_manual_isolation, batch, self._stop_isolation, quarantine)
+            if not self._closing and self._results is rows:
+                for item_id, status in dispositions.items():
+                    self._dispositions.setdefault(item_id, status)
+                self._isolation_status.set_text(isolation_summary(dispositions))
+                self._render_results()
+                if self._on_quarantine_changed and {'isolated', 'copied_not_removed'}.intersection(dispositions.values()):
+                    await self._on_quarantine_changed()
+        finally:
+            self._disposition_worker = None
+            if not self._closing:
+                self._controls()
 
     async def shutdown(self):
         """Stop taking actions and join any actual running worker."""
@@ -490,4 +511,6 @@ class VirusTotalPage:
             self._close_dialog(self._dialog)
         if self._worker is not None:
             await asyncio.shield(self._worker)
+        if self._disposition_worker is not None:
+            await asyncio.shield(self._disposition_worker)
         self._worker = self._task = None

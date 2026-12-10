@@ -15,7 +15,7 @@ from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
 from ui.nicegui_scan import ScanPage
 from ui.nicegui_popup_preview import PopupPreview
-from ui.nicegui_quarantine import QuarantinePage
+from ui.nicegui_quarantine import PENDING_TITLE, QuarantinePage
 from ui.nicegui_settings import SettingsPage
 from ui.nicegui_theme import apply_theme
 from ui.nicegui_tools import ToolsPage
@@ -66,6 +66,10 @@ class Desktop:
                 if self._client is not None:
                     self._log.push(line)
 
+    async def _refresh_quarantine(self):
+        if self._quarantine is not None and not self._stopping:
+            await self._quarantine.refresh()
+
     async def shutdown(self):
         if self._stopping:
             return
@@ -109,7 +113,7 @@ class Desktop:
                            ('home', '首页', 'home'),
                            ('scan', '病毒扫描', 'travel_explore'),
                            ('downloads', '下载扫描', 'file_download'),
-                           ('quarantine', '隔离区', 'inventory_2'),
+                           ('quarantine', PENDING_TITLE, 'inventory_2'),
                            ('whitelist', '白名单', 'verified_user'),
                            ('tools', '工具与维护', 'build'),
                            ('settings', '设置', 'settings'),
@@ -131,11 +135,13 @@ class Desktop:
                         engine.props('no-caps rounded unelevated')
                     with ui.column().classes('w-full gap-4') as clamav_view:
                         self._scan = ScanPage(restricted_reason=self._restricted_reason,
-                                              workspace_available=lambda: self._vt is None or not self._vt.busy)
+                                              workspace_available=lambda: self._vt is None or not self._vt.busy,
+                                              on_quarantine_changed=self._refresh_quarantine)
                     with ui.column().classes('w-full gap-4') as vt_view:
                         self._vt = VirusTotalPage(restricted_reason=self._restricted_reason,
                                                   open_settings=lambda: navigate('settings'),
-                                                  workspace_available=lambda: not self._scan.busy)
+                                                  workspace_available=lambda: not self._scan.busy,
+                                                  on_quarantine_changed=self._refresh_quarantine)
                 with ui.column().classes('w-full gap-4') as downloads:
                     self._downloads = DownloadPage(session=self._inbox_session,
                                                    on_threat=self._download_alert.show,
@@ -143,7 +149,8 @@ class Desktop:
                                                    on_web_test=self._website_test_alert.show,
                                                    unavailable_reason=self._inbox_unavailable_reason)
                 with ui.column().classes('w-full gap-4') as quarantine:
-                    self._quarantine = QuarantinePage(quarantine, restricted_reason=self._restricted_reason)
+                    self._quarantine = QuarantinePage(restricted_reason=self._restricted_reason,
+                                                      runtime=self._defense_runtime)
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
                 with ui.column().classes('w-full gap-4') as tools:
@@ -178,8 +185,8 @@ class Desktop:
             self._tools.set_active(name == 'tools')
             if name != 'settings':
                 settings_page.dismiss_consent()
-            if name != 'quarantine':
-                self._quarantine.dismiss_confirmation()
+            self._quarantine.set_active(name == 'quarantine')
+            self._whitelist.set_active(name == 'whitelist')
             if name == 'scan':
                 if target_engine is not None and engine.value != target_engine:
                     engine.set_value(target_engine)
@@ -189,6 +196,8 @@ class Desktop:
                 settings_page.refresh()
             elif name == 'quarantine':
                 ui.timer(0.01, self._quarantine.refresh, once=True)
+            elif name == 'whitelist':
+                ui.timer(0.01, self._whitelist.refresh, once=True)
 
         last_busy = (False, False)
 

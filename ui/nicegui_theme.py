@@ -24,11 +24,16 @@ body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 
 .vw-top { background: #f9fbff; color: var(--vw-ink); border-bottom: 1px solid var(--vw-border); }
 .vw-logo { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 14px; background: var(--vw-picked); color: #174377; }
 .vw-shell { display: flex; align-items: flex-start; width: 100%; min-height: calc(100vh - 65px); }
-.vw-nav { position: sticky; top: 80px; flex: 0 0 164px; min-height: calc(100vh - 80px); padding: 18px 10px; gap: 6px; }
-.vw-nav-btn { width: 100%; justify-content: flex-start; color: var(--vw-muted); text-align: left; }
-.vw-nav-btn .q-btn__content { justify-content: flex-start; }
+.vw-nav { position: sticky; top: 80px; flex: 0 0 180px; min-height: calc(100vh - 80px); padding: 18px 10px; gap: 6px; }
+.vw-nav-btn { width: 100%; padding-inline: 12px; justify-content: flex-start; color: var(--vw-muted); text-align: left; }
+.vw-nav-btn .q-btn__content { justify-content: flex-start; flex-wrap: nowrap; white-space: nowrap; gap: 8px; }
+.vw-nav-btn .q-btn__content > .q-icon { flex: 0 0 auto; margin-inline: 0; }
 .vw-nav-active { background: var(--vw-picked); color: #143e74; font-weight: 650; }
 .vw-workspace { flex: 1; min-width: 0; max-width: 1360px; width: 100%; margin: 0 auto; padding: 24px clamp(16px, 3vw, 42px) 40px; }
+.vw-tool-btn { max-width: 100%; min-width: 0; }
+.vw-tool-btn .q-btn__content { flex-wrap: nowrap; gap: 8px; }
+.vw-tool-btn .vw-tool-icon { flex: 0 0 20px; width: 20px; overflow: hidden; }
+.vw-tool-btn .vw-tool-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .vw-card { width: 100%; border: 1px solid var(--vw-border); border-radius: 22px; background: #fbfdff; box-shadow: none; padding: 20px; }
 .vw-hero { background: linear-gradient(120deg, #dceafe, #edf4ff 70%); border-color: #cedff7; padding: clamp(22px, 4vw, 44px); }
 .vw-title { font-size: clamp(25px, 3.6vw, 40px); line-height: 1.22; letter-spacing: -.025em; font-weight: 700; }
@@ -43,7 +48,7 @@ body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 
 .vw-alert-title { font-size: 20px; font-weight: 650; line-height: 1.3; }
 .vw-alert-icon { box-sizing: content-box; background: var(--vw-picked); color: var(--vw-primary); border-radius: 14px; padding: 8px; }
 @media (max-width: 800px) {
-  .vw-nav { flex-basis: 120px; }
+  .vw-nav { flex-basis: 172px; }
   .vw-workspace { padding-inline: 14px; }
 }
 """

@@ -16,18 +16,26 @@ from nicegui import app, ui
 from webview import FileDialog
 
 from core import clamav
-from core.clamav_deploy import deploy_clamav, discover_clamav, validate_clamav
-from core.scanning import scan_path
+from core.clamav_deploy import deploy_clamav, discover_clamav, probe_local_clamav, validate_clamav
+from core.scanning import clamav_multicore_enabled, scan_path
 from utils.config import clamav_paths, load_config, save_clamav_paths
 from utils.logging import main_log
 from utils.quarantine import quarantine
-from ui.nicegui_scan_results import ScanResults
+from ui.nicegui_scan_results import (DISPOSITIONS, MAX_ISOLATION_BATCH, ScanResults,
+                                     isolation_dialog, isolation_summary, run_manual_isolation)
 from utils.paths import DATA_DIR
+from ui.clamav_progress import ScanPrediction, initial_rate, save_rate
 
 
 _MODES = {'file': '单文件', 'folder': '文件夹', 'custom': '自定义', 'full': '全盘'}
-_STAGES = {'preflight': '检查目标与压缩包', 'inventory': '整理扫描范围',
-           'loading': '加载 ClamAV 引擎与病毒库', 'scanning': '正在扫描'}
+_STAGES = {'preflight': '检查目标与压缩包', 'inventory': '正在统计文件',
+           'loading': '加载 ClamAV 引擎与病毒库', 'scanning': '正在扫描', 'scan': '正在扫描'}
+_SCAN_MODES = {'serial': '串行', 'parallel': '双进程并行'}
+_SERIAL_REASONS = {
+    'single_file': '只有一个文件', 'single_batch': '只有一个批次', 'no_batches': '没有可扫描批次',
+    'insufficient_resources': '可用资源不足', 'scratch_unavailable': '无法为第二个进程准备临时目录',
+    'no_overlap': '批次没有实际重叠运行',
+}
 _SIGNATURE_BUDGET = 30
 _SIGNATURE_LABELS = {0: '有效', 11: '未签名', 12: '无效或不受信任'}
 _STATUSES = {'completed': '扫描完成', 'partial': '扫描不完整', 'failed': '扫描失败',
@@ -65,6 +73,7 @@ class _ScanTask:
     installation: dict | None = None
     consent: _Consent | None = None
     verifying: bool = False
+    prediction: ScanPrediction | None = None
 
     def take_updates(self):
         # Keep only the latest progress per task; UI polls in batches.
@@ -84,6 +93,15 @@ class _SetupTask:
     def report(self, message):
         with self.lock:
             self.progress = message
+
+
+def _run_startup_probe(cancel):
+    if cancel.is_set():
+        return None
+    try:
+        return probe_local_clamav(clamav_paths(load_config(strict=True)), cancel_event=cancel)
+    except Exception:
+        return dict(status='failed', message='无法检查 ClamAV 本地文件；扫描时将重新检查。')
 
 
 def _run_setup(task):
@@ -200,7 +218,9 @@ def _add_signatures(task, outcome):
 def _run_scan(task):
     """Worker entry. Never touches NiceGUI or saves engine settings."""
     try:
-        info = discover_clamav(clamav_paths(load_config(strict=True)), cancel_event=task.cancel)
+        config = load_config(strict=True)
+        parallel = clamav_multicore_enabled(config)
+        info = discover_clamav(clamav_paths(config), cancel_event=task.cancel)
         with task.lock:
             task.installation = info
         if task.cancel.is_set() or info['status'] == 'cancelled':
@@ -212,9 +232,13 @@ def _run_scan(task):
         timeout = 43200 if scope else 7200
         deadline = time.monotonic() + timeout
 
+        with task.lock:
+            task.prediction = ScanPrediction(initial_rate(config, task.mode), time.monotonic())
+
         def receive(event):
             if event.get('type') == 'progress' and not task.cancel.is_set():
                 with task.lock:
+                    task.prediction.observe(event['stage'], event['scanned'], event['total'], time.monotonic())
                     task.progress = event
 
         def authorize_archives():
@@ -232,9 +256,15 @@ def _run_scan(task):
         outcome = scan_path(task.target, 'clamav', clamav_scope=scope,
                             clamav_engine_dir=info['engine_dir'], clamav_database_dir=info['database_dir'],
                             timeout=timeout, cancel_event=task.cancel, on_event=receive,
-                            authorize_archives=authorize_archives, collect_disposition=True)
+                            authorize_archives=authorize_archives, collect_disposition=True,
+                            clamav_parallel=parallel)
         if task.cancel.is_set() and outcome['status'] != 'cancelled':
             return dict(outcome, status='cancelled', message='已取消 · 保留已扫描结果')
+        with task.lock:
+            task.prediction.scanning = False
+            rate = task.prediction.sample_rate
+        if rate is not None and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
+            save_rate(task.mode, rate)
         if task.verify_signatures and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
             _add_signatures(task, outcome)
         return outcome
@@ -244,17 +274,56 @@ def _run_scan(task):
         return dict(status='failed', message=f'扫描失败：{exc}')
 
 
-def _counts(scanned, hits, skipped):
-    return f'已扫描 {scanned:,} 项 · 命中 {hits:,} · 跳过 {skipped:,}'
+def _counts(scanned, hits, skipped, total=None):
+    count = f'{scanned:,}' if total is None else f'{scanned:,}/{total:,}'
+    return f'已扫描 {count} 项 · 命中 {hits:,} 项 · 跳过 {skipped:,} 项'
+
+
+def _scan_mode_text(report):
+    mode = report.get('scan_mode')
+    if mode not in _SCAN_MODES:
+        return ''
+    reason = report.get('parallel_fallback_reason')
+    if reason == 'no_batches':
+        return '实际模式：未启动扫描批次（没有可扫描批次）'
+    text = '实际模式：' + _SCAN_MODES[mode]
+    if reason:
+        fallback = '后续批次改为串行' if mode == 'parallel' else '回退原因'
+        text += f" · {fallback}：{_SERIAL_REASONS.get(reason, '无法并行')}"
+    return text
+
+
+def _summary_text(outcome):
+    report = outcome.get('clamav') or {}
+    stats = report.get('statistics') or {}
+    if not stats:
+        return outcome['message']
+    status = outcome['status']
+    lines = [f"{_STATUSES.get(status, '未完成扫描')} · " + _counts(
+        stats['confirmed_files'], stats['hit_files'], stats['skipped_files'], stats.get('total_files'))]
+    reasons = []
+    for reason in report.get('reasons') or ():
+        code, label, count = reason['code'], reason['label'], reason['count']
+        if code == 'archive_declined':
+            label = '未授权扫描归档'
+        reasons.append(f'{label}（{count:,}）' if count is not None else label)
+    if reasons:
+        lines.append('原因：' + '、'.join(reasons))
+    actual_mode = _scan_mode_text(report)
+    if actual_mode and (stats.get('batches') or report.get('parallel_fallback_reason') == 'no_batches'):
+        lines.append(actual_mode)
+    daily = (report.get('database') or {}).get('daily.cvd') or {}
+    version = daily.get('version')
+    lines.append(f"日库版本：{version if version is not None else '未获取'}")
+    return '\n'.join(lines)
 
 
 def _format_details(outcome):
     report = outcome.get('clamav') or {}
     stats = report.get('statistics') or {}
-    lines = [outcome['message']]
-    if stats:
-        lines.append(_counts(stats.get('confirmed_files', 0), stats.get('hit_files', 0),
-                             stats.get('skipped_files', 0)))
+    lines = [_summary_text(outcome)]
+    if stats.get('unconfirmed_files'):
+        lines.append(f"目标中尚未确认：{stats['unconfirmed_files']:,} 项")
     if report.get('engine_version'):
         lines.append(f"引擎版本：{report['engine_version']}")
     if report.get('exit_code') is not None:
@@ -281,16 +350,24 @@ def _format_details(outcome):
 class ScanPage:
     """Render into the caller's slot. Keep this instance while navigating."""
 
-    def __init__(self, *, restricted_reason: str | None = None, workspace_available=lambda: True):
+    def __init__(self, *, restricted_reason: str | None = None, workspace_available=lambda: True,
+                 on_quarantine_changed=None):
         self._restricted_reason = restricted_reason
         self._workspace_available = workspace_available
         self._task = None
         self._worker = None
         self._setup_worker = self._setup_task = None
         self._disposition_worker = None
+        self._result_rows = {}
+        self._result_task_id = None
         self._candidates = {}
+        self._dispositions = {}
+        self._stop_isolation = threading.Event()
+        self._on_quarantine_changed = on_quarantine_changed
         self._disposition_dialog = None
         self._engine_status = None
+        self._startup_cancel = threading.Event()
+        self._startup_timer = None
         self._closing = self._picking = False
         self._archive_dialog = self._archive_request = None
         self._paths = []
@@ -330,13 +407,14 @@ class ScanPage:
                 self._phase = ui.label('等待扫描')
                 self._bar = ui.linear_progress(value=0, show_value=False).classes('w-full')
                 self._progress_counts = ui.label('').classes('vw-muted')
+                self._actual_mode = ui.label('').classes('vw-muted')
                 self._current = ui.label('').classes('vw-muted break-all')
 
             with ui.card().classes('vw-card w-full'):
                 with ui.row().classes('w-full items-center justify-between'):
                     ui.label('扫描结果').classes('text-lg font-medium')
                     self._details_button = ui.button('扫描详情', icon='info_outline').props('flat')
-                self._summary = ui.label('尚无扫描结果。').classes('break-all')
+                self._summary = ui.label('尚无扫描结果。').classes('whitespace-pre-wrap break-words')
                 self._result_view = ScanResults(self._ask_isolation, self._allow_isolation, with_signature=True)
                 self._disposition_note = ui.label().classes('vw-muted text-sm')
 
@@ -361,6 +439,43 @@ class ScanPage:
             self._details_button.disable()
             self._timer = ui.timer(0.15, self._drain, active=False)
         self._render_targets()
+        if self._restricted_reason is None:
+            client = self._root.client
+            self._startup_timer = ui.timer(0.01, partial(self._startup_probe, client), once=True)
+            client.on_disconnect(self._disconnect_startup_probe)
+
+    async def _startup_probe(self, client):
+        # The per-client timer waits for the socket. A double animation-frame
+        # acknowledgment puts this work after the desktop's first paint.
+        cancel = self._startup_cancel
+        if self._closing or cancel.is_set() or not client.has_socket_connection:
+            return
+        try:
+            painted = await client.run_javascript(
+                'return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))',
+                timeout=5)
+        except TimeoutError:
+            return  # Keep the initial "checked during scan" text.
+        if painted is not True or self._closing or cancel.is_set() or not client.has_socket_connection:
+            return
+        self._engine_status = 'checking'
+        self._engine.set_text('正在检查 ClamAV 本地文件…')
+        result = await asyncio.to_thread(_run_startup_probe, cancel)
+        if result and not self._closing and not cancel.is_set() and client.has_socket_connection:
+            self._engine_status = result['status']
+            self._engine.set_text(result['message'])
+            self._controls()
+
+    def _cancel_startup_probe(self):
+        self._startup_cancel.set()
+        if self._startup_timer is not None:
+            self._startup_timer.cancel(with_current_invocation=True)
+
+    def _disconnect_startup_probe(self):
+        self._cancel_startup_probe()
+        if not self._closing and self._engine_status == 'checking':
+            self._engine_status = None
+            self._engine.set_text('开始扫描时检查现有 ClamAV 安装。')
 
     def _controls(self):
         idle = not (self._closing or self._picking or self.busy)
@@ -486,6 +601,8 @@ class ScanPage:
     def _begin_setup(self, paths=None):
         if not self._can_start():
             return
+        self._cancel_startup_probe()
+        self._engine_status = None
         self._full_dialog.close()
         self._setup_task = task = _SetupTask(paths)
         self._engine.set_text('正在准备 ClamAV…' if paths is None else '正在离线验证引擎和病毒库…')
@@ -547,6 +664,8 @@ class ScanPage:
     def _begin(self, mode, target):
         if not self._can_start():
             return
+        self._cancel_startup_probe()
+        self._engine_status = None
         self._deploy_dialog.close()
         self._task = task = _ScanTask(mode, target, verify_signatures=bool(self._signature_option.value))
         self._engine.set_text('正在检查现有 ClamAV 安装…')
@@ -554,11 +673,15 @@ class ScanPage:
         self._bar.set_value(0)
         self._bar.props('indeterminate')
         self._progress_counts.set_text('')
+        self._actual_mode.set_text('')
         self._current.set_text('')
         self._summary.set_text('扫描进行中…')
         self._details_dialog.close()
         self._details_button.disable()
-        self._candidates.clear()
+        self._result_task_id = task.id
+        self._result_rows = {}
+        self._candidates = {}
+        self._dispositions.clear()
         self._result_view.set_rows([])
         self._disposition_note.set_text('')
         self._render_targets()
@@ -624,12 +747,13 @@ class ScanPage:
             else:
                 self._engine.set_text(info.get('message') or '未能验证 ClamAV 安装。')
         if progress and not task.cancel.is_set() and self._archive_dialog is None:
-            self._phase.set_text(_STAGES.get(progress['stage'], '正在扫描'))
-            self._progress_counts.set_text(_counts(progress['scanned'], progress['hits'], progress['skipped']))
-            self._current.set_text(progress.get('current') or '')
-            if progress['total']:
-                self._bar.props(remove='indeterminate')
-                self._bar.set_value(min(1, progress['scanned'] / progress['total']))
+            self._apply_progress(progress)
+        if not worker.done() and not verifying and not task.cancel.is_set() and request is None and self._archive_dialog is None:
+            with task.lock:
+                model = task.prediction
+                value = model.tick(time.monotonic()) if model is not None and model.total is not None else None
+            if value is not None and abs(value - self._bar.value) > .0001:
+                self._bar.set_value(value)
         if verifying and not task.cancel.is_set():
             self._phase.set_text('正在验证数字签名…')
             self._current.set_text('')
@@ -637,111 +761,150 @@ class ScanPage:
             self._timer.deactivate()
             self._task = self._worker = None
             self._close_archive()
-            self._finish(worker.result())
+            self._finish(worker.result(), prediction=task.prediction, mode=task.mode)
         elif request and not task.cancel.is_set() and time.monotonic() < request.deadline:
             self._show_archive(task.id, request)
 
-    def _finish(self, outcome):
+    def _apply_progress(self, progress):
+        stage, total = progress['stage'], progress.get('total')
+        self._phase.set_text(_STAGES.get(stage, '正在扫描'))
+        self._progress_counts.set_text(_counts(progress['scanned'], progress['hits'], progress['skipped'], total))
+        if stage in ('scanning', 'scan') or progress.get('parallel_fallback_reason'):
+            self._actual_mode.set_text(_scan_mode_text(progress))
+        current = progress.get('current')
+        label = {'file': '最近确认扫描', 'batch': '当前批次目录'}.get(progress.get('current_kind'))
+        self._current.set_text(f'{label}：{current}' if label and current else '')
+        if total is None:
+            self._bar.props('indeterminate')
+        else:
+            self._bar.props(remove='indeterminate')
+
+    def _finish(self, outcome, *, prediction=None, mode='file'):
         status = outcome['status']
         self._phase.set_text(_STATUSES.get(status, '未完成扫描'))
         self._bar.props(remove='indeterminate')
         if status == 'completed':
             self._bar.set_value(1)
         self._current.set_text('')
-        message = outcome['message']
+        message = _summary_text(outcome)
         if outcome.get('verdict') == 'malicious':
-            message += ' · 检测到威胁，未处置文件。'
+            message += '\n检测到威胁，未处置文件。'
         elif status == 'completed' and outcome.get('verdict') == 'not_flagged':
-            message += ' · 在已扫描范围内未发现威胁。'
+            message += '\n在已扫描范围内未发现威胁。'
         elif status == 'unavailable':
-            message += ' 请部署 ClamAV 或设置有效的引擎和病毒库位置后重试。'
+            message += '\n请部署 ClamAV 或设置有效的引擎和病毒库位置后重试。'
         elif status != 'completed':
-            message += ' · 未扫描或未完成的项目不能判定为安全。'
+            message += '\n仍有项目未完成扫描。'
         signature_note = outcome.get('signature_note')
         if signature_note:
-            message += f' · {signature_note}'
+            message += f'\n{signature_note}'
         signatures = outcome.get('signatures', {})
         self._summary.set_text(message)
         self._details.set_text(_format_details(outcome))
         self._details_button.enable()
-        rows = [dict(id=item['item_id'], path=item['path'], detail=item.get('type') or item.get('error') or '',
-                     signature=signatures.get(item['item_id'], '—'), disposition='—', hit=item['verdict'] == 'malicious',
-                     verdict={'malicious': '发现威胁', 'not_flagged': '未发现威胁'}.get(
-                         item['verdict'], '未判定')) for item in outcome.get('results', ())]
+        self._result_rows = {}
         self._candidates = {}
+        self._dispositions.clear()
         for item in outcome.get('results', ()):
+            if mode != 'file' and item.get('result_kind') == 'scan_summary':
+                continue  # Already displayed in the task summary.
+            item_id = f"{self._result_task_id}-{item['item_id']}"
+            hit = item['verdict'] == 'malicious'
             identity, digest = item.get('disposition_identity'), item.get('sha256')
-            if (status == 'completed' and item.get('verdict') == 'malicious' and item.get('status') == 'completed'
+            if (status == 'completed' and hit and item.get('status') == 'completed'
                     and isinstance(identity, tuple) and len(identity) == 5
                     and isinstance(digest, str) and len(digest) == 64):
-                self._candidates[item['item_id']] = (item['path'], digest, identity)
-        self._result_view.set_rows(rows)
+                self._candidates[item_id] = (item['path'], digest, identity)
+            self._result_rows[item_id] = dict(
+                id=item_id, path=item['path'], detail=item.get('type') or item.get('error') or '',
+                signature=signatures.get(item['item_id'], '—'), hit=hit,
+                verdict={'malicious': '发现威胁', 'not_flagged': '未发现威胁'}.get(item['verdict'], '未判定'))
+        self._render_results()
         self._render_targets()
         stats = (outcome.get('clamav') or {}).get('statistics') or {}
         if stats:
-            self._progress_counts.set_text(_counts(stats['confirmed_files'], stats['hit_files'], stats['skipped_files']))
+            total = stats.get('total_files')
+            if status != 'completed' and prediction is not None:
+                self._bar.set_value(prediction.finish(status, stats['confirmed_files'], total))
+        self._progress_counts.set_text('')
+        self._actual_mode.set_text('')
         main_log(f"ClamAV：{_STATUSES.get(status, status)} · 命中 {stats.get('hit_files', 0):,} 项。")
 
+    def _render_results(self):
+        self._result_view.set_rows([
+            dict(row, hit=row['hit'] and item_id not in self._dispositions,
+                 disposition=DISPOSITIONS.get(self._dispositions.get(item_id),
+                                              '未隔离' if item_id in self._candidates else '—'))
+            for item_id, row in self._result_rows.items()
+        ])
+
     def _allow_isolation(self, item_id):
-        return self._can_start() and item_id in self._candidates
+        return self._can_start() and item_id in self._candidates and item_id not in self._dispositions
 
     def _ask_isolation(self):
-        item_id = self._result_view.selected_id()
-        if not self._allow_isolation(item_id):
+        if not self._can_start():
             return
-        candidate = self._candidates[item_id]
+        task_id, rows = self._result_task_id, self._result_rows
+        selected = self._result_view.selected_ids()
+        if not task_id or not 0 < len(selected) <= MAX_ISOLATION_BATCH:
+            return
+        candidates = {item_id: self._candidates.get(item_id) if self._allow_isolation(item_id) else None
+                      for item_id in selected if item_id in rows and rows[item_id]['hit']}
+        if not any(candidates.values()):
+            return
 
         def close():
             if self._disposition_dialog is dialog:
                 self._disposition_dialog = None
-            dialog.close()
-            dialog.delete()
-            if not self._closing:
-                self._controls()
+                dialog.close()
+                dialog.delete()
+                if not self._closing:
+                    self._controls()
 
-        async def confirm():
+        def confirm():
             if self._disposition_dialog is not dialog or not dialog.value:
                 return
             close()
-            if not self._allow_isolation(item_id) or self._candidates.get(item_id) != candidate:
+            if not self._can_start() or self._result_task_id != task_id or self._result_rows is not rows:
                 return
-            path, digest, identity = candidate
-            self._disposition_worker = asyncio.create_task(asyncio.to_thread(
-                quarantine, path, expected_sha256=digest, expected_identity=identity))
-            self._controls()
-            try:
-                result = await asyncio.shield(self._disposition_worker)
-                status = result.get('status')
-            except Exception:
-                status = 'failed'
-            finally:
-                self._disposition_worker = None
-            if self._closing:
-                return
-            label = {'isolated': '已隔离', 'copied_not_removed': '已保存副本，原文件未移除'}.get(
-                status, '隔离失败，未确认移除原文件')
-            self._candidates.pop(item_id, None)
-            self._disposition_note.set_text(label)
-            rows = [dict(row, disposition=label) if row['id'] == item_id else row
-                    for row in self._result_view.table.rows]
-            self._result_view.set_rows(rows)
+            batch = {item_id: candidate if self._allow_isolation(item_id)
+                     and self._candidates.get(item_id) == candidate else None
+                     for item_id, candidate in candidates.items()}
+            self._disposition_worker = asyncio.create_task(self._isolate_batch(rows, batch))
+            self._disposition_note.set_text('正在逐项复核文件并隔离…')
             self._controls()
 
-        with self._root, ui.dialog().props('persistent') as dialog, ui.card().classes('vw-card'):
-            ui.label('确认隔离选中的文件？').classes('text-lg font-medium')
-            ui.label(candidate[0]).classes('break-all')
-            ui.label('将复核扫描时的文件身份和内容；确认隔离成功后会移除原文件。')
-            with ui.row().classes('w-full justify-end'):
-                ui.button('取消', on_click=close).props('flat')
-                ui.button('确认隔离', on_click=confirm).props('color=negative')
+        with self._root:
+            dialog = isolation_dialog([(rows[item_id]['path'], candidate is not None)
+                                       for item_id, candidate in candidates.items()],
+                                      '将逐项复核扫描时的文件身份和 SHA-256。', confirm, close)
         self._disposition_dialog = dialog
+        dialog.on_value_change(lambda e: close() if not e.value else None)
         dialog.open()
         self._controls()
+
+    async def _isolate_batch(self, rows, batch):
+        try:
+            dispositions = await asyncio.to_thread(run_manual_isolation, batch, self._stop_isolation, quarantine)
+            if not self._closing and self._result_rows is rows:
+                for item_id, status in dispositions.items():
+                    # Do not replace a recorded outcome with a later ineligible selection.
+                    self._dispositions.setdefault(item_id, status)
+                self._disposition_note.set_text(isolation_summary(dispositions))
+                self._render_results()
+                if self._on_quarantine_changed and {'isolated', 'copied_not_removed'}.intersection(dispositions.values()):
+                    await self._on_quarantine_changed()
+        finally:
+            self._disposition_worker = None
+            if not self._closing:
+                self._controls()
 
     async def shutdown(self):
         """Stop accepting scans, signal cooperative cancellation, and join the worker."""
         self._closing = True
+        self._cancel_startup_probe()
         self._timer.deactivate()
+        self._stop_isolation.set()
         if self._disposition_dialog is not None:
             self._disposition_dialog.close()
         if self._disposition_worker is not None:

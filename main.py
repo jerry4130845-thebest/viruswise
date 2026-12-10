@@ -109,12 +109,13 @@ def _install_elevated():
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if not args or args == [DESKTOP_ELEVATED]:
+    if not args or (args[0] == DESKTOP_ELEVATED and len(args) <= 2):
         if os.name != 'nt':
             return _error('unsupported_platform', 3, 'The VirusWise desktop requires Windows.')
         from nicegui_main import launch_desktop
 
-        return launch_desktop(elevated=is_admin(), relaunched=bool(args))
+        return launch_desktop(elevated=is_admin(), relaunched=bool(args),
+                              handoff=args[1] if len(args) == 2 else None)
     if args[0] in ('--download-inbox', '--inbox-ui', '--viruswise-uac-relaunch'):
         from core.download_inbox_launch import DISABLED_REASON
 
