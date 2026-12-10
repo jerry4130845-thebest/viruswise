@@ -1002,11 +1002,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
         monitor = pipeline = guard = publisher = baseline = None
         published_at = None
-        cmd_audit = pause_endpoint = None
+        cmd_audit = pause_endpoint = file_observation = None
 
         def current_policy():
             try:
-                return load_boot_baseline().revision_id == baseline.revision_id
+                return baseline is not None and load_boot_baseline().revision_id == baseline.revision_id
             except Exception:
                 return False
 
@@ -1024,7 +1024,22 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             return (stamp is not None and 0 <= time.monotonic_ns() - stamp <= MAX_AGE_NS
                     and current_policy() and healthy())
 
+        def history():
+            # History is independent of enforcement readiness, but not of the
+            # machine policy that authorizes the endpoint's reader.
+            if not self.is_running or not current_policy():
+                return None
+            snapshot = (file_observation.snapshot() if file_observation is not None
+                        else dict(file_state='failed', events=[], dropped=0))
+            # WMI and polling are independent process observation sources.
+            monitoring = (pipeline.worker_thread.is_alive()
+                          and (monitor.wmi_thread.is_alive() or monitor.fallback_thread.is_alive()))
+            if self.is_running and current_policy():
+                return dict(snapshot, process_state='monitoring' if monitoring else 'failed')
+            return None
+
         def audit(event):
+            # Keep command events in the existing audit log, not file history.
             servicemanager.LogInfoMsg('VirusWise command protection: ' + json.dumps(event, ensure_ascii=True))
             return True
 
@@ -1058,14 +1073,18 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             if len(self.baseline_args) == 1:
                 # SCM starts (boot or Services UI) use only the published machine policy.
                 try:
-                    from core.service_command_guard import ServiceCommandGuard
                     baseline = load_boot_baseline()
-                    self.whitelist = WhitelistGuard(baseline.entries)
-                    publisher = ServiceReadiness(baseline.revision_id)
-                    guard = ServiceCommandGuard(user_sid=baseline.user_sid, sources=baseline.sources,
-                                                whitelist=self.whitelist, notify=audit, can_enforce=can_enforce)
                 except Exception:
-                    servicemanager.LogInfoMsg('VirusWise: no usable boot policy or enforcement backend.')
+                    servicemanager.LogInfoMsg('VirusWise: no usable boot policy.')
+                if baseline is not None:
+                    try:
+                        from core.service_command_guard import ServiceCommandGuard
+                        self.whitelist = WhitelistGuard(baseline.entries)
+                        publisher = ServiceReadiness(baseline.revision_id)
+                        guard = ServiceCommandGuard(user_sid=baseline.user_sid, sources=baseline.sources,
+                                                    whitelist=self.whitelist, notify=audit, can_enforce=can_enforce)
+                    except Exception:
+                        servicemanager.LogInfoMsg('VirusWise: enforcement backend unavailable.')
                 if guard is not None:
                     try:
                         from core.service_cmd_audit import ServiceCmdAudit
@@ -1083,17 +1102,28 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             if not self.is_running:
                 return
 
-            if guard is not None:
-                try:
-                    from core.defense_pause_protocol import ServicePauseEndpoint
-                    pause_endpoint = ServicePauseEndpoint(baseline.user_sid, guard)
-                except Exception:
-                    servicemanager.LogInfoMsg('VirusWise: desktop pause control unavailable.')
-
             observation_start = time.time()
             pipeline = TwoTierPipeline(process_created)
             monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p))
             monitor.start()
+
+            try:
+                from core.service_file_monitor import FileObservation
+                file_observation = FileObservation()
+                file_observation.start()
+                servicemanager.LogInfoMsg('VirusWise: file observation ' + file_observation.snapshot()['file_state'])
+            except Exception:
+                if file_observation is not None:
+                    file_observation.close()
+                    file_observation = None
+                servicemanager.LogInfoMsg('VirusWise: service file observation unavailable.')
+
+            if self.is_running and current_policy():
+                try:
+                    from core.defense_pause_protocol import ServicePauseEndpoint
+                    pause_endpoint = ServicePauseEndpoint(baseline.user_sid, guard, history=history)
+                except Exception:
+                    servicemanager.LogInfoMsg('VirusWise: desktop pause control and file history unavailable.')
 
             while self.is_running:
                 if pause_endpoint is not None and pause_endpoint.failed.is_set():
@@ -1101,18 +1131,26 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                         raise RuntimeError('Pause control could not restore its worker identity')
                     pause_endpoint.close()
                     pause_endpoint = None
-                    servicemanager.LogInfoMsg('VirusWise: desktop pause control unavailable.')
-                if guard is not None and not current_policy():
+                    servicemanager.LogInfoMsg('VirusWise: desktop pause control and file history unavailable.')
+                if (guard is not None or pause_endpoint is not None) and not current_policy():
                     clear_readiness()
-                    guard.close()
+                    if guard is not None:
+                        guard.close()
                     if pause_endpoint is not None:
                         pause_endpoint.close()
                         pause_endpoint = None
                     if cmd_audit is not None:
                         cmd_audit.close()
                         cmd_audit = None
+                    if file_observation is not None:
+                        file_observation.close()
+                        file_observation = None
                     guard = None  # Changing the baseline requires the next service start.
                     servicemanager.LogInfoMsg('VirusWise: boot policy changed; observation only until restart.')
+                if file_observation is not None and file_observation.snapshot()['file_state'] in ('observing', 'interrupted'):
+                    if not file_observation.policy_current():
+                        file_observation.close()
+                        servicemanager.LogInfoMsg('VirusWise: file policy changed; restart service to apply.')
                 if guard is not None and healthy():
                     try:
                         if published_at is None:
@@ -1145,7 +1183,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                         if cmd_audit is not None:
                             cmd_audit.close()
                     finally:
-                        _stop_workers((monitor, pipeline))
+                        try:
+                            if file_observation is not None:
+                                file_observation.close()
+                        finally:
+                            _stop_workers((monitor, pipeline))
 
 
 # 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。

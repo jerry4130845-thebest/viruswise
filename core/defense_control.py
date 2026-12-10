@@ -4,14 +4,12 @@
 Installation/removal require explicit consent; no elevation, ACL changes, or
 import-time platform dependencies.
 All public results are JSON-compatible dicts with ok/ready/code/exit_code.
-RUNNING is never a readiness acknowledgement. Until an authenticated service
-snapshot acknowledgement protocol exists, ready is always False (exit 6 for
-start). This is intentionally unsuitable as permission to run destructive tests.
+RUNNING is never a readiness acknowledgement. The lifecycle operations do not
+claim readiness; use status() for a separate authenticated readiness check.
 
-A baseline is handed directly to SCM StartService as an immutable JSON argument,
-not via a GUI/SYSTEM profile or a user-writable service file. SCM SERVICE_START
-access is the authority boundary. An old installed service may ignore arguments;
-that is another reason SCM RUNNING alone cannot prove protection.
+CLI start hands a baseline to SCM StartService as an immutable JSON argument.
+Desktop start passes no arguments so the service uses its normal protected boot
+path instead of any caller-profile baseline. SCM service rights are required.
 """
 import json
 import math
@@ -507,6 +505,38 @@ def set_manual(allow_system_effects=False):
         return _deployment_failure(exc)
 
 
+def enable_for_ui(allow_system_effects=False):
+    """Enable only this deployment's disabled, stopped service; never start it."""
+    requested = False
+    try:
+        if allow_system_effects is not True:
+            raise DefenseControlError('authorization_required', 'Enable requires explicit consent', 4)
+        api = _deployment_api()
+        command = service_command()
+        with _DeploymentHandles(api) as handles:
+            manager = handles.own(api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT))
+            handle = handles.own(api.OpenService(manager, SERVICE_NAME, api.SERVICE_QUERY_CONFIG |
+                                                 api.SERVICE_QUERY_STATUS | api.SERVICE_CHANGE_CONFIG))
+            start_type = _deployment_config(api, handle, command)[1]
+            if start_type == api.SERVICE_DEMAND_START:
+                return _result(True, 'already_manual', startup_mode='manual', enable_requested=False)
+            if start_type != api.SERVICE_DISABLED:
+                raise DefenseControlError('service_not_disabled', 'Only a disabled service can be enabled here')
+            if api.QueryServiceStatusEx(handle)['CurrentState'] != api.SERVICE_STOPPED:
+                raise DefenseControlError('service_busy', 'Enable requires a stopped service')
+            requested = True
+            _change_start_type(api, handle, api.SERVICE_DEMAND_START)
+            if _deployment_config(api, handle, command)[1] != api.SERVICE_DEMAND_START:
+                raise DefenseControlError('service_error', 'Could not confirm manual startup mode')
+        return _result(True, 'manual_configured', startup_mode='manual', enable_requested=True)
+    except (Exception, KeyboardInterrupt) as exc:
+        result = _deployment_failure(exc)
+        result['enable_requested'] = requested
+        if requested:
+            result['next_action'] = 'Refresh service status to verify startup mode before retrying'
+        return result
+
+
 # 说明：下面名为 uninstall 的函数负责实现本模块中的一项具体功能。
 def uninstall(allow_system_effects=False):
     """Delete only this deployment while stopped; never stop it implicitly.
@@ -612,8 +642,13 @@ def status():
                     handles.own(handle)
                     start_type = _deployment_config(service.api, handle, service_command())[1]
                     info.update(_startup_policy(service.api, handle, start_type))
+            except DefenseControlError as exc:
+                info.update(startup_mode='unknown', cli_enabled=None, deployment_matches=False
+                            if exc.code == 'deployment_mismatch' else None)
             except Exception:
-                info.update(startup_mode='unknown', cli_enabled=None)
+                info.update(startup_mode='unknown', cli_enabled=None, deployment_matches=None)
+            else:
+                info['deployment_matches'] = True
             if info['service_state'] == 'running':
                 from core.service_readiness import read_ready_snapshot
                 snapshot = read_ready_snapshot(info['process_id'])
@@ -730,9 +765,64 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
         return result
 
 
+def start_for_ui(timeout=120, cancel_event=None, on_event=None, allow_system_effects=False):
+    """Request a normal SCM start, without learning or passing a caller baseline."""
+    requested = False
+    try:
+        if allow_system_effects is not True:
+            raise DefenseControlError('authorization_required', 'Start requires explicit consent', 4)
+        deadline = _deadline(timeout)
+        _check(cancel_event, deadline)
+        with _Service('start') as service:
+            api, handle = service.api, service.handle
+            start_type = _deployment_config(api, handle, service_command())[1]
+            if start_type == api.SERVICE_DISABLED:
+                raise DefenseControlError('service_disabled', 'Enable the service separately before starting')
+            if start_type not in (api.SERVICE_DEMAND_START, api.SERVICE_AUTO_START):
+                raise DefenseControlError('unsupported_startup_mode', 'Unsupported service startup mode')
+            info = service.query()
+            state = info['service_state']
+            if state == 'running':
+                return _result(True, 'already_running', **info, start_requested=False)
+            if state != 'stopped':
+                raise DefenseControlError('service_busy', f'Service is {state}; no implicit stop/restart')
+            _check(cancel_event, deadline)
+            requested = True
+            api.StartService(handle, [])
+            _emit(on_event, 'service_start_requested')
+            while True:
+                _check(cancel_event, deadline)
+                info = service.query()
+                if info['service_state'] == 'running':
+                    return _result(True, 'service_running', **info, start_requested=True)
+                if info['service_state'] == 'stopped':
+                    raise DefenseControlError('service_start_failed',
+                                              f"Service stopped during startup (exit {info['service_exit_code']})")
+                wait = min(0.25, max(0.0, deadline - time.monotonic()))
+                if cancel_event is not None:
+                    cancel_event.wait(wait)
+                else:
+                    time.sleep(wait)
+    except (Exception, KeyboardInterrupt) as exc:
+        result = _failure(exc)
+        result['start_requested'] = requested
+        if requested:
+            result['next_action'] = 'Query status; service may still start. Stop only through an explicit stop request'
+        return result
+
+
 # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
 def stop(timeout=120, cancel_event=None, on_event=None, allow_system_effects=False):
     """Explicitly request stop of the installed service; never install/elevate."""
+    return _stop(timeout, cancel_event, on_event, allow_system_effects, require_cli=True)
+
+
+def stop_for_ui(timeout=120, cancel_event=None, on_event=None, allow_system_effects=False):
+    """Use the same stop lifecycle without applying the CLI-only policy."""
+    return _stop(timeout, cancel_event, on_event, allow_system_effects, require_cli=False)
+
+
+def _stop(timeout, cancel_event, on_event, allow_system_effects, *, require_cli):
     requested = False
     try:
         if allow_system_effects is not True:
@@ -740,7 +830,10 @@ def stop(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fal
         deadline = _deadline(timeout)
         _check(cancel_event, deadline)
         with _Service('stop') as service:
-            _require_cli(service)
+            if require_cli:
+                _require_cli(service)
+            else:
+                _deployment_config(service.api, service.handle, service_command())
             info = service.query()
             if info['service_state'] == 'stopped':
                 return _result(True, 'already_stopped', **info, stop_requested=False)

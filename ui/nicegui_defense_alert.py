@@ -1,4 +1,4 @@
-"""Native, non-modal alerts for directory and verified service events."""
+"""Native, non-modal alerts for verified service pause events."""
 import logging
 import re
 import sys
@@ -11,6 +11,16 @@ from ui.nicegui_theme import (
 )
 
 
+# The service pipe has one instance. Serialize desktop requests so a history
+# refresh or notice poll does not compete with a user-initiated lease action.
+_SERVICE_QUERY_LOCK = Lock()
+
+
+def service_query(request, *args):
+    with _SERVICE_QUERY_LOCK:
+        return request(*args)
+
+
 class _ServiceNotice:
     def __init__(self, stopped, request):
         self._stop = stopped
@@ -20,7 +30,7 @@ class _ServiceNotice:
         self._dismissed = None
 
     def refresh(self):
-        reply = self._request()
+        reply = service_query(self._request)
         match = re.fullmatch(rb'VW1 pending ([0-9a-f]{32})', reply) if isinstance(reply, bytes) else None
         with self._lock:
             self._current = match[1].decode('ascii') if match is not None and not self._stop.is_set() else None
@@ -43,8 +53,7 @@ class _ServiceNotice:
 class DefenseAlert:
     """One window worker per Desktop, using the existing download alert style."""
 
-    def __init__(self, runtime):
-        self._runtime = runtime
+    def __init__(self):
         self._stopped = Event()
         self._lock = Lock()
         self._worker = None
@@ -65,14 +74,14 @@ class DefenseAlert:
 
                 notice = _ServiceNotice(self._stopped, desktop_pause_request)
                 Thread(target=notice.run, name='VirusWise service notice', daemon=True).start()
-                _run_window(self._runtime, self._stopped, notice)
+                _run_window(self._stopped, notice)
         except Exception:
             logging.getLogger(__name__).exception('Defense alert unavailable')
         finally:
             self._stopped.set()
 
 
-def _run_window(runtime, stopped, notice):
+def _run_window(stopped, notice):
     import tkinter as tk
     from tkinter import font
 
@@ -104,11 +113,7 @@ def _run_window(runtime, stopped, notice):
             def dismiss():
                 nonlocal pressed
                 if pressed is not None:
-                    kind, event_id = pressed
-                    if kind == 'service':
-                        notice.dismiss(event_id)
-                    else:
-                        runtime.acknowledge(event_id)
+                    notice.dismiss(pressed)
                 pressed = None
 
             button.bind('<ButtonPress-1>', capture)
@@ -116,14 +121,11 @@ def _run_window(runtime, stopped, notice):
 
             def poll():
                 nonlocal current, metrics
-                if stopped.is_set() or runtime.status() == 'closed':
+                if stopped.is_set():
                     root.quit()
                     return
                 try:
-                    service_id = notice.visible()
-                    event = runtime.next_event() if service_id is None else None
-                    key = ('service', service_id) if service_id is not None else (
-                        ('directory', event.event_id) if event is not None else None)
+                    key = notice.visible()
                     if key is None:
                         if current is not None:
                             root.withdraw()
@@ -148,19 +150,14 @@ def _run_window(runtime, stopped, notice):
                             button.place(relx=1, rely=1, anchor='se', x=-px(18), y=-px(12),
                                          width=px(102), height=px(30))
                         if key != current:
-                            if service_id is not None:
-                                title.configure(text='防御服务暂时挂起了 PowerShell')
-                                body.configure(text='如需提前恢复，请到「待处理&隔离项 → 已挂起进程」查看当前挂起。关闭提醒不影响进程。')
-                            else:
-                                title.configure(text=(f'检测到批量删除活动（{event.count} 次）'
-                                                      if event.kind == 'deleted' else '检测到目录内修改活动'))
-                                body.configure(text='仅观察 · 未拦截 · 未识别进程\n' + event.name)
+                            title.configure(text='防御服务暂时挂起了 PowerShell')
+                            body.configure(text='如需提前恢复，请到「待处理&隔离项 → 已挂起进程」查看当前挂起。关闭提醒不影响进程。')
                             if current is None:
                                 native.style(hwnd)
                                 root.deiconify()
                             current = key
                 except Exception:
-                    logging.getLogger(__name__).exception('Defense observation alert interrupted')
+                    logging.getLogger(__name__).exception('Defense service notice interrupted')
                     root.quit()
                     return
                 root.after(150, poll)

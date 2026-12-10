@@ -3,6 +3,7 @@
 Nothing starts a listener at import time. The service must own the lifetime.
 """
 from contextlib import closing, contextmanager, suppress
+import json
 import re
 from time import monotonic
 
@@ -11,6 +12,9 @@ from core.process_pause import _is_standard_target, _token_identity, _token_info
 _REQUEST = re.compile(rb'VW1 (?:inspect|resume ([0-9a-f]{32}))')
 MAX_REQUEST = len(b'VW1 resume ') + 32
 _UNAVAILABLE = b'VW1 unavailable'
+_HISTORY = b'VW1 history'
+_HISTORY_PREFIX = b'VW1 history '
+_MAX_HISTORY = 4096
 
 
 class PipeIdentityLost(RuntimeError):
@@ -63,12 +67,45 @@ def _writer_logon(pipe):
             raise PipeIdentityLost('Cannot restore the service worker identity') from exc
 
 
-def dispatch_pipe_request(pipe, request, guard):
+def _history_logon(logon, user_sid):
+    if logon[0] != user_sid:
+        return False
+    import win32security as security
+    import win32ts as wts
+
+    session = logon[1]
+    if wts.WTSQuerySessionInformation(wts.WTS_CURRENT_SERVER_HANDLE, session, wts.WTSConnectState) != wts.WTSActive:
+        return False
+    with closing(wts.WTSQueryUserToken(session)) as token:
+        sid, token_session, _ = _token_identity(token, security)
+        if (sid, token_session) != logon[:2]:
+            return False
+        if security.GetTokenInformation(token, security.TokenElevationType) == 2:
+            with closing(security.GetTokenInformation(token, security.TokenLinkedToken)) as linked:
+                return (_is_standard_target(linked, security)
+                        and _token_identity(linked, security) == logon)
+        return _is_standard_target(token, security) and _token_identity(token, security) == logon
+
+
+def _valid_history(data):
+    if type(data) is not dict or set(data) != {'file_state', 'process_state', 'events', 'dropped'}:
+        return False
+    if any(type(data[k]) is not str or not re.fullmatch('[a-z_]{1,32}', data[k])
+           for k in ('file_state', 'process_state')):
+        return False
+    bounded = lambda val: type(val) is int and 0 <= val <= 2**63-1
+    return (bounded(data['dropped']) and type(data['events']) is list and len(data['events']) <= 32
+            and all(type(row) is dict and set(row) == {'kind', 'time', 'count'}
+                    and row['kind'] in ('modified', 'deleted', 'monitor_error') and bounded(row['time'])
+                    and bounded(row['count']) for row in data['events']))
+
+
+def dispatch_pipe_request(pipe, request, guard, *, history=None, user_sid=None):
     """Use the writer's OS token, not data specified by the client."""
     if type(request) is not bytes or len(request) > MAX_REQUEST:
         return _UNAVAILABLE
     match = _REQUEST.fullmatch(request)
-    if match is None:
+    if match is None and request != _HISTORY:
         return _UNAVAILABLE
     try:
         logon = _writer_logon(pipe)
@@ -79,6 +116,15 @@ def dispatch_pipe_request(pipe, request, guard):
     if logon is None:
         return _UNAVAILABLE
     try:
+        if request == _HISTORY:
+            if history is None or not _history_logon(logon, user_sid):
+                return _UNAVAILABLE
+            data = history()
+            if not _valid_history(data):
+                return _UNAVAILABLE
+            return _HISTORY_PREFIX + json.dumps(data, separators=(',', ':')).encode('ascii')
+        if guard is None:
+            return _UNAVAILABLE
         event = match[1]
         if event is not None:
             if guard.resume_pause(verified_logon=logon, event_id=event.decode('ascii')) is True:
@@ -87,7 +133,7 @@ def dispatch_pipe_request(pipe, request, guard):
             current = guard.active_pause(verified_logon=logon)
             if type(current) is str and re.fullmatch(r'[0-9a-f]{32}', current):
                 return b'VW1 pending ' + current.encode('ascii')
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError, TypeError):
         pass
     return _UNAVAILABLE
 
@@ -115,7 +161,7 @@ def _create_local_pipe(name, user_sid):
     )
 
 
-def serve_pipe(pipe, stop, guard):
+def serve_pipe(pipe, stop, guard, *, history=None, user_sid=None):
     """Serve one connection at a time on a handle from _create_local_pipe.
 
     stop is a service-owned Win32 event. The caller closes the pipe after this
@@ -133,7 +179,7 @@ def serve_pipe(pipe, stop, guard):
         try:
             deadline = monotonic() + 0.75
             request = _read(pipe, MAX_REQUEST, deadline, stop)
-            response = dispatch_pipe_request(pipe, request, guard)
+            response = dispatch_pipe_request(pipe, request, guard, history=history, user_sid=user_sid)
             _write(pipe, response, deadline, stop)
             # Let the reader receive the response before DisconnectNamedPipe
             # discards unread bytes. Never block in FlushFileBuffers.
@@ -149,7 +195,7 @@ def serve_pipe(pipe, stop, guard):
 
 
 @contextmanager
-def _verified_service_peer(pipe):
+def _verified_service_peer(pipe, *, require_ready=True):
     """Pin the running SCM service bound to this connected pipe handle."""
     import win32api
     import win32con
@@ -170,7 +216,7 @@ def _verified_service_peer(pipe):
             with closing(security.OpenProcessToken(process, win32con.TOKEN_QUERY)) as token:
                 if _token_identity(token, security)[:2] != ('S-1-5-18', 0):
                     raise PermissionError('Pipe server must be LocalSystem in session zero')
-            if read_ready_snapshot(pid) is None:
+            if require_ready and read_ready_snapshot(pid) is None:
                 raise PermissionError('Service has no fresh authenticated readiness record')
             latest = service.query()
             if (latest['service_state'] != 'running' or latest['process_id'] != pid
@@ -234,10 +280,37 @@ def desktop_pause_request(event_id=None):
 
 
 
+def desktop_defense_history():
+    """Read-only query authenticated against the live SCM instance, no pause required."""
+    from core.browser_download_ipc import _PIPE_IO, _read, _write
+    try:
+        import win32con
+        import win32file
+        import win32pipe
+
+        flags = win32con.FILE_FLAG_OVERLAPPED | 0x00110000
+        with closing(win32file.CreateFile(SERVICE_PIPE_NAME, _PIPE_IO, 0, None,
+                                         win32con.OPEN_EXISTING, flags, None)) as pipe:
+            win32pipe.SetNamedPipeHandleState(pipe, win32pipe.PIPE_READMODE_MESSAGE, None, None)
+            with _verified_service_peer(pipe, require_ready=False):
+                deadline = monotonic() + .75
+                _write(pipe, _HISTORY, deadline)
+                reply = _read(pipe, _MAX_HISTORY, deadline)
+                with suppress(OSError):
+                    _write(pipe, b'!', deadline)
+            if reply.startswith(_HISTORY_PREFIX):
+                data = json.loads(reply[len(_HISTORY_PREFIX):])
+                if _valid_history(data):
+                    return data
+    except Exception:
+        pass
+    return None
+
+
 class ServicePauseEndpoint:
     """Own a single service-local pipe worker; never outlive the owning guard."""
 
-    def __init__(self, user_sid, guard, *, name=SERVICE_PIPE_NAME):
+    def __init__(self, user_sid, guard, *, name=SERVICE_PIPE_NAME, history=None):
         from threading import Event, Thread
         import win32event
 
@@ -245,7 +318,7 @@ class ServicePauseEndpoint:
         self._closed = False
         self.failed = Event()
         self.identity_lost = Event()
-        self._thread = Thread(target=self._run, args=(user_sid, guard, name),
+        self._thread = Thread(target=self._run, args=(user_sid, guard, name, history),
                               name='VirusWise pause control', daemon=True)
         try:
             self._thread.start()
@@ -253,10 +326,10 @@ class ServicePauseEndpoint:
             self._stop.Close()
             raise
 
-    def _run(self, user_sid, guard, name):
+    def _run(self, user_sid, guard, name, history):
         try:
             with closing(_create_local_pipe(name, user_sid)) as pipe:
-                serve_pipe(pipe, self._stop, guard)
+                serve_pipe(pipe, self._stop, guard, history=history, user_sid=user_sid)
         except PipeIdentityLost:
             self.identity_lost.set()
             self.failed.set()

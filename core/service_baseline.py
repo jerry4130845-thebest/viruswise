@@ -185,7 +185,7 @@ def _require_admin(api, con, security, *, allow_system):
     raise BootBaselineError('access_denied', 'An elevated administrator process is required')
 
 
-def _verify_key(api, con, security, pytypes, key, *, leaf):
+def _verify_key(api, con, security, pytypes, key, *, leaf, private=False):
     # OPEN_LINK plus a single path component at a time prevents hidden aliases.
     try:
         api.RegQueryValueEx(key, 'SymbolicLinkValue')
@@ -207,8 +207,9 @@ def _verify_key(api, con, security, pytypes, key, *, leaf):
         if not sd.GetSecurityDescriptorControl()[0] & security.SE_DACL_PROTECTED:
             raise BootBaselineError('unprotected_storage', 'The baseline key DACL must not inherit')
         read = con.READ_CONTROL | con.KEY_QUERY_VALUE
-        expected = {_SYSTEM: read | con.KEY_SET_VALUE, _ADMINISTRATORS: con.KEY_ALL_ACCESS,
-                    _AUTHENTICATED_USERS: read}
+        expected = {_SYSTEM: read | con.KEY_SET_VALUE, _ADMINISTRATORS: con.KEY_ALL_ACCESS}
+        if not private:
+            expected[_AUTHENTICATED_USERS] = read
         seen = {}
         for i in range(dacl.GetAceCount()):
             (kind, ace_flags), mask, *details = dacl.GetAce(i)
@@ -243,7 +244,7 @@ def _verify_key(api, con, security, pytypes, key, *, leaf):
 
 
 @contextmanager
-def _open_key(api, con, security, pytypes, *, write=False, create=False):
+def _open_key(api, con, security, pytypes, *, write=False, create=False, leaf_name=_LEAF, private=False):
     read = con.KEY_WOW64_64KEY | con.READ_CONTROL | con.KEY_QUERY_VALUE
     access = read | con.KEY_SET_VALUE if write else read
     with ExitStack() as stack:
@@ -251,7 +252,7 @@ def _open_key(api, con, security, pytypes, *, write=False, create=False):
         stack.callback(api.RegCloseKey, anchor)
         _verify_key(api, con, security, pytypes, anchor, leaf=False)
         try:
-            leaf = api.RegOpenKeyEx(anchor, _LEAF, _OPEN_LINK, access)
+            leaf = api.RegOpenKeyEx(anchor, leaf_name, _OPEN_LINK, access)
         except (OSError, pytypes.error) as exc:
             if not create or _winerror(exc) != 2:
                 raise
@@ -261,13 +262,14 @@ def _open_key(api, con, security, pytypes, *, write=False, create=False):
             _verify_key(api, con, security, pytypes, parent, leaf=False)
             attrs = pytypes.SECURITY_ATTRIBUTES()
             attrs.SECURITY_DESCRIPTOR = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-                'O:BAD:P(A;;KA;;;BA)(A;;0x20003;;;SY)(A;;0x20001;;;AU)', security.SDDL_REVISION_1)
-            created, _ = api.RegCreateKeyEx(parent, _LEAF, access, None, 0, attrs)
+                'O:BAD:P(A;;KA;;;BA)(A;;0x20003;;;SY)' + ('' if private else '(A;;0x20001;;;AU)'),
+                security.SDDL_REVISION_1)
+            created, _ = api.RegCreateKeyEx(parent, leaf_name, access, None, 0, attrs)
             stack.callback(api.RegCloseKey, created)
             # CreateKeyEx can return an existing key; always reopen without link resolution.
-            leaf = api.RegOpenKeyEx(parent, _LEAF, _OPEN_LINK, access)
+            leaf = api.RegOpenKeyEx(parent, leaf_name, _OPEN_LINK, access)
         stack.callback(api.RegCloseKey, leaf)
-        _verify_key(api, con, security, pytypes, leaf, leaf=True)
+        _verify_key(api, con, security, pytypes, leaf, leaf=True, private=private)
         yield leaf
 
 

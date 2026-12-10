@@ -5,7 +5,6 @@ from queue import Empty, SimpleQueue
 
 from nicegui import app, ui
 
-from core.nicegui_defense_runtime import DefenseRuntime
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
@@ -34,8 +33,7 @@ class Desktop:
         self._quarantine = None
         self._downloads = None
         self._defense = None
-        self._defense_runtime = DefenseRuntime() if restricted_reason is None else None
-        self._defense_alert = DefenseAlert(self._defense_runtime) if self._defense_runtime is not None else None
+        self._defense_alert = DefenseAlert() if restricted_reason is None else None
         self._whitelist = None
         self._about = None
         self._tools = None
@@ -79,18 +77,13 @@ class Desktop:
         self._download_alert.close()
         self._website_alert.close()
         self._website_test_alert.close()
-        await self._close_defense_runtime()
+        if self._defense_alert is not None:
+            self._defense_alert.close()
         if self._downloads is None and self._inbox_session is not None:
             await asyncio.to_thread(self._inbox_session.close)
         await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt, self._downloads,
                                                             self._defense, self._whitelist, self._tools, self._about, self._quarantine)
                                if page is not None))
-
-    async def _close_defense_runtime(self):
-        if self._defense_runtime is not None:
-            self._defense_runtime.invalidate()
-            self._defense_alert.close()
-            await asyncio.to_thread(self._defense_runtime.close)
 
     def render(self):
         if self._client is not None:
@@ -139,7 +132,7 @@ class Desktop:
                                               on_quarantine_changed=self._refresh_quarantine)
                     with ui.column().classes('w-full gap-4') as vt_view:
                         self._vt = VirusTotalPage(restricted_reason=self._restricted_reason,
-                                                  open_settings=lambda: navigate('settings'),
+                                                  open_settings=lambda: navigate('settings', 'vt'),
                                                   workspace_available=lambda: not self._scan.busy,
                                                   on_quarantine_changed=self._refresh_quarantine)
                 with ui.column().classes('w-full gap-4') as downloads:
@@ -149,8 +142,7 @@ class Desktop:
                                                    on_web_test=self._website_test_alert.show,
                                                    unavailable_reason=self._inbox_unavailable_reason)
                 with ui.column().classes('w-full gap-4') as quarantine:
-                    self._quarantine = QuarantinePage(restricted_reason=self._restricted_reason,
-                                                      runtime=self._defense_runtime)
+                    self._quarantine = QuarantinePage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
                 with ui.column().classes('w-full gap-4') as tools:
@@ -161,8 +153,8 @@ class Desktop:
                                                  on_saved=self._vt.refresh_key_status,
                                                  on_popup_preview=popup_preview.show,
                                                  restricted_reason=self._restricted_reason)
-                    self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
-                                                runtime=self._defense_runtime)
+                    with ui.expansion('主动防御设置', icon='security', value=False).classes('vw-card w-full min-w-0'):
+                        self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings')
                 with ui.column().classes('w-full gap-4') as about:
                     self._about = AboutPanel(on_update=update_badge.set_visibility)
 
@@ -187,6 +179,7 @@ class Desktop:
                 settings_page.dismiss_consent()
             self._quarantine.set_active(name == 'quarantine')
             self._whitelist.set_active(name == 'whitelist')
+            self._defense.set_active(name == 'settings')
             if name == 'scan':
                 if target_engine is not None and engine.value != target_engine:
                     engine.set_value(target_engine)
@@ -194,6 +187,9 @@ class Desktop:
                     show_engine(engine.value)
             elif name == 'settings':
                 settings_page.refresh()
+                if target_engine == 'vt':
+                    settings_page.open_virustotal()
+                ui.timer(0.01, self._defense.refresh_background, once=True)
             elif name == 'quarantine':
                 ui.timer(0.01, self._quarantine.refresh, once=True)
             elif name == 'whitelist':
@@ -213,8 +209,8 @@ class Desktop:
 
         ui.timer(0.15, refresh_task_gate)
         self._client = ui.context.client
-        if self._defense_runtime is not None:
-            self._client.on_disconnect(self._close_defense_runtime)
+        if self._defense_alert is not None:
+            self._client.on_disconnect(self._defense_alert.close)
             self._defense_alert.start()
         show_engine('clamav')
         navigate('home')

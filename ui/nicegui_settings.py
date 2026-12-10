@@ -20,6 +20,13 @@ _CLOSE_ACTIONS = {'exit': '直接退出', 'tray': '收进系统托盘'}
 _AUTOSAVE_OPTIONS = {DESKTOP_LANGUAGE_KEY: LANGUAGE_NAMES, DESKTOP_THEME_KEY: THEME_LABELS,
                      _CLOSE_ACTION_KEY: _CLOSE_ACTIONS}
 _AUTOSAVE_DELAY = 0.25
+_CARD_BODY_CLASSES = 'w-full gap-3 px-4 pb-4'
+
+
+def _settings_card(title: str, *, icon: str | None = None) -> ui.expansion:
+    return (ui.expansion(title, icon=icon, value=False)
+            .props('header-class="text-lg font-semibold"')
+            .classes('vw-card overflow-hidden').style('padding: 0'))
 
 
 def _text(chinese: str, english: str) -> str:
@@ -52,14 +59,12 @@ class SettingsPage:
         self._autosave_handle: asyncio.TimerHandle | None = None
         self._on_saved = on_saved
         self._on_popup_preview = on_popup_preview
-        with ui.card().classes('vw-card gap-3'):
-            with ui.row().classes('w-full items-center justify-between gap-2'):
-                ui.label(_text('设置', 'Settings')).classes('vw-title')
-                self._developer = ui.switch('开发者模式', value=False, on_change=self._toggle_developer)
+        with ui.row().classes('w-full items-center justify-between gap-2'):
+            ui.label(_text('设置', 'Settings')).classes('vw-title')
+            self._developer = ui.switch('开发者模式', value=False, on_change=self._toggle_developer)
 
-            with ui.row().classes('items-center gap-2'):
-                ui.icon('key', size='21px').classes('text-primary')
-                ui.label('VirusTotal API 密钥').classes('text-lg font-semibold')
+        self._virustotal = _settings_card('VirusTotal API 密钥', icon='key')
+        with self._virustotal, ui.column().classes(_CARD_BODY_CLASSES):
             self._status = ui.label().props('role=status').classes('font-semibold')
             ui.label('已保存的密钥不会显示。要配置或更换密钥，请输入新密钥并保存。'
                      '保存在本机，不会在此验证密钥。').classes('vw-muted text-sm')
@@ -71,12 +76,12 @@ class SettingsPage:
                 ui.button('前往 VirusTotal 扫描', icon='arrow_forward', on_click=open_scan).props(
                     'flat rounded no-caps'
                 )
-        with ui.card().classes('vw-card gap-3'):
+        with _settings_card(_text('Google Safe Browsing API 密钥（可选）',
+                                  'Google Safe Browsing API key (optional)'), icon='public'), \
+                ui.column().classes(_CARD_BODY_CLASSES):
             self._build_safe_browsing()
-        with ui.card().classes('vw-card gap-3'):
-            with ui.row().classes('items-center gap-2'):
-                ui.icon('palette', size='21px').classes('text-primary')
-                ui.label(_text('语言与外观', 'Language and appearance')).classes('text-lg font-semibold')
+        with _settings_card(_text('语言与外观', 'Language and appearance'), icon='palette'), \
+                ui.column().classes(_CARD_BODY_CLASSES):
             with ui.row().classes('w-full items-end gap-3 flex-wrap'):
                 self._language = ui.select(dict(LANGUAGE_NAMES), label='Language / 语言').props(
                     'outlined options-dense').classes('w-44')
@@ -84,18 +89,14 @@ class SettingsPage:
                                         label=t('界面主题 (重启生效)')).props('outlined options-dense').classes('w-56')
             ui.label(t('语言将在下次启动时生效。')).classes('vw-muted text-sm')
             self._appearance_status = ui.label().props('role=status').classes('vw-muted text-sm')
-        with ui.card().classes('vw-card gap-3'):
-            ui.label('关闭窗口时').classes('text-lg font-semibold')
+        with _settings_card('关闭窗口时'), ui.column().classes(_CARD_BODY_CLASSES):
             self._close_action = ui.select(_CLOSE_ACTIONS, label='点击 × 时').classes('w-56')
             self._close_status = ui.label().props('role=status').classes('vw-muted text-sm')
         self._desktop_selects = {DESKTOP_LANGUAGE_KEY: self._language, DESKTOP_THEME_KEY: self._theme,
                                  _CLOSE_ACTION_KEY: self._close_action}
         for key, select in self._desktop_selects.items():
             select.on_value_change(partial(self._desktop_changed, key))
-        with ui.card().classes('vw-card gap-3'):
-            with ui.row().classes('items-center gap-2'):
-                ui.icon('tune', size='21px').classes('text-primary')
-                ui.label('扫描设置').classes('text-lg font-semibold')
+        with _settings_card('扫描设置', icon='tune'), ui.column().classes(_CARD_BODY_CLASSES):
             self._sensitive = ui.switch('高灵敏模式', value=False, on_change=self._sensitive_changed)
             ui.label('仅调整 VirusTotal 的命中判定；不改变 ClamAV 的检测规则。').classes('vw-muted text-sm')
             self._auto = ui.switch('自动处理', value=False, on_change=self._auto_changed)
@@ -131,8 +132,8 @@ class SettingsPage:
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button(_text('取消', 'Cancel'), on_click=self._multicore_consent.close).props('flat rounded autofocus')
                 ui.button(_text('确认开启', 'Enable'), on_click=self._confirm_multicore).props('rounded unelevated')
-        with ui.card().classes('vw-card gap-3') as self._developer_options:
-            ui.label('弹窗预览').classes('text-lg font-semibold')
+        self._developer_options = _settings_card('弹窗预览')
+        with self._developer_options, ui.column().classes(_CARD_BODY_CLASSES):
             ui.label('只显示模拟告警，不执行实际操作。').classes('vw-muted text-sm')
             with ui.row().classes('w-full items-center gap-3'):
                 self._preview_kind = ui.select(_PREVIEW_TYPES, value='defense', label='预览类型').classes('w-48')
@@ -141,10 +142,11 @@ class SettingsPage:
         self._toggle_developer()
         self.refresh()
 
+    def open_virustotal(self) -> None:
+        """Reveal the key form when opened from the VirusTotal scan view."""
+        self._virustotal.open()
+
     def _build_safe_browsing(self) -> None:
-        with ui.row().classes('items-center gap-2'):
-            ui.icon('public', size='21px').classes('text-primary')
-            ui.label(_text('Google Safe Browsing API 密钥（可选）', 'Google Safe Browsing API key (optional)')).classes('text-lg font-semibold')
         self._sb_status = ui.label().props('role=status').classes('font-semibold')
         ui.label(_text(
             '启用浏览器网址检查后，桌面端会向 Google 查询网址。已保存的密钥不会显示；留空不修改。',

@@ -2,6 +2,8 @@
 import asyncio
 from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import datetime, timezone
+from functools import partial
 from threading import Event
 from uuid import uuid4
 from typing import Literal
@@ -12,6 +14,7 @@ from webview import FileDialog
 from core import desktop_whitelist as local_whitelist
 
 from core.defense_control import status as service_status
+from ui.nicegui_defense_alert import service_query
 from utils.config import load_config
 
 
@@ -43,14 +46,15 @@ _SERVICE_ERRORS = {
     'dependency_missing': '缺少 Windows 服务查询组件',
     'access_denied': '当前账户没有查询 Windows 防御服务的权限',
 }
-_OBSERVATION_STATES = {
-    'idle': '目录观察未启动', 'starting': '正在启动目录观察…',
-    'observing': '正在观察目录活动（不拦截）',
-    'settings_required': '无法启动：需保存 1–8 个本地固定磁盘的有效子目录及活动规则。',
-    'interrupted': '目录观察已中断；旧提醒已经作废。',
-    'failed': '目录观察未能启动或完全停止。',
-    'closed': '桌面会话已断开，请重新启动桌面以继续观察。',
+_HISTORY_LIMIT = 32
+_MAX_POLICY_ROOTS = 8
+_MAX_DELETE_THRESHOLD = 512
+_FILE_STATES = {
+    'idle': '未启动', 'observing': '正在观察', 'disabled': '未启用', 'failed': '观察失败',
+    'interrupted': '观察已中断', 'closed': '已停止',
 }
+_PROCESS_STATES = {'monitoring': '正在监控', 'disabled': '未启用', 'failed': '监控失败'}
+_FILE_EVENTS = {'deleted': '批量删除活动', 'modified': '修改活动', 'monitor_error': '文件观察中断'}
 _STARTUP_MODES = {
     'manual': '手动', 'automatic': '自动', 'delayed': 'Windows 延迟自启',
     'protection_delay': '启动后延迟开启防护', 'disabled': '禁用',
@@ -92,7 +96,37 @@ def _service_display(result):
         message = _SERVICE_STATES.get(state, unknown)
     mode = _STARTUP_MODES.get(result.get('startup_mode'), '未确认')
     cli = {True: '已启用', False: '已禁用'}.get(result.get('cli_enabled'), '未确认')
-    return message, f'启动方式：{mode} · 服务 CLI：{cli}'
+    detail = f'启动方式：{mode} · 服务 CLI：{cli}'
+    if result.get('deployment_matches') is False:
+        detail += ' · 服务指向其他部署，当前窗口只可查看状态。'
+    return message, detail
+
+
+def _history_display(snapshot):
+    if not isinstance(snapshot, dict):
+        return '未确认', '未确认', [], '无法验证防御服务或读取后台历史。'
+    file_state, process_state = snapshot.get('file_state'), snapshot.get('process_state')
+    events, dropped = snapshot.get('events'), snapshot.get('dropped')
+    if (not isinstance(file_state, str) or not isinstance(process_state, str) or not isinstance(events, list)
+            or type(dropped) is not int or dropped < 0):
+        return '未确认', '未确认', [], '无法验证防御服务或读取后台历史。'
+    rows = []
+    for index, event in enumerate(events[:_HISTORY_LIMIT]):
+        if not isinstance(event, dict):
+            continue
+        kind, timestamp, count = (event.get(key) for key in ('kind', 'time', 'count'))
+        if not isinstance(kind, str) or type(timestamp) is not int or type(count) is not int or count < 0:
+            continue
+        try:
+            when = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        except (OSError, OverflowError, ValueError):
+            continue
+        rows.append(dict(id=index, kind=_FILE_EVENTS.get(kind, '其他文件活动'), time=when, count=count))
+    summary = f'显示 {len(rows)} 条近期文件事件。' if rows else '暂无文件事件。'
+    summary += f' 服务报告丢弃 {dropped} 条事件。'
+    if len(events) > _HISTORY_LIMIT:
+        summary += f' 仅显示最近 {_HISTORY_LIMIT} 条。'
+    return _FILE_STATES.get(file_state, '未确认'), _PROCESS_STATES.get(process_state, '未确认'), rows, summary
 
 
 def _heading(icon, title):
@@ -112,20 +146,30 @@ class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
     def __init__(self, *, view: Literal['settings', 'whitelist'] = 'settings',
-                 restricted_reason: str | None = None, runtime=None):
+                 restricted_reason: str | None = None):
         if view not in ('settings', 'whitelist'):
             raise ValueError('Unknown defense view')
         self._view = view
         self._restricted = restricted_reason is not None
-        self._runtime = runtime if view == 'settings' and not self._restricted else None
-        self._observation_timer = None
-        self._observation_busy = False
+        self._history_timer = None
+        self._history_busy = False
+        self._policy_busy = False
+        self._policy_loaded = False
+        self._policy_timer = None
+        self._policy_saved = None
+        self._policy_syncing = False
+        self._policy_roots = []
+        self._policy_files = []
+        self._service_result = None
+        self._service_busy = False
+        self._policy_remove_buttons = []
+        self._activation = 0
         self._client = ui.context.client
         self._closed = False
         self._busy = False
         self._whitelist_rows = None
         self._whitelist_error = '尚未读取本地白名单。'
-        self._active = view == 'settings'
+        self._active = False
         self._operation = None
         self._worker = None
         self._decision = None
@@ -146,23 +190,24 @@ class DefensePage:
                 if view == 'settings':
                     self._render_preferences()
             if view == 'settings':
-                if self._runtime is not None:
-                    self._render_observation()
                 self._render_service()
+                self._render_background()
+                self._render_policy()
+                from ui.nicegui_boot_baseline import render_boot_baseline
+
+                render_boot_baseline(restricted=self._restricted)
             else:
                 self._render_whitelist()
 
         self._update_controls()
         self._initial_refresh = ui.timer(0.1, self.refresh, once=True) if view == 'settings' else None
-        if view == 'whitelist':
-            self._client.on_disconnect(self.close)
-        if self._runtime is not None:
-            self._client.on_disconnect(self._invalidate_observation)
-            self._observation_timer = ui.timer(0.5, self._refresh_observation)
-            self._refresh_observation()
+        self._client.on_disconnect(self.close)
+        if view == 'settings' and not self._restricted:
+            self._history_timer = ui.timer(5, self._refresh_history)
 
     def _render_preferences(self):
-        _heading('tune', '本机主动防御配置（只读）')
+        _heading('tune', '旧版主动防御配置（只读）')
+        ui.label('这些是旧版偏好，不控制 Windows 防御服务。').classes(_TEXT_STYLE)
         self._profile = ui.label('正在读取…').props('role=status').classes(_TEXT_STYLE)
         self._dirs = ui.label().classes(_TEXT_STYLE).style('white-space:pre-wrap;overflow-wrap:anywhere')
         _disabled_actions(('启用防御', 'shield'), ('停止防御', 'stop'), ('更改防御配置', 'edit'))
@@ -177,57 +222,311 @@ class DefensePage:
         # service consumes them. Do not add another ineffective write control.
         ui.label('仅显示旧版保存的放行偏好；未接入可验证的放行后端，不能在此修改或放行。').classes(_TEXT_STYLE)
 
-    def _render_observation(self):
+    def _session_available(self):
+        return (self._view == 'settings' and not self._closed and not self._restricted
+                and self._active and self._client.has_socket_connection)
+
+    def _render_background(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
-            _heading('visibility', '本次桌面会话的目录观察')
-            self._observation_status = ui.label().props('role=status').classes('font-semibold')
-            ui.label('仅观察保存的目录活动，不改变服务或配置。无法确认事件关联进程，'
-                     '因此不可拦截、放行、处置或执行拦截后复扫。').classes(_TEXT_STYLE)
-            with ui.row().classes('w-full flex-wrap gap-2'):
-                self._observe_button = ui.button('开始观察', icon='visibility', on_click=self._start_observation
-                                                 ).props(_ACTION_STYLE)
-                self._stop_observe_button = ui.button('停止观察', icon='stop', on_click=self._stop_observation
-                                                      ).props(_ACTION_STYLE)
+            _heading('history', '后台防御状态与文件历史')
+            self._history_status = ui.label('当前会话无法查看后台历史。' if self._restricted else '尚未查询。'
+                                            ).props('role=status').classes(_TEXT_STYLE)
+            if self._restricted:
+                return
+            ui.label('仅显示服务近期的文件活动汇总。不显示路径，不关联进程，也不表示已拦截。').classes(_TEXT_STYLE)
+            self._history_summary = ui.label().props('role=status').classes(_TEXT_STYLE)
+            columns = [dict(name=key, field=key, label=label, align='left') for key, label in (
+                ('time', '时间（UTC）'), ('kind', '文件活动'), ('count', '次数'))]
+            self._history_table = ui.table(columns=columns, rows=[], row_key='id', pagination=10
+                                           ).classes('w-full min-w-0')
+            self._history_table.set_visibility(False)
 
-    def _refresh_observation(self):
-        if self._closed or self._runtime is None:
+    async def _refresh_history(self):
+        if not self._session_available() or self._history_busy:
             return
-        state = self._runtime.status()
-        self._observation_status.set_text(_OBSERVATION_STATES.get(state, '无法确定目录观察状态'))
-        idle = not self._observation_busy and self._client.has_socket_connection
-        self._observe_button.set_enabled(idle and state not in ('starting', 'observing', 'closed'))
-        self._stop_observe_button.set_enabled(idle and state in ('observing', 'interrupted', 'failed'))
-
-    async def _start_observation(self):
-        await self._change_observation(start=True)
-
-    async def _stop_observation(self):
-        await self._change_observation(start=False)
-
-    async def _change_observation(self, *, start):
-        if (self._runtime is None or self._closed or self._observation_busy or
-                not self._client.has_socket_connection):
-            return
-        self._observation_busy = True
-        self._refresh_observation()
+        self._history_busy = True
+        activation = self._activation
         try:
-            await run.io_bound(self._runtime.start if start else self._runtime.stop)
-        finally:
-            self._observation_busy = False
-            self._refresh_observation()
+            try:
+                from core.defense_pause_protocol import desktop_defense_history
 
-    def _invalidate_observation(self):
-        if self._runtime is not None:
-            self._runtime.invalidate()
+                snapshot = await run.io_bound(service_query, desktop_defense_history)
+            except (ImportError, OSError, ValueError):
+                snapshot = None
+            if not self._session_available() or self._activation != activation:
+                return
+            file_state, process_state, rows, summary = _history_display(snapshot)
+            self._history_status.set_text(f'文件观察：{file_state} · 进程防御：{process_state}')
+            self._history_summary.set_text(summary)
+            self._history_table.rows = rows
+            self._history_table.update()
+            self._history_table.set_visibility(bool(rows))
+        finally:
+            self._history_busy = False
+
+    async def refresh_background(self):
+        if self._session_available():
+            await asyncio.gather(self._refresh_history(), self._load_policy_if_needed())
+
+    async def _load_policy_if_needed(self):
+        if not self._policy_loaded:
+            await self._load_policy()
+
+    def _render_policy(self):
+        with ui.expansion('受保护文件（夹）', icon='folder_special', value=False).classes('vw-card w-full min-w-0 gap-3'):
+            ui.label('改动会自动保存，下次服务启动时生效。不会自动重启服务。').classes(_TEXT_STYLE)
+            if self._restricted:
+                ui.label('当前会话不能编辑受保护文件策略。').classes(_TEXT_STYLE)
+                return
+            ui.label(f'最多 {_MAX_POLICY_ROOTS} 个本地文件或文件夹。'
+                     '没有文件夹或未选择任何活动时，文件观察不会启动。').classes(_TEXT_STYLE)
+            self._policy_status = ui.label('尚未读取策略。').props('role=status').classes(_TEXT_STYLE)
+            self._policy_root_list = ui.column().classes('w-full min-w-0 gap-1')
+            with ui.row().classes('flex-wrap gap-2'):
+                self._policy_add = ui.button('选择文件夹', icon='create_new_folder', on_click=self._pick_policy_root
+                                             ).props(_ACTION_STYLE)
+                self._policy_add_file = ui.button('选择文件', icon='description', on_click=self._pick_policy_file).props(_ACTION_STYLE)
+                self._policy_reload = ui.button('重新读取（放弃未保存更改）', on_click=self._load_policy).props(_ACTION_STYLE)
+            with ui.row().classes('flex-wrap items-center gap-3'):
+                self._policy_delete = ui.checkbox('观察删除活动', on_change=self._policy_changed)
+                self._policy_modify = ui.checkbox('观察修改活动', on_change=self._policy_changed)
+                self._policy_threshold = ui.number('批量删除阈值', min=1, max=_MAX_DELETE_THRESHOLD, step=1, precision=0, on_change=self._policy_changed)
+
+    def _can_edit_policy(self):
+        return self._session_available() and self._policy_loaded and not self._policy_busy
+
+    def _update_policy_controls(self):
+        enabled = self._can_edit_policy()
+        self._policy_reload.set_enabled(self._session_available() and not self._policy_busy)
+        self._policy_add.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
+        self._policy_add_file.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
+        for control in (self._policy_delete, self._policy_modify, self._policy_threshold,
+                        *self._policy_remove_buttons):
+            control.set_enabled(enabled)
+
+    def _show_policy_roots(self):
+        self._policy_root_list.clear()
+        self._policy_remove_buttons.clear()
+        with self._policy_root_list:
+            if not (self._policy_roots or self._policy_files):
+                ui.label('未配置文件或文件夹。').classes(_TEXT_STYLE)
+            for root in (*self._policy_roots, *self._policy_files):
+                with ui.row().classes('items-center w-full min-w-0 flex-wrap gap-2'):
+                    ui.label(root).classes('flex-1 min-w-0').style('overflow-wrap:anywhere')
+                    self._policy_remove_buttons.append(ui.button(
+                        '移除', on_click=lambda root=root: self._remove_policy_root(root)).props('flat no-caps'))
+
+    def _apply_policy(self, result):
+        if not isinstance(result, dict):
+            raise ValueError('Invalid file policy')
+        roots = result.get('roots')
+        files = result.get('files', ())
+        watch_delete, watch_modify, threshold = (result.get(key) for key in ('watch_delete', 'watch_modify', 'threshold'))
+        if (not isinstance(roots, (list, tuple)) or len(roots) > _MAX_POLICY_ROOTS
+                or not isinstance(files, (list, tuple)) or len(roots) + len(files) > _MAX_POLICY_ROOTS
+                or not all(isinstance(root, str) and root for root in (*roots, *files))
+                or type(watch_delete) is not bool or type(watch_modify) is not bool or type(threshold) is not int):
+            raise ValueError('Invalid file policy')
+        self._policy_roots = list(roots)
+        self._policy_files = list(files)
+        self._policy_syncing = True
+        try:
+            self._policy_delete.set_value(watch_delete)
+            self._policy_modify.set_value(watch_modify)
+            self._policy_threshold.set_value(threshold)
+        finally:
+            self._policy_syncing = False
+        self._policy_saved = result
+        self._show_policy_roots()
+        self._policy_loaded = True
+
+    async def _load_policy(self):
+        if not self._session_available() or self._policy_busy:
+            return
+        if self._policy_timer is not None:
+            self._policy_timer.cancel()
+            self._policy_timer = None
+        self._policy_busy = True
+        self._update_policy_controls()
+        self._policy_status.set_text('正在读取保存的文件策略…')
+        try:
+            from core.service_file_monitor import read_file_policy
+
+            result = await run.io_bound(read_file_policy)
+            if not self._closed:
+                self._apply_policy(result)
+                self._policy_status.set_text('已读取保存的文件策略。')
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+            if not self._closed:
+                self._policy_loaded = False
+                self._policy_status.set_text('无法读取已保存策略；编辑已停用，请重新读取。')
+        finally:
+            self._policy_busy = False
+            if not self._closed:
+                self._update_policy_controls()
+
+    async def _pick_policy_file(self):
+        await self._pick_policy_root(file=True)
+
+    async def _pick_policy_root(self, *, file=False):
+        if not self._can_edit_policy() or len(self._policy_roots) + len(self._policy_files) >= _MAX_POLICY_ROOTS:
+            return
+        window = app.native.main_window
+        if window is None:
+            self._policy_status.set_text('请在 VirusWise 桌面窗口内选择本机文件夹。')
+            return
+        activation = self._activation
+        self._policy_busy = True
+        self._update_policy_controls()
+        try:
+            paths = await window.create_file_dialog(FileDialog.OPEN if file else FileDialog.FOLDER, allow_multiple=False)
+            if not self._session_available() or self._activation != activation:
+                return
+            if isinstance(paths, (tuple, list)) and len(paths) == 1 and isinstance(paths[0], str) and paths[0]:
+                root = paths[0]
+                if any(root.casefold() == existing.casefold() for existing in (*self._policy_roots, *self._policy_files)):
+                    self._policy_status.set_text('此文件夹已在列表中。')
+                else:
+                    (self._policy_files if file else self._policy_roots).append(root)
+                    self._show_policy_roots()
+                    self._policy_status.set_text('已添加，正在等待自动保存。')
+        except Exception:
+            if self._session_available() and self._activation == activation:
+                self._policy_status.set_text('无法打开本机文件夹选择器。')
+        finally:
+            self._policy_busy = False
+            if not self._closed:
+                self._update_policy_controls()
+                if 'paths' in locals() and paths:
+                    self._policy_changed()
+
+    def _remove_policy_root(self, root):
+        entries = self._policy_roots if root in self._policy_roots else self._policy_files
+        if self._can_edit_policy() and root in entries:
+            entries.remove(root)
+            self._show_policy_roots()
+            self._update_policy_controls()
+            self._policy_changed()
+
+    def _policy_changed(self, _event=None):
+        if self._policy_syncing or not self._can_edit_policy():
+            return
+        if self._policy_timer is not None:
+            self._policy_timer.cancel()
+        self._policy_status.set_text('有改动，正在等待自动保存…')
+        with self._client:
+            self._policy_timer = ui.timer(.35, self._save_policy, once=True)
+
+    async def _save_policy(self):
+        self._policy_timer = None
+        if self._closed or self._restricted or not self._client.has_socket_connection or not self._policy_loaded or self._policy_busy:
+            return
+        threshold = self._policy_threshold.value
+        watch_delete, watch_modify = self._policy_delete.value, self._policy_modify.value
+        if (type(threshold) not in (int, float) or not 1 <= threshold <= _MAX_DELETE_THRESHOLD or threshold % 1 != 0
+                or type(watch_delete) is not bool or type(watch_modify) is not bool):
+            self._policy_status.set_text('请输入有效的整数阈值并检查活动选项。')
+            return
+        draft = dict(roots=list(self._policy_roots), files=list(self._policy_files),
+                     watch_delete=watch_delete, watch_modify=watch_modify, threshold=int(threshold))
+        if self._policy_saved is not None and draft == {**self._policy_saved, 'files': list(self._policy_saved.get('files', ()))}:
+            self._policy_status.set_text('已保存文件策略。')
+            return
+        self._policy_busy = True
+        self._update_policy_controls()
+        self._policy_status.set_text('正在验证并保存文件策略…')
+        try:
+            from core.service_file_monitor import save_file_policy
+
+            result = await self._work(partial(save_file_policy, **draft))
+            if not self._closed:
+                self._apply_policy(result)
+                self._policy_status.set_text('已保存文件策略，将在下次服务启动时生效。')
+        except ValueError:
+            if not self._closed:
+                if self._policy_saved is not None:
+                    self._apply_policy(self._policy_saved)
+                self._policy_status.set_text('未保存：请检查路径和设置，已还原上次保存的值。')
+        except (ImportError, OSError, RuntimeError, TypeError):
+            if not self._closed:
+                if self._policy_saved is not None:
+                    self._apply_policy(self._policy_saved)
+                self._policy_status.set_text('无法确认保存，已恢复上次保存的值。')
+        finally:
+            self._policy_busy = False
+            if not self._closed:
+                self._update_policy_controls()
+
 
     def _render_service(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             _heading('settings_suggest', 'Windows 防御服务')
             self._service = ui.label('尚未查询').props('role=status').classes('font-semibold')
             self._service_info = ui.label().classes(_TEXT_STYLE)
-            ui.label('本页不会安装、启动、停止或卸载服务。').classes(_TEXT_STYLE)
-            _disabled_actions(('安装服务', 'add_circle_outline'), ('启动服务', 'play_arrow'),
-                              ('停止服务', 'stop'), ('卸载服务', 'delete_outline'))
+            ui.label('仅操作已安装且与当前部署匹配的服务。').classes(_TEXT_STYLE)
+            self._service_action_status = ui.label().props('role=status').classes(_TEXT_STYLE)
+            self._service_buttons = {}
+            with ui.row().classes('flex-wrap gap-2'):
+                for action, label in (('enable','改为手动启动'), ('start','启动服务'), ('stop','停止服务')):
+                    self._service_buttons[action] = ui.button(label, on_click=partial(self._service_action, action)).props(_ACTION_STYLE)
+            self._update_service_buttons()
+
+    def _allowed_service_actions(self):
+        result = self._service_result or {}
+        if (not self._session_available() or self._service_busy or not result.get('ok')
+                or result.get('deployment_matches') is not True):
+            return ()
+        state, mode = result.get('service_state'), result.get('startup_mode')
+        if state == 'stopped':
+            return ('enable',) if mode == 'disabled' else ('start',) if mode in ('manual', 'automatic', 'delayed', 'protection_delay') else ()
+        return ('stop',) if state in ('running', 'paused') else ()
+
+    def _update_service_buttons(self):
+        allowed = self._allowed_service_actions()
+        for action, button in self._service_buttons.items():
+            button.set_enabled(action in allowed)
+
+    async def _service_action(self, action):
+        if action not in self._allowed_service_actions():
+            return
+        generation = self._activation
+        text = {'enable':'允许手动启动此服务？这不会设置开机自启，也不会启动服务。',
+                'start':'启动已安装的 Windows 防御服务？', 'stop':'停止服务？后台文件和进程监控将停止。'}[action]
+        self._service_busy = True
+        self._update_service_buttons()
+        try:
+            with ui.dialog() as dialog, ui.card():
+                ui.label(text)
+                with ui.row():
+                    ui.button('取消', on_click=lambda: dialog.submit(False)).props('flat')
+                    ui.button('确认', on_click=lambda: dialog.submit(True))
+            try:
+                async with asyncio.timeout(30):
+                    confirmed = await dialog
+            except TimeoutError:
+                return
+            finally:
+                dialog.delete()
+            if confirmed is not True or not self._session_available() or generation != self._activation:
+                return
+            from core import defense_control
+            work = getattr(defense_control, action + '_for_ui')
+            self._service_action_status.set_text('正在请求 Windows…')
+            result = await run.io_bound(partial(work, allow_system_effects=True))
+            if not self._closed:
+                code = result.get('code', 'unknown')
+                labels = {'deployment_mismatch':'服务指向其他部署，本窗口不能操作。',
+                          'access_denied':'权限不足。', 'not_installed':'未安装服务。',
+                          'readiness_unconfirmed':'服务已启动，防护尚未确认就绪。'}
+                self._service_action_status.set_text(labels.get(code, ('请求成功：' if result.get('ok') else '未完成：') + code))
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            if not self._closed:
+                self._service_action_status.set_text('无法完成服务操作。')
+        finally:
+            self._service_busy = False
+            if not self._closed:
+                await self.refresh()
+                self._update_service_buttons()
 
     @staticmethod
     def _entry_columns():
@@ -279,8 +578,14 @@ class DefensePage:
             self._remove_button.set_enabled(enabled and self._selected_entry() is not None)
             self._cancel_button.set_visibility(self._operation is not None)
             self._cancel_button.set_enabled(self._operation is not None and not self._operation.is_set())
+        else:
+            self._update_service_buttons()
+            if not self._restricted:
+                self._update_policy_controls()
 
     def set_active(self, active):
+        if self._active != active:
+            self._activation += 1
         self._active = active
         if not active:
             self._cancel()
@@ -483,9 +788,12 @@ class DefensePage:
             self._show_profile(profile)
             result = await run.io_bound(service_status)
             if not self._closed:
+                self._service_result = result
+                self._update_service_buttons()
                 message, detail = _service_display(result)
                 self._service.set_text(message)
                 self._service_info.set_text(detail)
+            await self.refresh_background()
         finally:
             self._busy = False
             if not self._closed:
@@ -495,11 +803,13 @@ class DefensePage:
         if not self._closed:
             self._closed = True
             self._cancel()
+            if self._policy_timer is not None:
+                self._policy_timer.cancel()
+                self._policy_timer = None
             if self._initial_refresh is not None:
                 self._initial_refresh.cancel()
-            self._invalidate_observation()
-            if self._observation_timer is not None:
-                self._observation_timer.cancel()
+            if self._history_timer is not None:
+                self._history_timer.cancel()
 
     async def shutdown(self):
         self.close()
