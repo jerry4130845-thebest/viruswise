@@ -261,8 +261,8 @@ def ensure_service_stopped():
 
 # 说明：下面名为 installation lock 的函数负责实现本模块中的一项具体功能。
 @contextmanager
-def installation_lock(root, *, exclusive=False):
-    """Hold a Windows share-mode lock for this installation until context exit."""
+def installation_lock(root, *, exclusive=False, existing_only=False):
+    """Hold the share-mode lock; existing_only never creates a replacement lock."""
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -346,8 +346,8 @@ def installation_lock(root, *, exclusive=False):
             str(lock),
             0x40000000 if exclusive else 0x80000000,
             0 if exclusive else 1,
-            c.byref(attrs),
-            4,
+            None if existing_only else c.byref(attrs),
+            3 if existing_only else 4,  # OPEN_EXISTING / OPEN_ALWAYS
             0x00200000,
             None,
         )

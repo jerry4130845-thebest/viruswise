@@ -1,11 +1,14 @@
 #ifndef AppVersion
-  #error Use installer/build.py to supply the onedir payload and version.
+  #error Use installer/build.py to supply the onedir payload, version and channel.
 #endif
 
 [Setup]
 AppId={{80F161EE-6735-43D7-B559-316A090B8477}
 AppName=VirusWise
 AppVersion={#AppVersion}
+AppVerName=VirusWise {#AppVersion} ({#AppChannel})
+VersionInfoDescription=VirusWise Setup ({#AppVersion}, {#AppChannel})
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={code:FixedDirectory}
 DisableDirPage=no
 AppendDefaultDirName=no
@@ -36,7 +39,7 @@ UninstallFilesDir={app}\_setup
 UninstallDisplayIcon={app}\VirusWise.exe
 SetupMutex=VirusWiseOfflineInstaller80F161EE,Global\VirusWiseOfflineInstaller80F161EE
 OutputDir={#GeneratedDir}\out
-OutputBaseFilename=viruswise_installer_V{#AppVersion}_offline
+OutputBaseFilename={#InstallerOutputName}
 Compression=lzma2
 SolidCompression=yes
 

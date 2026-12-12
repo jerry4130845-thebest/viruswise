@@ -1,14 +1,24 @@
 """Compile a local offline setup from a trusted, already built x64 onedir."""
 import argparse
+import ctypes
+from ctypes import wintypes
 import hashlib
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = r"Software\VirusWise\OfflineSetup\80F161EE-6735-43D7-B559-316A090B8477"
+
+VERSION_PATTERN = r"[0-9]{1,10}(?:\.[0-9]{1,10}){2}"
+CHANNELS = ("stable", "preview")
+# RT_RCDATA and a project-specific identifier; keep in sync with viruswise.spec.
+RELEASE_RESOURCE_TYPE = 10
+RELEASE_RESOURCE_ID = 29871
+RELEASE_PATTERN = re.compile(rf"VirusWiseRelease/1 ({VERSION_PATTERN}) ({'|'.join(CHANNELS)})\n".encode("ascii"))
 
 
 def checked(path, *, directory):
@@ -84,14 +94,56 @@ def checked_x64_exe(path, *, subsystem):
     return path
 
 
-def generate(generated, onedir):
+def release_identity(path):
+    """Read the release resource from a Windows PE without executing it."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    for name, restype, argtypes in (
+        ("LoadLibraryExW", wintypes.HMODULE, (wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD)),
+        ("FindResourceExW", wintypes.HRSRC, (wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p, wintypes.WORD)),
+        ("SizeofResource", wintypes.DWORD, (wintypes.HMODULE, wintypes.HRSRC)),
+        ("LoadResource", wintypes.HGLOBAL, (wintypes.HMODULE, wintypes.HRSRC)),
+        ("LockResource", ctypes.c_void_p, (wintypes.HGLOBAL,)),
+        ("FreeLibrary", wintypes.BOOL, (wintypes.HMODULE,)),
+    ):
+        func = getattr(kernel, name)
+        func.restype, func.argtypes = restype, argtypes
+
+    # LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+    module = kernel.LoadLibraryExW(str(path.absolute()), None, 0x40 | 0x20)
+    if not module:
+        raise OSError(f"Cannot read PE resources from {path.name}: {ctypes.WinError(ctypes.get_last_error())}")
+    try:
+        resource = kernel.FindResourceExW(module, RELEASE_RESOURCE_TYPE, RELEASE_RESOURCE_ID, 0)
+        if not resource:
+            raise ValueError(f"{path.name} has no built-in release identity; rebuild the onedir with viruswise.spec")
+        size = kernel.SizeofResource(module, resource)
+        loaded = kernel.LoadResource(module, resource) if 0 < size <= 64 else None
+        address = kernel.LockResource(loaded) if loaded else None
+        identity = RELEASE_PATTERN.fullmatch(ctypes.string_at(address, size)) if address else None
+        if not identity:
+            raise ValueError(f"{path.name} has a malformed built-in release identity")
+        return identity[1].decode("ascii"), identity[2].decode("ascii")
+    finally:
+        kernel.FreeLibrary(module)
+
+
+def generate(generated, onedir, expected_identity):
     license_file = checked(HERE.parent / "LICENSE", directory=False)
-    exe = checked_x64_exe(onedir / "VirusWise.exe", subsystem=3)
-    launcher = checked_x64_exe(onedir / "VirusWiseLauncher.exe", subsystem=2)
+    # Compile the same copies whose PE headers, identities, and hashes we verify.
+    executables = []
+    for name, subsystem in (("VirusWise.exe", 3), ("VirusWiseLauncher.exe", 2)):
+        source = checked(onedir / name, directory=False)
+        staged = generated / name
+        shutil.copyfile(source, staged)
+        actual = release_identity(checked_x64_exe(staged, subsystem=subsystem))
+        if actual != expected_identity:
+            raise ValueError(f"{name} was built as {actual[0]} ({actual[1]}), "
+                             f"expected {expected_identity[0]} ({expected_identity[1]})")
+        executables.append((staged, (name,)))
     internal = list(internal_files(onedir / "_internal"))
     if not internal:
         raise ValueError("The onedir _internal tree is empty")
-    payload = [(p, p.relative_to(onedir).parts) for p in [exe, launcher, *internal]]
+    payload = executables + [(p, p.relative_to(onedir).parts) for p in internal]
     lock = generated / ".viruswise-update.lock"
     lock.write_bytes(b"")
     payload += [(license_file, ("LICENSE",)), (lock, (lock.name,))]
@@ -108,9 +160,11 @@ def generate(generated, onedir):
         dest = "{app}" + ("\\" + parent if parent else "")
         for stop in range(1, len(parts)):
             dirs.add("\\".join(parts[:stop]))
+        # The update lock must survive payload replacements as the same file.
+        flags = "ignoreversion onlyifdoesntexist" if parts == (lock.name,) else "ignoreversion"
         files.append(
             f'Source: "{safe_source(source)}"; DestDir: "{dest}"; '
-            f'DestName: "{parts[-1]}"; Flags: ignoreversion; BeforeInstall: ValidateFile(\'{item}\')'
+            f'DestName: "{parts[-1]}"; Flags: {flags}; BeforeInstall: ValidateFile(\'{item}\')'
         )
         registry.append(
             f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '
@@ -151,6 +205,7 @@ def generate(generated, onedir):
     for language in ("en", "zh-CN"):
         notes = (HERE / f"notes.{language}.txt").read_text(encoding="utf-8-sig")
         put(generated / f"terms.{language}.txt", [notes.rstrip("\n"), "", license_text])
+    return actual
 
 
 def publish_candidate(staged, destination):
@@ -177,27 +232,32 @@ def publish_candidate(staged, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onedir", type=Path, required=True)
-    parser.add_argument("--version", required=True)
+    parser.add_argument("--version", required=True, help="Expected numeric version of the built payload")
+    parser.add_argument("--channel", choices=CHANNELS, required=True, help="Expected channel of the built payload")
     parser.add_argument("--iscc", type=Path, required=True, help="Installed Inno Setup 6 ISCC.exe")
     parser.add_argument("--chinese-messages", type=Path, required=True, help="Trusted Inno ChineseSimplified.isl")
     parser.add_argument("--syntax-only", action="store_true", help="Use ISCC /O- without publishing any EXE")
     args = parser.parse_args()
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:_preview[0-9]+)?", args.version):
-        parser.error("expected 1.2.3 or 1.2.3_preview1")
+    if not re.fullmatch(VERSION_PATTERN, args.version):
+        parser.error("--version must be a three-component numeric version (e.g. 1.2.3)")
     try:
         compiler = checked_chain(args.iscc, directory=False)
         chinese = checked_chain(args.chinese_messages, directory=False)
         onedir = checked_chain(args.onedir, directory=True)
         with tempfile.TemporaryDirectory(prefix=".build-", dir=HERE) as temp:
             generated = Path(temp)
-            generate(generated, onedir)
+            version, channel = generate(generated, onedir, (args.version, args.channel))
+            suffix = "_preview" if channel == "preview" else ""
+            output_name = f"viruswise_installer_v{version}{suffix}"
             # Give Inno an explicit encoding for Chinese text in both includes.
             for source_name in ("VirusWise.iss", "safety.iss"):
                 text = (HERE / source_name).read_text(encoding="utf-8-sig")
                 put(generated / source_name, [text.rstrip("\n")])
             wrapper = generated / "compile.iss"
             put(wrapper, [
-                f'#define AppVersion "{args.version}"',
+                f'#define AppVersion "{version}"',
+                f'#define AppChannel "{channel}"',
+                f'#define InstallerOutputName "{output_name}"',
                 f'#define GeneratedDir "{safe_source(generated)}"',
                 f'#define ChineseMessages "{safe_source(chinese)}"',
                 f'#define ManifestKey "{MANIFEST}"',
@@ -209,7 +269,7 @@ def main():
                 print("Installer source check passed; no installer was written or published.")
                 return
             subprocess.run([str(compiler), str(wrapper)], check=True, cwd=HERE)
-            filename = f"viruswise_installer_V{args.version}_offline.exe"
+            filename = f"{output_name}.exe"
             destination = HERE / filename
             digest = publish_candidate(generated / "out" / filename, destination)
         print(f"Installer: {destination}\nSHA-256: {digest}")

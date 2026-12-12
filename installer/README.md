@@ -4,7 +4,7 @@
 
 ## 下一版怎么打包
 
-1. 在 versions.py 中更新主程序版本。在项目根目录用现有 Windows x64 Python 环境构建完整目录（保留 `VirusWiseLauncher.exe`、`VirusWise.exe` 和同级 `_internal`）。示例版本 2.7.4：
+1. 为目标发行设置 [versions.py](../versions.py) 的 `CURRENT_VERSION` 和 `CURRENT_CHANNEL`；正式用 `stable`，预览用 `preview`。在项目根目录用现有 Windows x64 Python 环境构建完整目录（保留 `VirusWiseLauncher.exe`、`VirusWise.exe` 和同级 `_internal`）。示例版本 2.7.4：
 
 ~~~powershell
 python -m PyInstaller --distpath dist --workpath build viruswise.spec
@@ -13,12 +13,21 @@ python -m PyInstaller --distpath dist --workpath build viruswise.spec
 2. 用同一套脚本编译中英双语 Setup。ISCC 已安装到本机当前用户目录。简体中文使用 [Inno 官方语言文件](https://jrsoftware.org/files/istrans/)，下载一次后保存在固定位置就能复用；英文使用编译器自带的 Default.isl。
 
 ~~~powershell
-python -B installer/build.py --onedir 'dist\VirusWise-2.7.4-windows-x64-local-candidate' --version 2.7.4 --iscc "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" --chinese-messages 'C:\path\to\ChineseSimplified.isl'
+python -B installer/build.py --onedir 'dist\VirusWise-2.7.4-stable-windows-x64-local-candidate' --version 2.7.4 --channel stable --iscc "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" --chinese-messages 'C:\path\to\ChineseSimplified.isl'
 ~~~
 
-预览版将 --version 改成 2.7.4_preview1；主程序目录仍使用 2.7.4。构建脚本不下载文件，也不运行载荷。
+预览版用 `CURRENT_CHANNEL = "preview"` 重新构建 onedir，传入对应的 `dist\VirusWise-2.7.4-preview-windows-x64-local-candidate` 与 `--channel preview`；`--version 2.7.4` 不变，不带 v 或渠道后缀。
 
-输出为 `installer/viruswise_installer_V<version>_offline.exe`。编译在临时目录进行，成功且通过 PE 头检查才替换同名产物，并打印 SHA-256。仅接受 x64、分别使用 GUI 和控制台子系统的 `VirusWiseLauncher.exe` 与 `VirusWise.exe`。只嵌入这两个程序、`_internal` 中的普通文件、[GPL 原文](../LICENSE)以及由 [build.py](build.py) 临时生成的 `viruswise-installed.marker`；另生成一个空的 `.viruswise-update.lock`，供普通用户读取。条款页另嵌安装须知。只为全机和仅为我模式生成卸载元数据和卸载器（应用的 `_setup` 子目录），不属于 PyInstaller 载荷。不会打包 onedir 根下其他文件。
+构建脚本只接受可信的、已完成的 onedir。它不下载或运行载荷，也不以当前源码或目录名推断身份。脚本从两个 EXE 的内置 PE 资源读取实际构建版本及渠道，任一个缺失、格式错误或不匹配都在调用 ISCC 之前失败。旧 onedir 缺少身份资源，须重新构建，不能靠重命名变更渠道。此检查防止混用候选，不替代可信发布签名。
+
+输出附件名（小写 v，无 `_offline` 或预览编号）：
+
+| 渠道 | GitHub 标签（以 3.0.0 为例） | 安装器文件名 |
+| --- | --- | --- |
+| `stable` | `V3.0.0` | `viruswise_installer_v3.0.0.exe` |
+| `preview` | `V3.0.0-preview`（Pre-release） | `viruswise_installer_v3.0.0_preview.exe` |
+
+经核验的版本和渠道同时写入 Setup 的文件描述。产物写入 `installer/`。编译在临时目录进行，成功且通过 PE 头检查才替换同名产物，并打印 SHA-256。仅接受 x64、分别使用 GUI 和控制台子系统的 `VirusWiseLauncher.exe` 与 `VirusWise.exe`。只嵌入这两个程序、`_internal` 中的普通文件、[GPL 原文](../LICENSE)以及由 [build.py](build.py) 临时生成的 `viruswise-installed.marker`；另生成一个空的 `.viruswise-update.lock`，供普通用户读取。条款页另嵌安装须知。只为全机和仅为我模式生成卸载元数据和卸载器（应用的 `_setup` 子目录），不属于 PyInstaller 载荷。不会打包 onedir 根下其他文件。
 
 同一标记文件按模式写入精确 ASCII 字节，不含 BOM 或换行：仅为我 `VirusWise Setup`（兼容旧记录）、全机 `VirusWise Machine Setup`、便携 `VirusWise Portable`。只检源码时，在上述命令加 `--syntax-only`：编译器使用 `ISCC /O-`，且不进入产物发布分支。
 

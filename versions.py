@@ -2,3 +2,5 @@
 """Current VirusWise release version (major.minor.patch)."""
 
 CURRENT_VERSION = "2.7.3"
+# Set alongside CURRENT_VERSION for the build; never infer from the runtime environment.
+CURRENT_CHANNEL = 'stable'

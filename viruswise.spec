@@ -10,12 +10,29 @@ ROOT = Path(SPECPATH).resolve()
 if sysconfig.get_platform() != 'win-amd64':
     raise SystemExit('Build the Windows candidate with installed x64 Windows Python.')
 version_tree = ast.parse((ROOT / 'versions.py').read_text(encoding='utf-8'))
-version = next(ast.literal_eval(node.value) for node in version_tree.body
-               if isinstance(node, ast.Assign)
-               and any(isinstance(target, ast.Name) and target.id == 'CURRENT_VERSION'
-                       for target in node.targets))
-if not re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]{1,12}){2}', version):
-    raise SystemExit('CURRENT_VERSION must be a three-component version.')
+
+
+def release_constant(name):
+    values = [node.value for node in version_tree.body if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)]
+    if len(values) != 1 or not isinstance(values[0], ast.Constant) or not isinstance(values[0].value, str):
+        raise SystemExit(f'{name} must be declared once as a string literal in versions.py.')
+    return values[0].value
+
+
+version = release_constant('CURRENT_VERSION')
+channel = release_constant('CURRENT_CHANNEL')
+if not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]{1,10}){2}', version):
+    raise SystemExit('CURRENT_VERSION must be a three-component version (up to 10 digits per component).')
+if channel not in ('stable', 'preview'):
+    raise SystemExit('CURRENT_CHANNEL must be stable or preview.')
+
+# The resource lives inside both EXEs, not in a relabelable onedir sidecar.
+# Keep format/type/name in sync with installer/build.py. Include the identity
+# in the work filename so a channel/version change also invalidates EXE caching.
+identity = Path(workpath) / f'viruswise-release-v1-{version}-{channel}.bin'
+identity.write_bytes(f'VirusWiseRelease/1 {version} {channel}\n'.encode('ascii'))
+release_resources = [f'{identity},10,29871,0']
 
 # Collect only dependency resources. No update pin, protocol-2 release manifest,
 # browser host EXE, or local configuration/data goes in this manual candidate.
@@ -64,6 +81,7 @@ exe = EXE(
     console=True,
     hide_console='hide-early',
     uac_admin=False,
+    resources=release_resources,
     contents_directory='_internal',
 )
 launcher_analysis = Analysis([launcher_source], pathex=[str(ROOT)])
@@ -78,6 +96,7 @@ launcher_exe = EXE(
     upx=False,
     console=False,
     uac_admin=False,
+    resources=release_resources,
     contents_directory='_internal',
 )
 coll = COLLECT(
@@ -89,5 +108,5 @@ coll = COLLECT(
     launcher_analysis.datas,
     strip=False,
     upx=False,
-    name=f'VirusWise-{version}-windows-x64-local-candidate',
+    name=f'VirusWise-{version}-{channel}-windows-x64-local-candidate',
 )
