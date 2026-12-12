@@ -7,7 +7,10 @@ from nicegui import ui
 
 from core.scanning import CLAMAV_MULTICORE_KEY, clamav_multicore_enabled
 from ui.i18n import LANGUAGE_NAMES, t
-from ui.nicegui_preferences import DESKTOP_LANGUAGE_KEY, DESKTOP_THEME_KEY, THEME_LABELS, desktop_preferences_from_config
+from ui.nicegui_preferences import (
+    DESKTOP_CLOSE_ACTION_KEY, DESKTOP_LANGUAGE_KEY, DESKTOP_THEME_KEY, THEME_LABELS,
+    desktop_close_action, desktop_preferences_from_config,
+)
 from utils.config import load_config, save_config
 
 
@@ -15,18 +18,20 @@ AUTO_QUARANTINE_KEY = 'nicegui_auto_quarantine_v1'
 _SENSITIVE_KEY = 'sensitive'
 SAFE_BROWSING_KEY = 'safe_browsing_api_key'
 _PREVIEW_TYPES = {'defense': '主动防御', 'download': '下载扫描', 'manual': '手动扫描'}
-_CLOSE_ACTION_KEY = 'nicegui_close_action'
 _CLOSE_ACTIONS = {'exit': '直接退出', 'tray': '收进系统托盘'}
 _AUTOSAVE_OPTIONS = {DESKTOP_LANGUAGE_KEY: LANGUAGE_NAMES, DESKTOP_THEME_KEY: THEME_LABELS,
-                     _CLOSE_ACTION_KEY: _CLOSE_ACTIONS}
+                     DESKTOP_CLOSE_ACTION_KEY: _CLOSE_ACTIONS}
 _AUTOSAVE_DELAY = 0.25
-_CARD_BODY_CLASSES = 'w-full gap-3 px-4 pb-4'
 
 
-def _settings_card(title: str, *, icon: str | None = None) -> ui.expansion:
+def settings_card(title: str, *, icon: str | None = None) -> ui.expansion:
     return (ui.expansion(title, icon=icon, value=False)
             .props('header-class="text-lg font-semibold"')
             .classes('vw-card overflow-hidden').style('padding: 0'))
+
+
+def settings_card_body() -> ui.column:
+    return ui.column().classes('w-full gap-3 px-4 pb-4')
 
 
 def _text(chinese: str, english: str) -> str:
@@ -63,8 +68,8 @@ class SettingsPage:
             ui.label(_text('设置', 'Settings')).classes('vw-title')
             self._developer = ui.switch('开发者模式', value=False, on_change=self._toggle_developer)
 
-        self._virustotal = _settings_card('VirusTotal API 密钥', icon='key')
-        with self._virustotal, ui.column().classes(_CARD_BODY_CLASSES):
+        self._virustotal = settings_card('VirusTotal API 密钥', icon='key')
+        with self._virustotal, settings_card_body():
             self._status = ui.label().props('role=status').classes('font-semibold')
             ui.label('已保存的密钥不会显示。要配置或更换密钥，请输入新密钥并保存。'
                      '保存在本机，不会在此验证密钥。').classes('vw-muted text-sm')
@@ -76,12 +81,12 @@ class SettingsPage:
                 ui.button('前往 VirusTotal 扫描', icon='arrow_forward', on_click=open_scan).props(
                     'flat rounded no-caps'
                 )
-        with _settings_card(_text('Google Safe Browsing API 密钥（可选）',
+        with settings_card(_text('Google Safe Browsing API 密钥（可选）',
                                   'Google Safe Browsing API key (optional)'), icon='public'), \
-                ui.column().classes(_CARD_BODY_CLASSES):
+                settings_card_body():
             self._build_safe_browsing()
-        with _settings_card(_text('语言与外观', 'Language and appearance'), icon='palette'), \
-                ui.column().classes(_CARD_BODY_CLASSES):
+        with settings_card(_text('语言与外观', 'Language and appearance'), icon='palette'), \
+                settings_card_body():
             with ui.row().classes('w-full items-end gap-3 flex-wrap'):
                 self._language = ui.select(dict(LANGUAGE_NAMES), label='Language / 语言').props(
                     'outlined options-dense').classes('w-44')
@@ -89,14 +94,14 @@ class SettingsPage:
                                         label=t('界面主题 (重启生效)')).props('outlined options-dense').classes('w-56')
             ui.label(t('语言将在下次启动时生效。')).classes('vw-muted text-sm')
             self._appearance_status = ui.label().props('role=status').classes('vw-muted text-sm')
-        with _settings_card('关闭窗口时'), ui.column().classes(_CARD_BODY_CLASSES):
+        with settings_card('关闭窗口时'), settings_card_body():
             self._close_action = ui.select(_CLOSE_ACTIONS, label='点击 × 时').classes('w-56')
             self._close_status = ui.label().props('role=status').classes('vw-muted text-sm')
         self._desktop_selects = {DESKTOP_LANGUAGE_KEY: self._language, DESKTOP_THEME_KEY: self._theme,
-                                 _CLOSE_ACTION_KEY: self._close_action}
+                                 DESKTOP_CLOSE_ACTION_KEY: self._close_action}
         for key, select in self._desktop_selects.items():
             select.on_value_change(partial(self._desktop_changed, key))
-        with _settings_card('扫描设置', icon='tune'), ui.column().classes(_CARD_BODY_CLASSES):
+        with settings_card('扫描设置', icon='tune'), settings_card_body():
             self._sensitive = ui.switch('高灵敏模式', value=False, on_change=self._sensitive_changed)
             ui.label('仅调整 VirusTotal 的命中判定；不改变 ClamAV 的检测规则。').classes('vw-muted text-sm')
             self._auto = ui.switch('自动处理', value=False, on_change=self._auto_changed)
@@ -132,8 +137,8 @@ class SettingsPage:
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button(_text('取消', 'Cancel'), on_click=self._multicore_consent.close).props('flat rounded autofocus')
                 ui.button(_text('确认开启', 'Enable'), on_click=self._confirm_multicore).props('rounded unelevated')
-        self._developer_options = _settings_card('弹窗预览')
-        with self._developer_options, ui.column().classes(_CARD_BODY_CLASSES):
+        self._developer_options = settings_card('弹窗预览')
+        with self._developer_options, settings_card_body():
             ui.label('只显示模拟告警，不执行实际操作。').classes('vw-muted text-sm')
             with ui.row().classes('w-full items-center gap-3'):
                 self._preview_kind = ui.select(_PREVIEW_TYPES, value='defense', label='预览类型').classes('w-48')
@@ -170,7 +175,7 @@ class SettingsPage:
 
     def _can_edit_desktop(self, key: str) -> bool:
         # The close action has always been available in restricted mode.
-        return self._prefs_loaded and (not self._restricted or key == _CLOSE_ACTION_KEY)
+        return self._prefs_loaded and (not self._restricted or key == DESKTOP_CLOSE_ACTION_KEY)
 
     def _desktop_changed(self, key: str, event) -> None:
         if self._syncing_desktop:
@@ -186,8 +191,8 @@ class SettingsPage:
         self._cancel_autosave()
         if self._pending_desktop:
             self._autosave_handle = asyncio.get_running_loop().call_later(_AUTOSAVE_DELAY, self._flush_desktop)
-        status = self._close_status if key == _CLOSE_ACTION_KEY else self._appearance_status
-        pending = any((field == _CLOSE_ACTION_KEY) == (key == _CLOSE_ACTION_KEY) for field in self._pending_desktop)
+        status = self._close_status if key == DESKTOP_CLOSE_ACTION_KEY else self._appearance_status
+        pending = any((field == DESKTOP_CLOSE_ACTION_KEY) == (key == DESKTOP_CLOSE_ACTION_KEY) for field in self._pending_desktop)
         status.set_text(_text('正在保存…', 'Saving…') if pending else '')
 
     def _cancel_autosave(self) -> None:
@@ -221,7 +226,7 @@ class SettingsPage:
         if (DESKTOP_LANGUAGE_KEY in patch or DESKTOP_THEME_KEY in patch) and not self._appearance_status.is_deleted:
             self._appearance_status.set_text(_text('已保存，语言和主题将在下次启动时生效。',
                                                    'Saved. Language and theme apply after restarting.') if saved else failed)
-        if _CLOSE_ACTION_KEY in patch and not self._close_status.is_deleted:
+        if DESKTOP_CLOSE_ACTION_KEY in patch and not self._close_status.is_deleted:
             self._close_status.set_text(_text('关闭行为已保存。', 'Close behavior saved.') if saved else failed)
 
     def _set_safe_browsing_status(self, config: Mapping[str, object] | None) -> None:
@@ -314,7 +319,7 @@ class SettingsPage:
         if config is not None or not self._saved_desktop:
             appearance = desktop_preferences_from_config(config or {})
             self._saved_desktop = {DESKTOP_LANGUAGE_KEY: appearance.locale, DESKTOP_THEME_KEY: appearance.theme,
-                                   _CLOSE_ACTION_KEY: 'tray' if (config or {}).get(_CLOSE_ACTION_KEY) == 'tray' else 'exit'}
+                                   DESKTOP_CLOSE_ACTION_KEY: desktop_close_action(config or {})}
         # Keep queued user edits across navigation and key saves, but never
         # turn a failed read or a programmatic refill into a write.
         self._pending_desktop = {key: value for key, value in self._pending_desktop.items()
@@ -326,9 +331,9 @@ class SettingsPage:
             select.set_enabled(self._can_edit_desktop(key))
         pending = _text('正在保存…', 'Saving…')
         unreadable = _text('无法读取设置，不能保存。', 'Could not read settings. Changes cannot be saved.')
-        appearance_pending = any(key != _CLOSE_ACTION_KEY for key in self._pending_desktop)
+        appearance_pending = any(key != DESKTOP_CLOSE_ACTION_KEY for key in self._pending_desktop)
         self._appearance_status.set_text(unreadable if config is None else pending if appearance_pending else '')
-        self._close_status.set_text(unreadable if config is None else pending if _CLOSE_ACTION_KEY in self._pending_desktop else '')
+        self._close_status.set_text(unreadable if config is None else pending if DESKTOP_CLOSE_ACTION_KEY in self._pending_desktop else '')
 
     def _restore_switches(self) -> None:
         self._syncing_prefs = True

@@ -93,9 +93,19 @@ def create_shortcut(cancel):
 
 
 def open_quarantine(cancel):
+    from utils.user_storage import user_base_dir
+
+    return _open_quarantine(Path(user_base_dir()) / 'quarantine', cancel, '当前隔离目录')
+
+
+def open_legacy_quarantine(cancel):
+    return _open_quarantine(_legacy_base() / 'quarantine', cancel, '旧版隔离目录')
+
+
+def _open_quarantine(path, cancel, label):
     _check(cancel)
     win = _windows()
-    directory = _path(str(_legacy_base() / 'quarantine'))
+    directory = _path(str(path))
     if ',' in directory:
         raise ToolError('隔离目录路径不适用于资源管理器命令行。')
     windows_dir = win.windows_dir()
@@ -104,11 +114,11 @@ def open_quarantine(cancel):
         try:
             _lock_directories(win, directory, win.volume(directory[:3]), stack)
         except FileNotFoundError as exc:
-            raise ToolError('旧版隔离目录不存在；没有创建新目录。') from exc
+            raise ToolError(f'{label}不存在；没有创建新目录。') from exc
         _check(cancel)
         subprocess.Popen([explorer, directory], executable=explorer, cwd=windows_dir,
                          shell=False, close_fds=True)
-    return '已请求资源管理器打开旧版隔离目录。'
+    return f'已请求资源管理器打开{label}。'
 
 
 def _download(cancel):

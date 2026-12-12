@@ -1,6 +1,7 @@
 """Active defense settings and independent local whitelist for the NiceGUI desktop."""
 import asyncio
-from collections.abc import Mapping
+import ctypes
+import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
@@ -13,23 +14,10 @@ from webview import FileDialog
 
 from core import desktop_whitelist as local_whitelist
 
-from core.defense_control import status as service_status
+from core.defense_control import status_for_ui as service_status
 from ui.nicegui_defense_alert import service_query
-from utils.config import load_config
 
 
-_RETRY_KEY = 'ad_clamav_retry_mode'
-_DEFAULT_RETRY_MODE = 'notify_only'
-_RETRY_LABELS = {_DEFAULT_RETRY_MODE: '仅提示失败', 'retry_once': '自动重试一次'}
-_CONFIG_FLAGS = (
-    ('ad_enabled', '主动防御启动偏好'),
-    ('delete_protection', '删除保护'),
-    ('modify_protection', '修改保护'),
-)
-_RELEASE_FLAGS = (
-    ('wl_by_name', '文件名相同放行'),
-    ('wl_by_hash', '文件哈希相同放行（SHA-256）'),
-)
 _ACTION_STYLE = 'outline rounded no-caps'
 _TEXT_STYLE = 'vw-muted text-sm w-full min-w-0'
 _SERVICE_STATES = {
@@ -45,7 +33,11 @@ _SERVICE_ERRORS = {
     'unsupported_platform': 'Windows 防御服务仅在 Windows 上可用',
     'dependency_missing': '缺少 Windows 服务查询组件',
     'access_denied': '当前账户没有查询 Windows 防御服务的权限',
+    'pending_delete': 'Windows 防御服务正在等待删除；请稍后刷新。',
 }
+_SERVICE_ADMIN_REQUIRED = '安装和卸载需要管理员权限。请退出当前桌面，再右键选择“以管理员身份运行”；不会自动提权。'
+_SERVICE_INSTALL_LOCATION = '请从本机固定磁盘上由管理员保护的正式发布目录运行 VirusWise；源码或普通用户可写的目录不能安装服务。'
+_SERVICE_PROVISION_ACTIONS = ('install', 'uninstall')
 _HISTORY_LIMIT = 32
 _MAX_POLICY_ROOTS = 8
 _MAX_DELETE_THRESHOLD = 512
@@ -61,21 +53,71 @@ _STARTUP_MODES = {
 }
 
 
-def clamav_retry_mode(config: Mapping[str, object]) -> str:
-    """Return a supported preference, defaulting to notification only."""
-    mode = config.get(_RETRY_KEY)
-    return mode if isinstance(mode, str) and mode in _RETRY_LABELS else _DEFAULT_RETRY_MODE
-
-
-def _read_profile():
+def _service_admin():
     try:
-        config = load_config(strict=True)
-    except (OSError, UnicodeError, ValueError):
-        return None
-    # Do not send the full profile (which includes credentials) to the page.
-    return {key: config.get(key) for key in (
-        *(key for key, _ in (*_CONFIG_FLAGS, *_RELEASE_FLAGS)), 'batch_delete_threshold', 'monitor_dirs', _RETRY_KEY,
-    )}
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def _provision_blocker(action, result):
+    if not isinstance(result, dict):
+        return '服务状态未确认；请刷新后重试。'
+    code = result.get('code')
+    if code == 'pending_delete':
+        return _SERVICE_ERRORS[code]
+    if action == 'install' and code == 'not_installed' and result.get('ok') is False:
+        return '' if getattr(sys, 'frozen', False) else _SERVICE_INSTALL_LOCATION
+    if result.get('ok') is not True:
+        return _SERVICE_ERRORS.get(code, '服务状态未确认；请刷新后重试。')
+    if result.get('deployment_matches') is not True:
+        return ('服务指向其他部署，本窗口不会修改或覆盖。' if result.get('deployment_matches') is False
+                else '无法核验服务所属部署；请刷新后重试。')
+    if action == 'install':
+        return '当前部署已注册服务，不会重复安装。'
+    if result.get('service_state') != 'stopped':
+        return '请先单独停止服务，等状态显示“已停止”后再卸载。'
+    return ''
+
+
+def _service_action_message(action, result):
+    if not isinstance(result, dict):
+        return '无法确认服务操作结果；请刷新后检查。'
+    code = result.get('code')
+    if action not in _SERVICE_PROVISION_ACTIONS:
+        return {'deployment_mismatch': '服务指向其他部署，本窗口不能操作。',
+                'access_denied': 'Windows 未授予当前账户此服务操作权限；未尝试自动提权。',
+                'not_installed': '未安装服务。',
+                'already_manual': '服务已经设为手动启动；未启动服务。',
+                'manual_configured': '已设为手动启动；未启动服务。',
+                'service_running': 'Windows 报告服务正在运行；已提交当前账户的桌面名单快照，未获载入或生效确认。',
+                'already_running': '服务已在运行；没有提交桌面名单或重新启动。',
+                'stopped': '服务已停止。', 'already_stopped': '服务已停止；未发送停止请求。',
+                'desktop_baseline_empty': '桌面白名单为空；请先添加文件或录制名单，未启动服务。',
+                'desktop_baseline_unreadable': '无法读取当前账户的桌面白名单；未启动服务。',
+                'baseline_too_large': '桌面白名单超出启动传输上限；未启动服务。',
+                'service_state_changed': '服务状态已变化；请刷新，不会自动重试。',
+                'readiness_unconfirmed': '服务已启动，防护尚未确认就绪。'}.get(
+                    code, ('请求成功：' if result.get('ok') else '未完成：') + str(code or 'unknown'))
+    if result.get('ok') is True:
+        successes = {'install': {'installed': '已安装为手动启动；本次没有启动服务。',
+                                 'already_installed': '同一部署的服务已经存在，本次没有改动或启动服务。'},
+                     'uninstall': {'uninstalled': '已移除服务注册；保留程序文件、白名单和防御策略。'}}
+        return successes[action].get(code, '无法确认服务操作结果；请刷新后检查。')
+    if code == 'pending_delete':
+        return '服务正在等待删除，尚未确认卸载完成。等待 Windows 释放服务句柄后再刷新。'
+    if result.get('rollback') == 'delete_requested':
+        return '安装未完成，已请求回滚；请刷新确认服务已移除后再试。'
+    if result.get('rollback') == 'unconfirmed':
+        return '安装未完成，无法确认回滚；请检查 Windows 服务状态，不要直接重试。'
+    return {'access_denied': _SERVICE_ADMIN_REQUIRED,
+            'deployment_mismatch': '服务指向其他部署，本窗口不会修改或覆盖。',
+            'invalid_deployment': _SERVICE_INSTALL_LOCATION,
+            'service_busy': '请先单独停止服务，等状态显示“已停止”后再卸载。',
+            'not_installed': '当前未安装服务；本次没有删除服务。',
+            'dependency_missing': '缺少 Windows 服务组件，未完成操作。',
+            'unsupported_platform': _SERVICE_ERRORS['unsupported_platform']}.get(
+                code, '无法确认服务操作结果；请刷新后检查，不要直接重试。')
 
 
 def _service_display(result):
@@ -100,6 +142,24 @@ def _service_display(result):
     if result.get('deployment_matches') is False:
         detail += ' · 服务指向其他部署，当前窗口只可查看状态。'
     return message, detail
+
+
+def _service_whitelist_display(result):
+    prefix = '服务实际名单：'
+    if not isinstance(result, dict) or result.get('ok') is not True:
+        if isinstance(result, dict) and result.get('code') == 'not_installed':
+            return prefix + '未安装服务，没有生效名单。'
+        return prefix + '无法查询；' + _service_display(result)[0] + '。'
+    if result.get('service_state') == 'stopped':
+        return prefix + '服务已停止，没有生效名单。'
+    if result.get('deployment_matches') is not True:
+        return prefix + '无法确认该服务属于当前部署。'
+    if result.get('service_state') == 'running' and result.get('baseline_source') == 'protected_boot':
+        if result.get('ready') is True and result.get('readiness') == 'powershell':
+            return prefix + '已验证独立开机名单；仅用于已授权账户的 PowerShell 规则防护。'
+        if result.get('readiness') == 'delay_waiting':
+            return prefix + '已验证独立开机名单，正在等待防护延迟结束，尚未生效。'
+    return prefix + '没有可验证的生效名单；服务运行或启动中不代表名单已生效。'
 
 
 def _history_display(snapshot):
@@ -135,13 +195,6 @@ def _heading(icon, title):
         ui.label(title).classes('text-lg font-semibold')
 
 
-def _disabled_actions(*actions):
-    with ui.row().classes('w-full flex-wrap gap-2'):
-        for label, icon in actions:
-            # No event handler exists, even if a client re-enables the control.
-            ui.button(label, icon=icon).props(_ACTION_STYLE).disable()
-
-
 class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
@@ -161,6 +214,7 @@ class DefensePage:
         self._policy_roots = []
         self._policy_files = []
         self._service_result = None
+        self._service_pending_delete = False
         self._service_busy = False
         self._policy_remove_buttons = []
         self._activation = 0
@@ -188,7 +242,7 @@ class DefensePage:
                         'overflow-wrap:anywhere'
                     )
                 if view == 'settings':
-                    self._render_preferences()
+                    ui.label('在 Windows 防御服务卡片启停防御，在「受保护文件（夹）」配置文件观察范围。').classes(_TEXT_STYLE)
             if view == 'settings':
                 self._render_service()
                 self._render_background()
@@ -205,23 +259,6 @@ class DefensePage:
         if view == 'settings' and not self._restricted:
             self._history_timer = ui.timer(5, self._refresh_history)
 
-    def _render_preferences(self):
-        _heading('tune', '旧版主动防御配置（只读）')
-        ui.label('这些是旧版偏好，不控制 Windows 防御服务。').classes(_TEXT_STYLE)
-        self._profile = ui.label('正在读取…').props('role=status').classes(_TEXT_STYLE)
-        self._dirs = ui.label().classes(_TEXT_STYLE).style('white-space:pre-wrap;overflow-wrap:anywhere')
-        _disabled_actions(('启用防御', 'shield'), ('停止防御', 'stop'), ('更改防御配置', 'edit'))
-        ui.separator()
-        _heading('manage_search', '拦截后复扫（未开放）')
-        ui.label('当前版本不会自动复扫或重试。已有偏好保留，不会改动。').classes(_TEXT_STYLE)
-        self._retry_status = ui.label().props('role=status').classes(_TEXT_STYLE)
-        ui.separator()
-        _heading('rule', '白名单放行策略（只读）')
-        self._release_policy = ui.label('正在读取…').props('role=status').classes(_TEXT_STYLE)
-        # The legacy controls persist these flags, but no running defense or
-        # service consumes them. Do not add another ineffective write control.
-        ui.label('仅显示旧版保存的放行偏好；未接入可验证的放行后端，不能在此修改或放行。').classes(_TEXT_STYLE)
-
     def _session_available(self):
         return (self._view == 'settings' and not self._closed and not self._restricted
                 and self._active and self._client.has_socket_connection)
@@ -233,7 +270,8 @@ class DefensePage:
                                             ).props('role=status').classes(_TEXT_STYLE)
             if self._restricted:
                 return
-            ui.label('仅显示服务近期的文件活动汇总。不显示路径，不关联进程，也不表示已拦截。').classes(_TEXT_STYLE)
+            ui.label('仅显示经授权服务通道提供的文件活动汇总；手动启动不提供此历史。'
+                     '汇总不显示路径、不关联进程，也不表示已拦截。').classes(_TEXT_STYLE)
             self._history_summary = ui.label().props('role=status').classes(_TEXT_STYLE)
             columns = [dict(name=key, field=key, label=label, align='left') for key, label in (
                 ('time', '时间（UTC）'), ('kind', '文件活动'), ('count', '次数'))]
@@ -274,7 +312,7 @@ class DefensePage:
 
     def _render_policy(self):
         with ui.expansion('受保护文件（夹）', icon='folder_special', value=False).classes('vw-card w-full min-w-0 gap-3'):
-            ui.label('改动会自动保存，下次服务启动时生效。不会自动重启服务。').classes(_TEXT_STYLE)
+            ui.label('机器级策略；更改需要管理员权限。改动会自动保存，下次服务启动时生效，不会自动重启。').classes(_TEXT_STYLE)
             if self._restricted:
                 ui.label('当前会话不能编辑受保护文件策略。').classes(_TEXT_STYLE)
                 return
@@ -293,10 +331,12 @@ class DefensePage:
                 self._policy_threshold = ui.number('批量删除阈值', min=1, max=_MAX_DELETE_THRESHOLD, step=1, precision=0, on_change=self._policy_changed)
 
     def _can_edit_policy(self):
-        return self._session_available() and self._policy_loaded and not self._policy_busy
+        return (self._session_available() and _service_admin() and self._policy_loaded
+                and not self._policy_busy and not self._service_busy)
 
     def _update_policy_controls(self):
         enabled = self._can_edit_policy()
+        self._update_service_buttons()
         self._policy_reload.set_enabled(self._session_available() and not self._policy_busy)
         self._policy_add.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
         self._policy_add_file.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
@@ -359,7 +399,8 @@ class DefensePage:
         except (ImportError, OSError, RuntimeError, ValueError, TypeError):
             if not self._closed:
                 self._policy_loaded = False
-                self._policy_status.set_text('无法读取已保存策略；编辑已停用，请重新读取。')
+                self._policy_status.set_text('当前权限无法读取私有文件策略。' if not _service_admin()
+                                             else '无法读取已保存策略；编辑已停用，请重新读取。')
         finally:
             self._policy_busy = False
             if not self._closed:
@@ -373,7 +414,7 @@ class DefensePage:
             return
         window = app.native.main_window
         if window is None:
-            self._policy_status.set_text('请在 VirusWise 桌面窗口内选择本机文件夹。')
+            self._policy_status.set_text('请在 VirusWise 桌面窗口内选择本机文件或文件夹。')
             return
         activation = self._activation
         self._policy_busy = True
@@ -385,19 +426,19 @@ class DefensePage:
             if isinstance(paths, (tuple, list)) and len(paths) == 1 and isinstance(paths[0], str) and paths[0]:
                 root = paths[0]
                 if any(root.casefold() == existing.casefold() for existing in (*self._policy_roots, *self._policy_files)):
-                    self._policy_status.set_text('此文件夹已在列表中。')
+                    self._policy_status.set_text('该路径已在列表中。')
                 else:
                     (self._policy_files if file else self._policy_roots).append(root)
                     self._show_policy_roots()
                     self._policy_status.set_text('已添加，正在等待自动保存。')
         except Exception:
             if self._session_available() and self._activation == activation:
-                self._policy_status.set_text('无法打开本机文件夹选择器。')
+                self._policy_status.set_text('无法打开本机文件选择器。')
         finally:
             self._policy_busy = False
             if not self._closed:
                 self._update_policy_controls()
-                if 'paths' in locals() and paths:
+                if self._activation == activation and 'paths' in locals() and paths:
                     self._policy_changed()
 
     def _remove_policy_root(self, root):
@@ -416,10 +457,14 @@ class DefensePage:
         self._policy_status.set_text('有改动，正在等待自动保存…')
         with self._client:
             self._policy_timer = ui.timer(.35, self._save_policy, once=True)
+        self._update_service_buttons()
 
     async def _save_policy(self):
         self._policy_timer = None
-        if self._closed or self._restricted or not self._client.has_socket_connection or not self._policy_loaded or self._policy_busy:
+        if not self._closed:
+            self._update_service_buttons()
+        if (self._closed or self._restricted or not _service_admin() or not self._client.has_socket_connection
+                or not self._policy_loaded or self._policy_busy):
             return
         threshold = self._policy_threshold.value
         watch_delete, watch_modify = self._policy_delete.value, self._policy_modify.value
@@ -463,42 +508,85 @@ class DefensePage:
             _heading('settings_suggest', 'Windows 防御服务')
             self._service = ui.label('尚未查询').props('role=status').classes('font-semibold')
             self._service_info = ui.label().classes(_TEXT_STYLE)
-            ui.label('仅操作已安装且与当前部署匹配的服务。').classes(_TEXT_STYLE)
+            self._service_list = ui.label('服务实际名单：尚未查询。').props('role=status').classes(_TEXT_STYLE)
+            self._service_rights = ui.label().classes(_TEXT_STYLE)
+            ui.label('桌面手动启动提交当前账户的名单快照；此启动方式下服务仅观察，不启用实时放行。开机名单独立。').classes(_TEXT_STYLE)
+            ui.label('安装为手动启动，不会启动服务。卸载前需先明确停止，只移除当前部署的服务注册。').classes(_TEXT_STYLE)
+            self._service_provision_status = ui.label().classes(_TEXT_STYLE)
             self._service_action_status = ui.label().props('role=status').classes(_TEXT_STYLE)
             self._service_buttons = {}
             with ui.row().classes('flex-wrap gap-2'):
-                for action, label in (('enable','改为手动启动'), ('start','启动服务'), ('stop','停止服务')):
+                for action, label in (('install', '安装服务'), ('uninstall', '卸载服务'),
+                                      ('enable', '改为手动启动'), ('start', '启动服务'), ('stop', '停止服务')):
                     self._service_buttons[action] = ui.button(label, on_click=partial(self._service_action, action)).props(_ACTION_STYLE)
             self._update_service_buttons()
 
     def _allowed_service_actions(self):
-        result = self._service_result or {}
-        if (not self._session_available() or self._service_busy or not result.get('ok')
-                or result.get('deployment_matches') is not True):
+        result = self._service_result
+        if (not self._session_available() or self._service_busy or self._busy or not isinstance(result, dict)
+                or self._service_pending_delete or result.get('code') == 'pending_delete'):
             return ()
+        actions = [action for action in _SERVICE_PROVISION_ACTIONS if not _provision_blocker(action, result)]
+        if actions and not _service_admin():
+            actions.clear()
+        if result.get('ok') is not True or result.get('deployment_matches') is not True:
+            return tuple(actions)
         state, mode = result.get('service_state'), result.get('startup_mode')
+        rights = result.get('control_rights', {})
         if state == 'stopped':
-            return ('enable',) if mode == 'disabled' else ('start',) if mode in ('manual', 'automatic', 'delayed', 'protection_delay') else ()
-        return ('stop',) if state in ('running', 'paused') else ()
+            if mode == 'disabled' and rights.get('enable') is True:
+                actions.append('enable')
+            elif (mode in ('manual', 'automatic', 'delayed', 'protection_delay')
+                  and rights.get('start') is True and not self._policy_busy and self._policy_timer is None):
+                actions.append('start')
+        elif state in ('running', 'paused') and rights.get('stop') is True:
+            actions.append('stop')
+        return tuple(actions)
 
     def _update_service_buttons(self):
         allowed = self._allowed_service_actions()
         for action, button in self._service_buttons.items():
             button.set_enabled(action in allowed)
+        result = self._service_result if isinstance(self._service_result, dict) else {}
+        if self._restricted:
+            hint = '当前会话不能安装或卸载 Windows 服务。'
+        elif self._service_pending_delete or result.get('code') == 'pending_delete':
+            hint = _SERVICE_ERRORS['pending_delete']
+        elif not _service_admin():
+            hint = _SERVICE_ADMIN_REQUIRED
+        else:
+            action = 'uninstall' if result.get('ok') is True else 'install'
+            hint = _provision_blocker(action, result)
+        self._service_provision_status.set_text(hint)
+        rights = result.get('control_rights', {})
+        if self._restricted:
+            permissions = '当前会话不允许控制服务。'
+        else:
+            labels = {True: '允许', False: '拒绝', None: '未确认'}
+            permissions = 'Windows 服务权限：' + ' · '.join(
+                f'{label} {labels[rights.get(action)]}' for action, label in
+                (('start', '启动'), ('stop', '停止'), ('enable', '更改启动方式')))
+        self._service_rights.set_text(permissions)
 
     async def _service_action(self, action):
         if action not in self._allowed_service_actions():
             return
         generation = self._activation
-        text = {'enable':'允许手动启动此服务？这不会设置开机自启，也不会启动服务。',
-                'start':'启动已安装的 Windows 防御服务？', 'stop':'停止服务？后台文件和进程监控将停止。'}[action]
+        provision = action in _SERVICE_PROVISION_ACTIONS
+        text = {
+            'install': '为当前部署安装 Windows 防御服务？只注册为手动启动，不会启动服务，也不会覆盖同名服务。',
+            'uninstall': '卸载已停止的 Windows 防御服务？只移除当前部署的服务注册，不删除文件、白名单或策略。',
+            'enable': '允许手动启动此服务？这不会设置开机自启，也不会启动服务。',
+            'start': '用当前运行桌面的 Windows 账户名单快照启动服务？此方式仅观察，不启用实时放行，也不改开机名单。',
+            'stop': '停止服务？后台文件和进程监控将停止。',
+        }[action]
         self._service_busy = True
-        self._update_service_buttons()
+        self._update_controls()
         try:
             with ui.dialog() as dialog, ui.card():
-                ui.label(text)
+                ui.label(text).classes(_TEXT_STYLE)
                 with ui.row():
-                    ui.button('取消', on_click=lambda: dialog.submit(False)).props('flat')
+                    ui.button('取消', on_click=lambda: dialog.submit(False)).props('flat autofocus')
                     ui.button('确认', on_click=lambda: dialog.submit(True))
             try:
                 async with asyncio.timeout(30):
@@ -510,23 +598,39 @@ class DefensePage:
             if confirmed is not True or not self._session_available() or generation != self._activation:
                 return
             from core import defense_control
-            work = getattr(defense_control, action + '_for_ui')
+            if provision:
+                current = await run.io_bound(service_status)
+                if not self._session_available() or generation != self._activation:
+                    return
+                if isinstance(current, dict) and current.get('code') == 'pending_delete':
+                    self._service_pending_delete = True
+                blocker = _SERVICE_ADMIN_REQUIRED if not _service_admin() else _provision_blocker(action, current)
+                if blocker:
+                    self._service_action_status.set_text(blocker)
+                    return
+                work = (partial(defense_control.install, mode='manual', allow_system_effects=True)
+                        if action == 'install' else partial(defense_control.uninstall, allow_system_effects=True))
+            else:
+                operation = {'enable': defense_control.enable_for_ui, 'start': defense_control.start_for_ui,
+                             'stop': defense_control.stop_for_ui}[action]
+                work = partial(operation, allow_system_effects=True)
             self._service_action_status.set_text('正在请求 Windows…')
-            result = await run.io_bound(partial(work, allow_system_effects=True))
+            result = await run.io_bound(work)
+            if isinstance(result, dict) and result.get('code') == 'pending_delete':
+                self._service_pending_delete = True
             if not self._closed:
-                code = result.get('code', 'unknown')
-                labels = {'deployment_mismatch':'服务指向其他部署，本窗口不能操作。',
-                          'access_denied':'权限不足。', 'not_installed':'未安装服务。',
-                          'readiness_unconfirmed':'服务已启动，防护尚未确认就绪。'}
-                self._service_action_status.set_text(labels.get(code, ('请求成功：' if result.get('ok') else '未完成：') + code))
-        except (OSError, RuntimeError, ValueError, AttributeError):
+                self._service_action_status.set_text(_service_action_message(action, result))
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
             if not self._closed:
-                self._service_action_status.set_text('无法完成服务操作。')
+                self._service_action_status.set_text('无法确认服务操作结果；请刷新后检查。')
         finally:
-            self._service_busy = False
-            if not self._closed:
-                await self.refresh()
-                self._update_service_buttons()
+            try:
+                if not self._closed:
+                    await self.refresh()
+            finally:
+                self._service_busy = False
+                if not self._closed:
+                    self._update_controls()
 
     @staticmethod
     def _entry_columns():
@@ -538,8 +642,11 @@ class DefensePage:
     def _render_whitelist(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             _heading('verified_user', '桌面本地白名单')
-            ui.label('仅保存本机记录，不会发布到防御服务、信任扫描命中或放行任何行为。').classes(_TEXT_STYLE)
-            ui.label('实时放行策略未确认；默认不放行。').classes(_TEXT_STYLE)
+            ui.label('选文件、录制和移除只改当前 Windows 账户的桌面名单。手动启动会提交当时已保存的快照，'
+                     '不会即时更新运行中的服务、发布开机名单或改变扫描结果。').classes(_TEXT_STYLE)
+            ui.label('当前会话不能修改名单。' if self._restricted else
+                     '普通权限可编辑本人名单；服务操作权限由 Windows 单独判定。').classes(_TEXT_STYLE)
+            self._service_list = ui.label('服务实际名单：尚未查询。').props('role=status').classes(_TEXT_STYLE)
             self._search = ui.input('按名称、路径或 SHA-256 筛选', on_change=self._filter_whitelist).props(
                 'outlined dense clearable').classes('w-full max-w-md')
             self._whitelist_status = ui.label(self._whitelist_error).props('role=status').classes(_TEXT_STYLE)
@@ -570,7 +677,7 @@ class DefensePage:
 
     def _update_controls(self):
         idle = not self._busy and not self._closed
-        self._refresh_button.set_enabled(idle)
+        self._refresh_button.set_enabled(idle and not self._service_busy)
         if self._view == 'whitelist':
             enabled = idle and self._can_change()
             for button in (self._pick_button, self._record_button, self._legacy_button):
@@ -722,23 +829,6 @@ class DefensePage:
                     self._notice.set_text('任务已取消；若已开始保存，请刷新确认结果。')
                 self._update_controls()
 
-    def _show_profile(self, config):
-        if config is None:
-            self._profile.set_text('无法读取本机主动防御配置。')
-            self._dirs.set_text('')
-            self._release_policy.set_text('无法读取旧版放行偏好。')
-            self._retry_status.set_text('无法读取原复扫偏好。')
-            return
-        values = [f'{label}：{"已启用" if config[key] is True else "未启用"}' for key, label in _CONFIG_FLAGS]
-        values.append(f'批量删除阈值：{config["batch_delete_threshold"]}')
-        self._profile.set_text(' · '.join(values))
-        self._release_policy.set_text(' · '.join(
-            f'{label}：{"已启用" if config[key] is True else "未启用"}' for key, label in _RELEASE_FLAGS
-        ))
-        dirs = config['monitor_dirs']
-        self._dirs.set_text('自定义监控目录：' + ('\n' + '\n'.join(dirs) if dirs else '未配置'))
-        self._retry_status.set_text(f'保留的偏好：{_RETRY_LABELS[clamav_retry_mode(config)]}')
-
     def _set_entries(self, entries):
         self._whitelist_rows = {uuid4().hex: entry for entry in entries}
         self._filter_whitelist()
@@ -760,7 +850,7 @@ class DefensePage:
         self._update_controls()
 
     async def refresh(self):
-        """Update local snapshots and query SCM without any mutation rights."""
+        """Update local snapshots and query SCM without changing the service."""
         if self._closed or self._busy:
             return
         self._busy = True
@@ -778,21 +868,31 @@ class DefensePage:
                 else:
                     if not self._closed:
                         self._set_entries(entries)
+                if not self._closed:
+                    self._service_list.set_text('服务实际名单：正在查询…')
+                    result = await run.io_bound(service_status)
+                    if not self._closed:
+                        self._service_list.set_text(_service_whitelist_display(result))
                 return
 
             self._service.set_text('正在查询…')
             self._service_info.set_text('')
-            profile = await run.io_bound(_read_profile)
-            if self._closed:
-                return
-            self._show_profile(profile)
+            self._service_list.set_text('服务实际名单：正在查询…')
             result = await run.io_bound(service_status)
             if not self._closed:
                 self._service_result = result
+                if isinstance(result, dict) and result.get('code') == 'pending_delete':
+                    self._service_pending_delete = True
+                elif (self._service_pending_delete and isinstance(result, dict)
+                      and result.get('code') == 'not_installed' and result.get('ok') is False):
+                    self._service_pending_delete = False
+                    self._service_action_status.set_text('已确认服务不再注册。')
                 self._update_service_buttons()
-                message, detail = _service_display(result)
+                display_result = dict(ok=False, code='pending_delete') if self._service_pending_delete else result
+                message, detail = _service_display(display_result)
                 self._service.set_text(message)
                 self._service_info.set_text(detail)
+                self._service_list.set_text(_service_whitelist_display(display_result))
             await self.refresh_background()
         finally:
             self._busy = False

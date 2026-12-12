@@ -2,11 +2,9 @@
 
 import asyncio
 import ntpath
-import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -15,7 +13,6 @@ from uuid import uuid4
 from nicegui import app, ui
 from webview import FileDialog
 
-from core import clamav
 from core.clamav_deploy import deploy_clamav, discover_clamav, probe_local_clamav, validate_clamav
 from core.scanning import clamav_multicore_enabled, scan_path
 from utils.config import clamav_paths, load_config, save_clamav_paths
@@ -23,6 +20,7 @@ from utils.logging import main_log
 from utils.quarantine import quarantine
 from ui.nicegui_scan_results import (DISPOSITIONS, MAX_ISOLATION_BATCH, ScanResults,
                                      isolation_dialog, isolation_summary, run_manual_isolation)
+from ui.nicegui_signatures import check_signatures
 from utils.paths import DATA_DIR
 from ui.clamav_progress import ScanPrediction, initial_rate, save_rate
 
@@ -36,8 +34,6 @@ _SERIAL_REASONS = {
     'insufficient_resources': '可用资源不足', 'scratch_unavailable': '无法为第二个进程准备临时目录',
     'no_overlap': '批次没有实际重叠运行',
 }
-_SIGNATURE_BUDGET = 30
-_SIGNATURE_LABELS = {0: '有效', 11: '未签名', 12: '无效或不受信任'}
 _STATUSES = {'completed': '扫描完成', 'partial': '扫描不完整', 'failed': '扫描失败',
              'cancelled': '已取消', 'timeout': '扫描超时', 'unavailable': 'ClamAV 不可用'}
 _REASONS = {
@@ -137,51 +133,6 @@ def _run_setup(task):
         return dict(status='failed', message=f'{message}：{exc}')
 
 
-def _signature_status(win, path, cancel, deadline):
-    """Pin a physical fixed-volume file, then run a literal-path Authenticode check."""
-    def check():
-        if cancel.is_set() or time.monotonic() >= deadline:
-            raise InterruptedError
-
-    try:
-        path = clamav._path(path)
-        with ExitStack() as pinned:
-            volume = clamav._dir_chain(win, ntpath.dirname(path), pinned, check)
-            _, _, path = win.lock(path, volume, pinned, directory=False)
-            check()
-            windows = win.windows_dir()
-            system = ntpath.join(windows, 'System32')
-            home = ntpath.join(system, 'WindowsPowerShell', 'v1.0')
-            powershell = ntpath.join(home, 'powershell.exe')
-            # The legacy checker interpolates filenames into PowerShell source.
-            # Use a fixed command and pass the untrusted path as environment data instead.
-            command = r"""
-$ErrorActionPreference = 'Stop'
-$sig = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:VW_SIGNED_FILE
-switch ($sig.Status.ToString()) {
-    'Valid' { exit 0 }
-    'NotSigned' { exit 11 }
-    'HashMismatch' { exit 12 }
-    'NotTrusted' { exit 12 }
-    default { exit 13 }
-}
-"""
-            result = subprocess.run([powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
-                                    executable=powershell, cwd=system, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=min(5, max(0.01, deadline - time.monotonic())),
-                                    creationflags=subprocess.CREATE_NO_WINDOW,
-                                    env={'SystemRoot': windows, 'WINDIR': windows, 'PATH': system,
-                                         'PSModulePath': ntpath.join(home, 'Modules'), 'VW_SIGNED_FILE': path})
-            check()
-            return _SIGNATURE_LABELS.get(result.returncode, '无法验证')
-    except InterruptedError:
-        raise
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        check()
-        return '无法验证'
-
-
 def _add_signatures(task, outcome):
     report = outcome.get('clamav') or {}
     stats = report.get('statistics') or {}
@@ -195,24 +146,10 @@ def _add_signatures(task, outcome):
         return
     with task.lock:
         task.verifying = True
-    results = outcome['signatures'] = {}
-    deadline = time.monotonic() + _SIGNATURE_BUDGET
-    checked = {}
-    try:
-        win = clamav._Windows()
-        for row in rows:
-            if task.cancel.is_set() or time.monotonic() >= deadline:
-                raise InterruptedError
-            path = row['path']
-            key = ntpath.normcase(path)
-            if key not in checked:
-                checked[key] = _signature_status(win, path, task.cancel, deadline)
-            results[row['item_id']] = checked[key]
-    except InterruptedError:
-        outcome['signature_note'] = '已取消签名验证。' if task.cancel.is_set() else '签名验证达到时间限制，部分项目未验证。'
-    except Exception:
-        # Optional metadata must not replace a completed ClamAV result.
-        outcome['signature_note'] = '无法使用 Windows 数字签名验证。'
+    results, note = check_signatures(((row['item_id'], row['path'], None) for row in rows), task.cancel)
+    outcome['signatures'] = results
+    if note:
+        outcome['signature_note'] = note
 
 
 def _run_scan(task):

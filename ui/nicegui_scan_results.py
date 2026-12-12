@@ -95,6 +95,7 @@ class ScanResults:
         # Quasar's default header checkbox would select non-hit rows as well.
         self.table.add_slot('header-selection', '<span aria-label="选择命中项"></span>')
         self.table.add_slot('body-selection', '<q-checkbox v-if="props.row.hit" v-model="props.selected" />')
+        self._select_hits = ui.button('选择可隔离的命中项', on_click=self.select_eligible).props('flat')
         with ui.row().classes('w-full items-center gap-3') as self._actions:
             self._isolate = ui.button('隔离所选项', icon='inventory_2', on_click=isolate).props('outline rounded no-caps')
             ui.button('信任').disable().tooltip('扫描结果不能直接加入白名单。')
@@ -114,6 +115,19 @@ class ScanResults:
         self.table.selected = [self._hits[item_id] for item_id in self._selection]
         self.refresh()
 
+    def select_eligible(self):
+        selection = []
+        for item_id in self._hits:
+            if not self._allowed(item_id):
+                continue
+            if len(selection) == MAX_ISOLATION_BATCH:
+                ui.notify(f'已选择前 {MAX_ISOLATION_BATCH} 项，其余可分批处理。', type='info')
+                break
+            selection.append(item_id)
+        self._selection = tuple(selection)
+        self.table.selected = [self._hits[item_id] for item_id in selection]
+        self.refresh()
+
     def selected_ids(self):
         return self._selection
 
@@ -124,6 +138,8 @@ class ScanResults:
 
     def refresh(self):
         count = len(self._selection)
+        self._select_hits.set_visibility(bool(self._hits))
+        self._select_hits.set_enabled(any(self._allowed(item_id) for item_id in self._hits))
         self._actions.set_visibility(bool(count))
         self._isolate.set_enabled(any(self._allowed(item_id) for item_id in self._selection))
         self._note.set_text(f'已选 {count:,} 项（可跨页选择，每批最多 {MAX_ISOLATION_BATCH} 项）。')

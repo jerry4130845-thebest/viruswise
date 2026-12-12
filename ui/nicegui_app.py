@@ -15,7 +15,7 @@ from ui.nicegui_download_alert import DownloadAlert
 from ui.nicegui_scan import ScanPage
 from ui.nicegui_popup_preview import PopupPreview
 from ui.nicegui_quarantine import PENDING_TITLE, QuarantinePage
-from ui.nicegui_settings import SettingsPage
+from ui.nicegui_settings import SettingsPage, settings_card, settings_card_body
 from ui.nicegui_theme import apply_theme
 from ui.nicegui_tools import ToolsPage
 from ui.nicegui_vt import VirusTotalPage
@@ -25,11 +25,12 @@ from versions import CURRENT_VERSION
 
 class Desktop:
     def __init__(self, *, restricted_reason: str | None = None, inbox_session=None,
-                 inbox_unavailable_reason: str | None = None):
+                 inbox_unavailable_reason: str | None = None, on_standard_restart=None):
         # The entry point supplies None only after confirming elevation.
         self._restricted_reason = restricted_reason
         self._inbox_session = inbox_session
         self._inbox_unavailable_reason = inbox_unavailable_reason
+        self._on_standard_restart = on_standard_restart
         self._quarantine = None
         self._downloads = None
         self._defense = None
@@ -97,10 +98,12 @@ class Desktop:
                 ui.icon('security', size='22px')
             ui.label('VirusWise').classes('text-lg font-bold')
             ui.space()
+            if self._on_standard_restart is not None:
+                ui.button('以普通权限重启', icon='restart_alt', on_click=self._on_standard_restart).props('flat no-caps')
             ui.label(CURRENT_VERSION).classes('vw-muted text-sm')
         with ui.element('div').classes('vw-shell'):
             with ui.column().classes('vw-nav'):
-                ui.label('工作台').classes('vw-kicker px-3 pb-2')
+                ui.label('侧边栏').classes('vw-kicker px-3 pb-2')
                 nav = {name: ui.button(t(label), icon=icon, on_click=lambda name=name: navigate(name))
                        for name, label, icon in (
                            ('home', '首页', 'home'),
@@ -153,7 +156,7 @@ class Desktop:
                                                  on_saved=self._vt.refresh_key_status,
                                                  on_popup_preview=popup_preview.show,
                                                  restricted_reason=self._restricted_reason)
-                    with ui.expansion('主动防御设置', icon='security', value=False).classes('vw-card w-full min-w-0'):
+                    with settings_card('主动防御设置', icon='security'), settings_card_body():
                         self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings')
                 with ui.column().classes('w-full gap-4') as about:
                     self._about = AboutPanel(on_update=update_badge.set_visibility)
@@ -166,20 +169,42 @@ class Desktop:
             else:
                 self._scan.refresh_controls()
 
+        pages = dict(home=home, scan=scan, downloads=downloads, quarantine=quarantine,
+                     whitelist=whitelist, tools=tools, settings=settings, about=about)
+        page_controllers = dict(tools=self._tools, quarantine=self._quarantine,
+                                whitelist=self._whitelist, settings=self._defense)
+        page_refreshes = dict(settings=self._defense.refresh_background,
+                              quarantine=self._quarantine.refresh, whitelist=self._whitelist.refresh)
+        current_page = None
+        navigation_id = 0
+        for page in pages.values():
+            page.set_visibility(False)
+        for controller in page_controllers.values():
+            controller.set_active(False)
+
         def navigate(name, target_engine=None):
-            for page_name, page in (('home', home), ('scan', scan), ('downloads', downloads),
-                                    ('quarantine', quarantine), ('whitelist', whitelist),
-                                    ('tools', tools), ('settings', settings), ('about', about)):
-                active = page_name == name
-                page.set_visibility(active)
-                nav[page_name].classes(add='vw-nav-active' if active else None,
-                                       remove=None if active else 'vw-nav-active')
-            self._tools.set_active(name == 'tools')
-            if name != 'settings':
-                settings_page.dismiss_consent()
-            self._quarantine.set_active(name == 'quarantine')
-            self._whitelist.set_active(name == 'whitelist')
-            self._defense.set_active(name == 'settings')
+            nonlocal current_page, navigation_id
+            if current_page == name:
+                if name == 'scan' and target_engine is not None and engine.value != target_engine:
+                    engine.set_value(target_engine)
+                elif name == 'settings' and target_engine == 'vt':
+                    settings_page.open_virustotal()
+                return
+            previous = current_page
+            current_page = name
+            navigation_id += 1
+            visit = navigation_id
+            if previous is not None:
+                pages[previous].set_visibility(False)
+                nav[previous].classes(remove='vw-nav-active')
+                if previous in page_controllers:
+                    page_controllers[previous].set_active(False)
+                if previous == 'settings':
+                    settings_page.dismiss_consent()
+            pages[name].set_visibility(True)
+            nav[name].classes(add='vw-nav-active')
+            if name in page_controllers:
+                page_controllers[name].set_active(True)
             if name == 'scan':
                 if target_engine is not None and engine.value != target_engine:
                     engine.set_value(target_engine)
@@ -189,11 +214,12 @@ class Desktop:
                 settings_page.refresh()
                 if target_engine == 'vt':
                     settings_page.open_virustotal()
-                ui.timer(0.01, self._defense.refresh_background, once=True)
-            elif name == 'quarantine':
-                ui.timer(0.01, self._quarantine.refresh, once=True)
-            elif name == 'whitelist':
-                ui.timer(0.01, self._whitelist.refresh, once=True)
+            if name in page_refreshes:
+                async def refresh_current():
+                    if not self._stopping and visit == navigation_id:
+                        await page_refreshes[name]()
+
+                ui.timer(0.01, refresh_current, once=True)
 
         last_busy = (False, False)
 

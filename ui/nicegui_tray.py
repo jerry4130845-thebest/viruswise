@@ -72,6 +72,7 @@ def _bind(form) -> None:
         CloseReason, ContextMenuStrip, FormWindowState, MessageBox,
         MessageBoxButtons, MessageBoxIcon, NotifyIcon,
     )
+    from ui.nicegui_preferences import desktop_close_action
     from utils.config import load_config
 
     icon = None
@@ -138,11 +139,8 @@ def _bind(form) -> None:
             args.Cancel = True
             return
         try:
-            mode = load_config(strict=True).get('nicegui_close_action', 'exit')
-            if mode == 'exit':
+            if desktop_close_action(load_config(strict=True)) == 'exit':
                 return
-            if mode != 'tray':
-                raise ValueError('Unknown nicegui_close_action')
             if icon is None:
                 registered = _registration_field(NotifyIcon)
                 menu = ContextMenuStrip()

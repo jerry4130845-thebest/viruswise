@@ -16,6 +16,7 @@ ALERT_TITLE_SIZE = 20
 _CSS = """
 :root {
   color-scheme: light;
+  scrollbar-gutter: stable;
   --vw-ink: #192337; --vw-muted: #4e5c72; --vw-border: #dbe3f0;
   --vw-bg: #f1f5fc; --vw-primary: #24569e; --vw-picked: #d9e8ff;
 }
@@ -23,12 +24,12 @@ body { background: var(--vw-bg); color: var(--vw-ink); font-family: 'Segoe UI', 
 .nicegui-content { padding: 0; gap: 0; }
 .vw-top { background: #f9fbff; color: var(--vw-ink); border-bottom: 1px solid var(--vw-border); }
 .vw-logo { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 14px; background: var(--vw-picked); color: #174377; }
-.vw-shell { display: flex; align-items: flex-start; width: 100%; min-height: calc(100vh - 65px); }
+.vw-shell { display: flex; align-items: flex-start; width: 100%; min-height: calc(100vh - 64px); }
 .vw-nav { position: sticky; top: 80px; flex: 0 0 180px; min-height: calc(100vh - 80px); padding: 18px 10px; gap: 6px; }
 .vw-nav-btn { width: 100%; padding-inline: 12px; justify-content: flex-start; color: var(--vw-muted); text-align: left; }
 .vw-nav-btn .q-btn__content { justify-content: flex-start; flex-wrap: nowrap; white-space: nowrap; gap: 8px; }
 .vw-nav-btn .q-btn__content > .q-icon { flex: 0 0 auto; margin-inline: 0; }
-.vw-nav-active { background: var(--vw-picked); color: #143e74; font-weight: 650; }
+.vw-nav-active { background: var(--vw-picked); color: #143e74; }
 .vw-workspace { flex: 1; min-width: 0; max-width: 1360px; width: 100%; margin: 0 auto; padding: 24px clamp(16px, 3vw, 42px) 40px; }
 .vw-tool-btn { max-width: 100%; min-width: 0; }
 .vw-tool-btn .q-btn__content { flex-wrap: nowrap; gap: 8px; }

@@ -12,9 +12,9 @@ def whitelist_path():
     override = globals().get('WHITELIST_FILE')
     if override is not None:
         return os.fspath(override)
-    base = os.path.dirname(sys.executable if getattr(sys, 'frozen', False)
-                           else os.path.abspath(__file__))
-    return os.path.join(base, 'data', 'whitelist.json')
+    from utils.user_storage import user_base_dir
+
+    return os.path.join(user_base_dir(), 'data', 'whitelist.json')
 
 
 # 说明：下面名为 validate whitelist 的函数负责实现本模块中的一项具体功能。

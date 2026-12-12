@@ -7,9 +7,8 @@ All public results are JSON-compatible dicts with ok/ready/code/exit_code.
 RUNNING is never a readiness acknowledgement. The lifecycle operations do not
 claim readiness; use status() for a separate authenticated readiness check.
 
-CLI start hands a baseline to SCM StartService as an immutable JSON argument.
-Desktop start passes no arguments so the service uses its normal protected boot
-path instead of any caller-profile baseline. SCM service rights are required.
+Explicit CLI and desktop starts hand a snapshot to SCM as an immutable JSON
+argument. Argument-free starts use the independent protected boot policy.
 """
 import json
 import math
@@ -633,6 +632,31 @@ def _unconfirmed(info, baseline, *, start_requested=False):
 # 说明：下面名为 status 的函数负责实现本模块中的一项具体功能。
 def status():
     """Read-only query; SCM RUNNING alone is not proof of protection."""
+    return _status(for_ui=False)
+
+
+def status_for_ui():
+    """Report actual service state, not the unrelated legacy CLI profile."""
+    return _status(for_ui=True)
+
+
+def _ui_control_rights(service):
+    api = service.api
+    rights = {}
+    base = api.SERVICE_QUERY_STATUS | api.SERVICE_QUERY_CONFIG
+    for action, attr in (('start', 'SERVICE_START'), ('stop', 'SERVICE_STOP'),
+                         ('enable', 'SERVICE_CHANGE_CONFIG')):
+        try:
+            with _DeploymentHandles(api) as handles:
+                handles.own(api.OpenService(service.manager, SERVICE_NAME, base | getattr(api, attr)))
+        except Exception as exc:
+            rights[action] = False if _winerror(exc) == 5 else None
+        else:
+            rights[action] = True
+    return rights
+
+
+def _status(*, for_ui):
     try:
         with _Service() as service:
             info = service.query()
@@ -649,6 +673,8 @@ def status():
                 info.update(startup_mode='unknown', cli_enabled=None, deployment_matches=None)
             else:
                 info['deployment_matches'] = True
+                if for_ui:
+                    info['control_rights'] = _ui_control_rights(service)
             if info['service_state'] == 'running':
                 from core.service_readiness import read_ready_snapshot
                 snapshot = read_ready_snapshot(info['process_id'])
@@ -676,11 +702,14 @@ def status():
                             return _result(True, 'readiness_unconfirmed', **info, readiness='delay_waiting',
                                            baseline={'valid': True, 'snapshot_id': waiting.snapshot_id},
                                            baseline_source='protected_boot')
+        if for_ui:
+            return _result(True, 'readiness_unconfirmed' if info['service_state'] == 'running' else 'status',
+                           **info, baseline_source=None, readiness='unconfirmed')
         baseline = _baseline_summary(_baseline())
         return _result(True, 'readiness_unconfirmed' if info['service_state'] == 'running' else 'status',
                        **info, baseline=baseline, baseline_source='caller_profile', readiness='unconfirmed')
     except Exception as exc:
-        return _failure(exc)
+        return _deployment_failure(exc) if for_ui else _failure(exc)
 
 
 # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
@@ -765,8 +794,28 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
         return result
 
 
+def _desktop_handoff():
+    from dataclasses import asdict
+    from core.desktop_whitelist import load_entries
+    from utils.whitelist import snapshot_identity
+
+    try:
+        entries = [asdict(entry) for entry in load_entries()]
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        raise DefenseControlError('desktop_baseline_unreadable', 'Desktop whitelist could not be read') from exc
+    if not entries:
+        raise DefenseControlError('desktop_baseline_empty', 'Desktop whitelist contains no entries')
+    identity = snapshot_identity(entries)
+    # Freshness of this immutable SCM handoff, not a legacy recording timestamp.
+    payload = json.dumps(dict(version=1, entries=entries, snapshot_id=identity, recorded_at=time.time()),
+                         sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+    if len(payload.encode('utf-8')) > MAX_HANDOFF_BYTES:
+        raise DefenseControlError('baseline_too_large', 'Desktop whitelist exceeds the bounded SCM handoff size')
+    return payload, identity
+
+
 def start_for_ui(timeout=120, cancel_event=None, on_event=None, allow_system_effects=False):
-    """Request a normal SCM start, without learning or passing a caller baseline."""
+    """Start with the current account's saved desktop snapshot; never learn or publish."""
     requested = False
     try:
         if allow_system_effects is not True:
@@ -786,15 +835,21 @@ def start_for_ui(timeout=120, cancel_event=None, on_event=None, allow_system_eff
                 return _result(True, 'already_running', **info, start_requested=False)
             if state != 'stopped':
                 raise DefenseControlError('service_busy', f'Service is {state}; no implicit stop/restart')
+            payload, identity = _desktop_handoff()
+            if service.query()['service_state'] != 'stopped':
+                raise DefenseControlError('service_state_changed', 'Service became active; refusing concurrent start')
             _check(cancel_event, deadline)
             requested = True
-            api.StartService(handle, [])
-            _emit(on_event, 'service_start_requested')
+            service.start(payload)
+            _emit(on_event, 'service_start_requested', snapshot_id=identity)
             while True:
                 _check(cancel_event, deadline)
                 info = service.query()
                 if info['service_state'] == 'running':
-                    return _result(True, 'service_running', **info, start_requested=True)
+                    # The current manual consuming branch publishes no readiness or
+                    # acknowledgement. This reports the request, not an active baseline.
+                    return _result(True, 'service_running', **info, start_requested=True,
+                                   submitted_snapshot_id=identity)
                 if info['service_state'] == 'stopped':
                     raise DefenseControlError('service_start_failed',
                                               f"Service stopped during startup (exit {info['service_exit_code']})")

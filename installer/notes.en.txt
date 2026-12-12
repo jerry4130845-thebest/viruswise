@@ -1,0 +1,7 @@
+Installation notes (followed by the original GNU GPL v3 license text)
+
+• Setup installs the VirusWise desktop application offline. It does not download dependencies or register, configure, stop, or start Windows services. Engines, signature databases, or runtimes may need to be prepared separately. A successful installation does not mean protection is active.
+• “Install for all users on this computer” installs to Program Files with administrator approval. “Continue without elevation” leads to a choice: install for me only in LocalAppData\Programs, or extract a portable copy to an empty local folder. Only portable extraction supports a custom destination. Portable extraction does not check services, create shortcuts or register the app or uninstaller. Setup does not migrate data across modes.
+• Before an overwrite, fully exit VirusWise, including from the notification area, and back up your settings, allowlist, and quarantine data. This version does not perform in-place overwrites. Even if you confirm, Setup checks files and Windows services and stops if it cannot verify safety. It does not migrate, delete, or clean up user data from an existing installation.
+• On the final page, “Open VirusWise” is optional and unchecked by default. Run Setup from your normal Windows session so Setup can launch the desktop application in your original session.
+• Select “I accept the agreement” to continue. This confirms that you have read these notes and accept the applicable GPL terms.

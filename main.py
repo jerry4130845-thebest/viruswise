@@ -9,6 +9,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 DESKTOP_ELEVATED = '--desktop-elevated'
+DESKTOP_STANDARD = '--desktop-standard'
 
 
 def is_admin():
@@ -109,13 +110,13 @@ def _install_elevated():
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if not args or (args[0] == DESKTOP_ELEVATED and len(args) <= 2):
+    if not args or args == [DESKTOP_STANDARD] or (args[0] == DESKTOP_ELEVATED and len(args) <= 2):
         if os.name != 'nt':
             return _error('unsupported_platform', 3, 'The VirusWise desktop requires Windows.')
         from nicegui_main import launch_desktop
 
-        return launch_desktop(elevated=is_admin(), relaunched=bool(args),
-                              handoff=args[1] if len(args) == 2 else None)
+        return launch_desktop(elevated=is_admin(), relaunched=bool(args and args[0] == DESKTOP_ELEVATED),
+                              standard=args == [DESKTOP_STANDARD], handoff=args[1] if len(args) == 2 else None)
     if args[0] in ('--download-inbox', '--inbox-ui', '--viruswise-uac-relaunch'):
         from core.download_inbox_launch import DISABLED_REASON
 
@@ -128,8 +129,25 @@ def main(argv=None):
     # request only waits for the elevated child, which takes the lease itself.
     if args in (['--help'], ['-h'], ['--cli', '--help'], ['--cli', '-h']):
         return _dispatch(args)
-    if args == ['--install'] and not is_admin():
-        return _install_elevated()
+    if args in (['--install'], ['--install', '--elevated-install']):
+        from utils.user_storage import deployment_mode
+
+        mode = deployment_mode()
+        if mode in ('user', 'portable', 'unknown'):
+            return _error('invalid_deployment', 4,
+                          'Install the service from the protected all-users VirusWise deployment.')
+        if args == ['--install'] and not is_admin():
+            if mode == 'machine':
+                # The marker identifies intent only. Validate the package before
+                # allowing Windows to launch it with an administrator token.
+                try:
+                    from core.defense_control import _validate_service_deployment
+
+                    _validate_service_deployment()
+                except Exception:
+                    return _error('invalid_deployment', 4,
+                                  'The all-users VirusWise deployment could not be verified.')
+            return _install_elevated()
     from contextlib import ExitStack
     from updater import application_gate, UpdateError
     with ExitStack() as stack:

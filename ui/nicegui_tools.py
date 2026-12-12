@@ -90,8 +90,10 @@ class ToolsPage:
         for label, icon, reason, callback in (
             ('创建桌面快捷方式', 'desktop_windows', '创建旧版桌面启动脚本；不会覆盖已有文件。',
              lambda: self._start_tool(nicegui_legacy_tools.create_shortcut, '未能创建桌面启动脚本。')),
-            ('打开隔离区文件夹', 'folder_open', '只打开已存在的旧版隔离目录。',
-             lambda: self._start_tool(nicegui_legacy_tools.open_quarantine, '未能安全打开旧版隔离目录。')),
+            ('打开当前隔离目录', 'folder_open', '只打开当前版本正在使用的隔离目录。',
+             lambda: self._start_tool(nicegui_legacy_tools.open_quarantine, '未能安全打开当前隔离目录。')),
+            ('打开旧版隔离目录', 'folder_open', '用于查看旧版或便携版留下的文件。',
+             lambda: self._start_tool(nicegui_legacy_tools.open_legacy_quarantine, '未能安全打开旧版隔离目录。')),
             ('管理自启动（Autoruns）', 'rule', 'Microsoft Sysinternals 工具；如未缓存，将从微软下载，验证签名后才启动。',
              self._confirm_autoruns),
         ):

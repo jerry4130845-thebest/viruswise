@@ -8,6 +8,8 @@ from utils.config import load_config, save_config
 
 DESKTOP_LANGUAGE_KEY = 'nicegui_ui_language'
 DESKTOP_THEME_KEY = 'nicegui_theme'
+DESKTOP_CLOSE_ACTION_KEY = 'nicegui_close_action'
+DEFAULT_CLOSE_ACTION = 'tray'
 DEFAULT_THEME = 'default'
 THEME_LABELS = MappingProxyType({
     DEFAULT_THEME: '默认',
@@ -29,6 +31,11 @@ def normalize_theme(value: object) -> str:
     if isinstance(value, str):
         return value if value in THEME_LABELS else _LEGACY_THEME_IDS.get(value, DEFAULT_THEME)
     return DEFAULT_THEME
+
+
+def desktop_close_action(config: Mapping[str, object]) -> str:
+    """Honor an explicit exit preference; otherwise default to the system tray."""
+    return 'exit' if config.get(DESKTOP_CLOSE_ACTION_KEY) == 'exit' else DEFAULT_CLOSE_ACTION
 
 
 def desktop_preferences_from_config(config: Mapping[str, object]) -> DesktopPreferences:

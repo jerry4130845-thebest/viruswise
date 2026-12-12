@@ -33,6 +33,8 @@ hiddenimports = [
     'uvicorn.protocols.websockets.websockets_impl', 'uvicorn.lifespan.on',
 ]
 
+launcher_source = str(ROOT / 'viruswise_launcher.py')
+
 analysis = Analysis(
     [str(ROOT / 'main.py')],
     pathex=[str(ROOT)],
@@ -41,7 +43,7 @@ analysis = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[launcher_source],
     excludes=['browser_host_bootstrap',
               'core.browser_loopback', 'core.browser_relay', 'core.download_inbox_session'],
     noarchive=False,
@@ -64,10 +66,27 @@ exe = EXE(
     uac_admin=False,
     contents_directory='_internal',
 )
+launcher_analysis = Analysis([launcher_source], pathex=[str(ROOT)])
+launcher_exe = EXE(
+    PYZ(launcher_analysis.pure),
+    launcher_analysis.scripts,
+    [],
+    exclude_binaries=True,
+    name='VirusWiseLauncher',
+    debug=False,
+    strip=False,
+    upx=False,
+    console=False,
+    uac_admin=False,
+    contents_directory='_internal',
+)
 coll = COLLECT(
     exe,
     analysis.binaries,
     analysis.datas,
+    launcher_exe,
+    launcher_analysis.binaries,
+    launcher_analysis.datas,
     strip=False,
     upx=False,
     name=f'VirusWise-{version}-windows-x64-local-candidate',

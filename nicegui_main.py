@@ -63,7 +63,7 @@ def _has_webview2():
     return initialize('edgechromium').renderer == 'edgechromium'
 
 
-def launch_desktop(*, elevated, relaunched=False, handoff=None):
+def launch_desktop(*, elevated, relaunched=False, standard=False, handoff=None):
     from core.desktop_single_instance import DesktopBusy, DesktopLease, InvalidHandoff
 
     try:
@@ -87,15 +87,41 @@ def launch_desktop(*, elevated, relaunched=False, handoff=None):
 
     with lease:
         try:
-            return _launch_reserved(lease, elevated=elevated, relaunched=relaunched)
+            result = _launch_reserved(lease, elevated=elevated, relaunched=relaunched, standard=standard)
         except OSError as exc:
             return _fail(f'无法完成 VirusWise 桌面启动交接。\n\n{exc}')
+    if callable(result):
+        try:
+            result()
+        except Exception:
+            return _fail('无法以普通权限重启。请从开始菜单的「VirusWise（普通权限）」入口打开。')
+        return 0
+    return result
 
 
-def _launch_reserved(lease, *, elevated, relaunched):
+def _trusted_machine():
+    from core.defense_control import _validate_service_deployment
+
+    try:
+        _validate_service_deployment()
+    except Exception:
+        return False
+    return True
+
+
+def _launch_reserved(lease, *, elevated, relaunched, standard=False):
+    from utils.user_storage import deployment_mode
+
+    mode = deployment_mode()
+    installed = mode in ('machine', 'user')
+    machine = mode == 'machine' and not standard and _trusted_machine()
+    if elevated and (standard or mode in ('user', 'portable', 'unknown') or (mode == 'machine' and not machine)):
+        return _fail('请从普通权限的 Windows 桌面打开此入口。')
     reason = None
     if not elevated:
-        if relaunched:
+        if standard or mode in ('user', 'portable', 'unknown') or (mode == 'machine' and not machine):
+            reason = '当前以普通权限运行。需要管理员权限的功能在此窗口不可用。'
+        elif relaunched:
             reason = '管理员启动未获得管理员权限。'
         else:
             ticket = lease.arm()
@@ -133,8 +159,9 @@ def _launch_reserved(lease, *, elevated, relaunched):
                 return _fail('无法初始化 Microsoft Edge WebView2。请确认已安装 WebView2 Runtime 和 .NET Framework，并使用完整的 VirusWise 包。')
             from utils.paths import BASE_DIR
 
-            os.chdir(BASE_DIR)
-            return _run_desktop(restricted_reason=reason, lease=lease)
+            # Never make the user's writable data directory the elevated process cwd.
+            os.chdir(Path(sys.executable).parent if installed else BASE_DIR)
+            return _run_desktop(restricted_reason=reason, lease=lease, can_restart=machine and elevated)
     except Exception as exc:
         traceback.print_exc()
         prefix = f'{reason}\n\n' if reason else ''
@@ -186,7 +213,7 @@ class _DesktopAccess:
             await PlainTextResponse('Not found', status_code=404)(scope, receive, send)
 
 
-def _run_desktop(*, restricted_reason, lease):
+def _run_desktop(*, restricted_reason, lease, can_restart=False):
     from nicegui import app, ui
 
     from core.download_inbox_launch import DISABLED_REASON
@@ -199,8 +226,24 @@ def _run_desktop(*, restricted_reason, lease):
     launch_path = '/launch/' + secrets.token_urlsafe(32)
     app.add_middleware(_DesktopAccess, authority=authority, launch_path=launch_path,
                        cookie='vw_' + secrets.token_hex(12), session_token=secrets.token_urlsafe(32))
+    restart = None
+
+    def request_standard_restart():
+        nonlocal restart
+        if restart is not None:
+            return
+        from utils.desktop_restart import prepare_standard_restart
+
+        try:
+            restart = prepare_standard_restart()
+        except Exception:
+            ui.notify('无法确认当前登录用户的普通权限。请从开始菜单的普通权限入口打开。', type='warning')
+            return
+        app.shutdown()
+
     desktop = Desktop(restricted_reason=restricted_reason, inbox_session=None,
-                      inbox_unavailable_reason=DISABLED_REASON)
+                      inbox_unavailable_reason=DISABLED_REASON,
+                      on_standard_restart=request_standard_restart if can_restart else None)
     ui.page('/')(desktop.render)
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
     from ui.nicegui_tray import install_tray
@@ -227,8 +270,7 @@ def _run_desktop(*, restricted_reason, lease):
            show=False, reload=False, show_welcome_message=False,
            access_log=False, proxy_headers=False, timeout_graceful_shutdown=3)
 
-
-    return 0
+    return restart if restart is not None else 0
 
 
 if __name__ == '__main__':

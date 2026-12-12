@@ -6,7 +6,7 @@ import re
 import stat
 import threading
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +17,7 @@ from webview import FileDialog
 from core.scanning import MAX_UPLOAD_SIZE, ScanError, scan_path
 from utils.config import load_config
 from ui.nicegui_settings import auto_quarantine_enabled
+from ui.nicegui_signatures import check_signatures
 from ui.nicegui_scan_results import (DISPOSITIONS, MAX_ISOLATION_BATCH, ScanResults,
                                      isolation_dialog, isolation_summary, run_manual_isolation)
 from utils.quarantine import _identity, quarantine
@@ -58,6 +59,10 @@ class _ScanTask:
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     progress: tuple[int, int, int, str] | None = None
+    verify_signatures: bool = False
+    verifying: bool = False
+    signature_cancel: threading.Event = field(default_factory=threading.Event)
+    signature_note: str = ''
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,7 @@ class _Result:
     verdict: str
     detail: str
     candidate: tuple[str, str] | None = field(default=None, repr=False)
+    signature: str = '—'
 
 
 def _key(config):
@@ -98,6 +104,29 @@ def _project(item, key):
                   _UNKNOWN_DETAILS.get(item.get('error'), 'VirusTotal 未返回可用判定。')
                   if status == 'unknown' else _STATUSES.get(status, '未取得判定'))
     return _Result(path.replace(key, '[已隐藏]'), verdict, detail, candidate)
+
+
+def _signature_candidates(task, outcome, backend_id):
+    if not backend_id or outcome.get('scan_id') != backend_id or outcome.get('engine') != 'vt':
+        return
+    target = task.target.replace('/', '\\').rstrip('\\')
+    for index, item in enumerate(outcome.get('results', ())):
+        if task.signature_cancel.is_set():
+            break
+        # Upload analysis may describe a different file: core reopens the path
+        # and the completed analysis does not carry an attested upload digest.
+        if (item.get('scan_id') != backend_id or item.get('engine') != 'VirusTotal'
+                or item.get('status') != 'completed' or item.get('verdict') != 'malicious'
+                or item.get('type') != '恶意'):
+            continue
+        path, digest = item.get('path'), item.get('sha256')
+        if not isinstance(path, str) or not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            continue
+        local = path.replace('/', '\\')
+        # Exact component match, including case. The helper rejects traversal,
+        # links, ambiguous names, non-local volumes and changed contents.
+        if (task.folder and local.startswith(target + '\\')) or (not task.folder and local == target):
+            yield index, path, digest
 
 
 def _run_scan(task, key, sensitive):
@@ -135,6 +164,15 @@ def _run_scan(task, key, sensitive):
                             cancel_event=task.cancel, timeout=7200, on_event=receive)
         status = outcome.get('status')
         final_rows = [_project(item, key) for item in outcome.get('results', ())]
+        if task.verify_signatures and status in ('completed', 'partial'):
+            with task.lock:
+                if not task.cancel.is_set():
+                    task.verifying = True
+            if task.verifying:
+                labels, task.signature_note = check_signatures(
+                    _signature_candidates(task, outcome, backend_id), task.signature_cancel)
+                for index, label in labels.items():
+                    final_rows[index] = replace(final_rows[index], signature=label)
         return ('cancelled' if task.cancel.is_set() else
                 status if status in _STATUSES else 'failed'), final_rows
     except ScanError as exc:
@@ -219,6 +257,9 @@ class VirusTotalPage:
                     self._pick_folder = ui.button('选择文件夹', on_click=partial(self._pick, folder=True),
                                                   icon='folder_open').props('outline')
                 self._target_label = ui.label('尚未选择路径。').classes('w-full break-all vw-muted')
+                self._signature_option = ui.checkbox('验证本机文件数字签名（仅哈希查询命中）', value=False)
+                self._signature_option.set_visibility(restricted_reason is None)
+                self._signature_option.tooltip('仅在本机文件与查询哈希相符时显示 Windows 签名；不验证上传分析结果，不改变扫描判定或隔离。')
                 with ui.row().classes('items-center'):
                     self._start = ui.button('开始扫描（仅哈希）', icon='play_arrow', on_click=self._hash_only)
                     self._upload = ui.button('扫描并询问上传授权…', on_click=self._ask_upload).props('outline')
@@ -236,7 +277,8 @@ class VirusTotalPage:
                 ui.label('扫描结果').classes('text-lg font-medium')
                 self._summary = ui.label('尚无扫描结果。').classes('break-all')
                 self._result_view = ScanResults(self._ask_isolation,
-                                                lambda item: self._privileged_idle() and self._eligible(item))
+                                                lambda item: self._privileged_idle() and self._eligible(item),
+                                                with_signature=True)
                 self._isolation_status = ui.label('').classes('vw-muted')
             self._timer = ui.timer(0.15, self._drain, active=False)
         self.refresh_key_status()
@@ -275,8 +317,17 @@ class VirusTotalPage:
         self._settings.set_enabled(not self._closing and self._dialog is None)
         self._start.set_enabled(can_scan)
         self._upload.set_enabled(can_scan)
-        self._cancel_button.set_enabled(bool(self._task and not self._task.cancel.is_set()
-                                             and not self._worker.done()))
+        self._signature_option.set_enabled(can_scan)
+        task = self._task
+        if task is not None:
+            with task.lock:
+                verifying = task.verifying
+                cancel = task.signature_cancel if verifying else task.cancel
+            self._cancel_button.set_enabled(not cancel.is_set() and not self._worker.done())
+        else:
+            verifying = False
+            self._cancel_button.set_enabled(False)
+        self._cancel_button.set_text('取消签名验证' if verifying else '取消扫描')
         self._result_view.refresh()
 
     async def _pick(self, *, folder):
@@ -356,7 +407,8 @@ class VirusTotalPage:
             ui.notify('请先在设置中配置 API 密钥。', type='warning')
             return
         identity = _automatic_identity(target[0]) if auto_quarantine_enabled(config) and not target[1] else None
-        self._task = task = _ScanTask(*target, allow_upload=allow_upload, auto_identity=identity)
+        self._task = task = _ScanTask(*target, allow_upload=allow_upload, auto_identity=identity,
+                                      verify_signatures=bool(self._signature_option.value))
         self._worker = asyncio.create_task(asyncio.to_thread(_run_scan, task, key, sensitive))
         self._results = {}
         self._result_task_id = None
@@ -374,8 +426,10 @@ class VirusTotalPage:
 
     def _cancel(self):
         if self._task and not self._worker.done():
-            self._task.cancel.set()
-            self._phase.set_text('正在取消，等待当前操作结束…')
+            with self._task.lock:
+                verifying = self._task.verifying
+                (self._task.signature_cancel if verifying else self._task.cancel).set()
+            self._phase.set_text('正在取消签名验证…' if verifying else '正在取消，等待当前操作结束…')
             self._controls()
 
     def _drain(self):
@@ -385,6 +439,10 @@ class VirusTotalPage:
         if task and not task.cancel.is_set():
             with task.lock:
                 progress, task.progress = task.progress, None
+                verifying = task.verifying
+            if verifying and not task.signature_cancel.is_set():
+                self._phase.set_text('正在复核本机文件并验证数字签名…')
+                self._cancel_button.set_text('取消签名验证')
             if progress:
                 processed, hits, skipped, current = progress
                 self._counts.set_text(f'已处理 {processed:,} 项 · 报警 {hits:,} · 白名单跳过 {skipped:,}')
@@ -395,7 +453,7 @@ class VirusTotalPage:
         self._worker = self._task = None
         if task is not None:
             status, rows = worker.result()
-            self._finish_scan(task.id, status, rows)
+            self._finish_scan(task.id, status, rows, signature_note=task.signature_note)
             if status == 'completed' and not task.cancel.is_set() and task.auto_identity is not None:
                 matches = {i: row.candidate for i, row in self._results.items()
                            if self._eligible(i) and row.candidate[0] == task.target}
@@ -421,7 +479,7 @@ class VirusTotalPage:
         except Exception:
             return False
 
-    def _finish_scan(self, task_id, status, rows):
+    def _finish_scan(self, task_id, status, rows, *, signature_note=''):
         self._result_task_id = task_id
         self._results = {f'{task_id}-{index}': row for index, row in enumerate(rows)}
         phase = _STATUSES[status]
@@ -437,7 +495,7 @@ class VirusTotalPage:
         note = _FAILURE if status == 'failed' else ''
         if status in ('cancelled', 'timeout', 'pending'):
             note += _REMOTE_NOTICE
-        self._summary.set_text(f'{phase}。{note}')
+        self._summary.set_text(f'{phase}。{note}{signature_note}')
         self._render_results()
 
     def _eligible(self, item_id):
@@ -450,7 +508,7 @@ class VirusTotalPage:
             state = self._dispositions.get(item_id)
             label = DISPOSITIONS.get(state, '未隔离' if row.candidate is not None else '—')
             rows.append(dict(id=item_id, path=row.display_path, verdict=_VERDICTS[row.verdict],
-                             detail=row.detail, disposition=label,
+                             detail=row.detail, disposition=label, signature=row.signature,
                              hit=row.verdict == 'malicious' and state is None))
         self._result_view.set_rows(rows)
 
@@ -506,6 +564,7 @@ class VirusTotalPage:
         self._timer.deactivate()
         if self._task is not None:
             self._task.cancel.set()
+            self._task.signature_cancel.set()
         self._stop_isolation.set()
         if self._dialog is not None:
             self._close_dialog(self._dialog)
