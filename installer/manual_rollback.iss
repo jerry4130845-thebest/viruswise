@@ -1,30 +1,12 @@
-{ task-35: include in [Code] after the safety helpers. This journal is only
-  for normal in-process failure/cancellation, not crash/power-loss recovery.
-
-  Caller contract: use only for a verified existing installation. Hold the
-  exclusive update lock from Prepare through Commit/Restore, quiesce the app,
-  and verify ownership, allowed directories, and old file digests (including
-  the expected absence of new paths) immediately before each TrackOverwrite.
-  Supply only canonical absolute paths to managed, writable payload files.
-  Never track the lock, user data, or paths with deferred/reboot writes.
-
-  ACL precondition: Base, its ancestors, and each destination's ancestors
-  must stay protected against untrusted writes, ownership/DACL changes, or
-  redirection. New workspaces/files must inherit safe, deployment-compatible
-  ACLs from Base: restored file contents are moved from this workspace and
-  per-file security descriptors/metadata are not restored by this journal.
-  CheckedPath and the update lock alone do NOT prove this precondition.
-
-  Snapshot payloads before writes, then authorize each payload in BeforeInstall
-  after rechecking its original state. Preserve unopened payload entries on
-  rollback. On failure/cancel call RestoreManualRollback only AFTER the
-  engine finishes its own rollback, before releasing the lock. A False result
-  needs a visible recovery error, not a claim of successful rollback. Commit
-  only at the point of no return for the tracked files. This file provides no
-  hooks and does not roll back directories, services, registry or other files. }
+{ Program payloads move to same-volume numbered .old files immediately
+  before each install callback. Inno's own uninstall metadata must remain
+  in place for the engine, so that small subset still uses copy snapshots.
+  Recovery uses only names from the compiled inventory, never journal paths. }
 
 const
   MRWorkLeaf = '.viruswise-manual-rollback';
+  MRAnchor = 'RollbackJournalV2';
+  MRIndexLeaf = '\inventory.v2';
   MRReadOnly = $00000001;
   MRMoveReplaceExisting = $00000001;
 
@@ -40,6 +22,7 @@ var
   MRBase, MRWork: String;
   MREntries: array of TMREntry;
   MRTargetOrder: TStringList;
+  MRJournalHash: String;
 
 function MRCopyNew(Source, Dest: String; FailIfExists: BOOL): BOOL;
   external 'CopyFileW@kernel32.dll stdcall';
@@ -196,7 +179,7 @@ begin
       RaiseException('Manual rollback: cannot hash old file: ' + Path);
     if CheckSnapshot and (CompareText(Digest, OldDigest) <> 0) then
       RaiseException('Manual rollback: file no longer matches the snapshot: ' + Path);
-    Backup := MRWork + '\' + IntToStr(N) + '.bak';
+    Backup := MRWork + '\' + IntToStr(N) + '.old';
     if CheckedPath(Backup, False) then
       RaiseException('Manual rollback: unexpected backup path: ' + Backup);
   end else begin
@@ -212,9 +195,7 @@ begin
   MREntries[N].Digest := Digest;
   MREntries[N].Armed := False;
   MRTargetOrder.Insert(Slot, IntToStr(N));
-  if Backup <> '' then begin
-    { No overwrite, even inside the already-checked workspace. Keep an
-      unarmed entry if copying fails, so cleanup can remove any partial copy. }
+  if (Backup <> '') and not CheckSnapshot then begin
     if not MRCopyNew(Path, Backup, True) then
       MRRaiseWinError('cannot copy old file', Path, DLLGetLastError);
     if not CheckedPath(Backup, False) then
@@ -252,8 +233,19 @@ begin
     if (MREntries[I].IncomingDigest <> '') and
        (CompareText(MREntries[I].IncomingDigest, ExpectedDigest) <> 0) then
       RaiseException('Manual rollback: conflicting expected digest: ' + Path);
-    MREntries[I].IncomingDigest := ExpectedDigest;
-    MREntries[I].RestoreAllowed := True;
+    if (MRJournalHash = '') or (MREntries[I].IncomingDigest = '') or MREntries[I].RestoreAllowed then
+      RaiseException('Missing journal or duplicate payload write: ' + Path);
+    if not IsAddition then begin
+      MRRequireProtected(MRWork);
+      MRRequireProtected(Path);
+      RequireWritableManagedFile(Path);
+      if not MRMove(Path, MREntries[I].Backup, 8) then
+        MRRaiseWinError('cannot rename old file', Path, DLLGetLastError);
+      MREntries[I].RestoreAllowed := True;
+      RequirePlainUnlockedFile(MREntries[I].Backup);
+      if CompareText(GetSHA256OfFile(MREntries[I].Backup), MREntries[I].Digest) <> 0 then
+        RaiseException('Moved file digest changed: ' + Path);
+    end else MREntries[I].RestoreAllowed := True;
     Exit;
   end;
   RaiseException('Manual rollback: missing new file journal entry: ' + Path);
@@ -290,6 +282,9 @@ begin
   if Exists then
     if CompareText(GetSHA256OfFile(Path), MREntries[I].Digest) = 0 then Exit;
 
+  if Exists and (MREntries[I].IncomingDigest <> '') then
+    if CompareText(GetSHA256OfFile(Path), MREntries[I].IncomingDigest) <> 0 then
+      RaiseException('Unexpected file at rollback target: ' + Path);
   if not CheckedPath(Backup, False) then
     RaiseException('Manual rollback: backup missing: ' + Backup);
   MRRequireProtected(Backup);
@@ -301,8 +296,10 @@ begin
   Flags := 0;
   if Exists then Flags := MRMoveReplaceExisting;
   { Same-volume rename only: no copy fallback, delayed rename or reboot. }
-  if not MRMove(Backup, Path, Flags) then
+  if not MRMove(Backup, Path, Flags or 8) then
     MRRaiseWinError('cannot restore ' + Path + ' from', Backup, DLLGetLastError);
+  if CompareText(GetSHA256OfFile(Path), MREntries[I].Digest) <> 0 then
+    RaiseException('Restored digest mismatch: ' + Path);
 end;
 
 { Only recording uses the index. Recovery and cleanup retries walk the journal. }
@@ -328,9 +325,22 @@ begin
       if Backup <> '' then
         if CheckedPath(Backup, False) then begin
           RequirePlainUnlockedFile(Backup);
+          MRRequireProtected(Backup);
+          if CompareText(GetSHA256OfFile(Backup), MREntries[I].Digest) <> 0 then
+            RaiseException('Refusing to delete unexpected backup: ' + Backup);
           if not DeleteFile(Backup) then
             RaiseException('Manual rollback: cannot delete backup: ' + Backup);
         end;
+    end;
+    if MRJournalHash <> '' then begin
+      Backup := MRWork + MRIndexLeaf;
+      RequirePlainUnlockedFile(Backup);
+      if CompareText(GetSHA256OfFile(Backup), MRJournalHash) <> 0 then
+        RaiseException('Changed rollback journal');
+      if not DeleteFile(Backup) then RaiseException('Cannot clear journal');
+      if not RegDeleteValue(HKA, Manifest, MRAnchor) then
+        RaiseException('Cannot clear rollback registration');
+      MRJournalHash := '';
     end;
     { Remove only the empty directory we created. Never delete recursively. }
     if not RemoveDir(MRWork) then
@@ -364,8 +374,7 @@ begin
           ' (backup: ' + MREntries[I].Backup + '): ' + GetExceptionMessage);
       end;
     end;
-  if Result then Result := MRCleanWorkspace
-  else Log('Manual rollback incomplete; leaving workspace for inspection: ' + MRWork);
+  if not Result then Log('Manual rollback incomplete; leaving workspace for inspection: ' + MRWork);
 end;
 
 procedure CommitManualRollback;

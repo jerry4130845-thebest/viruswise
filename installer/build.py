@@ -151,12 +151,14 @@ def generate(generated, onedir, expected_identity):
     files, registry = [], []
     manual = ["procedure VerifyIncomingPayload(Base: String);", "begin"]
     checks = ["procedure ValidatePayload;", "begin"]
+    incoming = {}
     dirs, seen = set(), set()
     for source, parts in payload:
         item = "\\".join(parts)
         if item.lower() in seen:
             raise ValueError(f"Case-insensitive destination collision: {item}")
         seen.add(item.lower())
+        incoming[item.lower()] = sha256(source)
         parent = "\\".join(parts[:-1])
         dest = "{app}" + ("\\" + parent if parent else "")
         for stop in range(1, len(parts)):
@@ -214,6 +216,16 @@ def generate(generated, onedir, expected_identity):
     inventory = ["procedure FillIncomingInventory(Files, Dirs: TStringList);", "begin"]
     inventory.extend(f"  Files.Add('{path}');" for path in sorted(seen | {marker_name.lower()}))
     inventory.extend(f"  Dirs.Add('{path.lower()}');" for path in sorted(dirs))
+    inventory.extend(["end;", "procedure FillRollbackDigests(Hashes: TStringList);", "begin"])
+    for name in sorted(seen | {marker_name.lower()}):
+        if name == lock.name:
+            continue
+        if name == marker_name:
+            for mode in ("Machine", "User"):
+                digest = sha256(generated / f"marker-{mode.lower()}.bin")
+                inventory.append(f"  if Is{mode}Mode then Hashes.Add('{digest}');")
+        else:
+            inventory.append(f"  Hashes.Add('{incoming[name]}');")
     put(generated / "payload-inventory.iss", [*inventory, "end;"])
     license_text = license_file.read_text(encoding="utf-8")
     for language in ("en", "zh-CN"):

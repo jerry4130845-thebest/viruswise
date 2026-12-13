@@ -680,6 +680,197 @@ begin
   end;
 end;
 
+procedure ClearManualPending; forward;
+
+procedure MRPin(Phase: String);
+var Value: String;
+begin
+  MRManifestRequireLock;
+  if Phase = 'C' then begin
+    if not RegQueryStringValue(HKA, Manifest, MRAnchor, Value) or (Value <> 'P' + MRJournalHash) or
+       (GetSHA256OfFile(MRWork + MRIndexLeaf) <> MRJournalHash) then
+      RaiseException(CustomMessage('VWManualRecoveryRequired'));
+  end;
+  if not MRManifestValidHash(MRJournalHash) or
+     not RegWriteStringValue(HKA, Manifest, MRAnchor, Phase + MRJournalHash) or
+     not RegQueryStringValue(HKA, Manifest, MRAnchor, Value) or
+     (Value <> Phase + MRJournalHash) then RaiseException(CustomMessage('VWManualRecoveryRequired'));
+end;
+
+procedure MRSaveJournal;
+var
+  I: Integer;
+  Hashes, Rows: TStringList;
+  Path, OldHash: String;
+begin
+  MRManifestRequireLock;
+  Path := MRWork + MRIndexLeaf;
+  if CheckedPath(Path, False) or RegValueExists(HKA, Manifest, MRAnchor) then
+    RaiseException(CustomMessage('VWManualRecoveryRequired'));
+  Rows := TStringList.Create;
+  Hashes := TStringList.Create;
+  try
+    FillRollbackDigests(Hashes);
+    if GetArrayLength(MREntries) < Hashes.Count then RaiseException('Incomplete rollback inventory');
+    for I := 0 to GetArrayLength(MREntries) - 1 do begin
+      if I < Hashes.Count then MREntries[I].IncomingDigest := Hashes[I];
+      OldHash := MREntries[I].Digest;
+      if OldHash = '' then OldHash := '-';
+      Rows.Add(OldHash + '|' + MREntries[I].IncomingDigest + '|' +
+        GetSHA256OfUnicodeString(Lowercase(MREntries[I].Target)));
+    end;
+    Rows.SaveToFile(Path);
+    MRRequireProtected(Path);
+    RequirePlainUnlockedFile(Path);
+    MRJournalHash := GetSHA256OfFile(Path);
+    MRPin('P');
+  finally
+    Rows.Free;
+    Hashes.Free;
+  end;
+end;
+
+{ The registry pins the journal, but paths and incoming hashes always come
+  from this Setup executable. Validate every row before mutating any file. }
+procedure MRRecoverInterrupted(Base: String);
+var
+  Names, Dirs, Hashes, Rows: TStringList;
+  I, N: Integer;
+  Pin, Path, OldHash, NewHash, Current, IndexPath, Backup, Name: String;
+  Committed, HasBackup: Boolean;
+  Marker: AnsiString;
+begin
+  MRManifestRequireLock;
+  CheckNamedService;
+  MRBase := Base;
+  MRWork := Base + '\' + MRWorkLeaf;
+  IndexPath := MRWork + MRIndexLeaf;
+  if WizardSilent or not CheckedPath(MRWork, True) or not CheckedPath(IndexPath, False) or
+     not RegQueryStringValue(HKA, Manifest, MRAnchor, Pin) then
+    RaiseException(CustomMessage('VWManualRecoveryRequired'));
+  MRRequireProtected(MRWork);
+  MRRequireProtected(IndexPath);
+  RequirePlainUnlockedFile(IndexPath);
+  MRJournalHash := GetSHA256OfFile(IndexPath);
+  Committed := Pin = 'C' + MRJournalHash;
+  if not Committed and (Pin <> 'P' + MRJournalHash) then
+    RaiseException(CustomMessage('VWManualRecoveryRequired'));
+  Path := Base + '\.viruswise-update.pending';
+  if CheckedPath(Path, False) then begin
+    MRRequireProtected(Path);
+    RequirePlainUnlockedFile(Path);
+    if not LoadStringFromFile(Path, Marker) or (Marker <> ManualPendingPayload) then
+      RaiseException(CustomMessage('VWManualRecoveryRequired'));
+    UpgradePendingPath := Path;
+  end;
+  Names := TStringList.Create;
+  Dirs := TStringList.Create;
+  Hashes := TStringList.Create;
+  Rows := TStringList.Create;
+  try
+    FillIncomingInventory(Names, Dirs);
+    Names.Delete(Names.IndexOf('.viruswise-update.lock'));
+    FillRollbackDigests(Hashes);
+    N := Names.Count;
+    if N <> Hashes.Count then RaiseException('Inventory mismatch');
+    Rows.LoadFromFile(IndexPath);
+    if GetSHA256OfFile(IndexPath) <> MRJournalHash then RaiseException('Journal changed while reading');
+    { UpgradeAdditions is not in memory after a restart. Native metadata
+      rows are present only when the original transaction had additions. }
+    if Rows.Count > N then begin
+      Names.Add('_setup\unins000.exe');
+      Names.Add('_setup\unins000.dat');
+      if Rows.Count = N + 3 then Names.Add('_setup\unins000.msg');
+    end;
+    if Rows.Count <> Names.Count then RaiseException('Incompatible rollback inventory');
+    SetArrayLength(MREntries, 0);
+    SetArrayLength(MREntries, Names.Count);
+    for I := 0 to Names.Count - 1 do begin
+      Name := Names[I];
+      Path := Base + '\' + Name;
+      MRCheckTarget(Path);
+      MRRequireProtected(ExtractFileDir(Path));
+      OldHash := Copy(Rows[I], 1, 64);
+      if Copy(Rows[I], 1, 2) = '-|' then OldHash := '-'
+      else if not MRManifestValidHash(OldHash) then RaiseException('Bad snapshot hash');
+      NewHash := '';
+      if I < N then NewHash := Hashes[I];
+      if Rows[I] <> OldHash + '|' + NewHash + '|' + GetSHA256OfUnicodeString(Lowercase(Path)) then
+        RaiseException('Rollback inventory mismatch: ' + Path);
+      if OldHash = '-' then begin
+        if (I >= N) or (Pos('_internal\', Name) <> 1) then RaiseException('Illegal addition');
+        OldHash := '';
+      end;
+      Backup := MRWork + '\' + IntToStr(I) + '.old';
+      HasBackup := CheckedPath(Backup, False);
+      if HasBackup then begin
+        MRRequireProtected(Backup);
+        RequirePlainUnlockedFile(Backup);
+        if (OldHash = '') or (CompareText(GetSHA256OfFile(Backup), OldHash) <> 0) then
+          RaiseException('Unknown rollback file: ' + Backup);
+      end;
+      Current := '';
+      if CheckedPath(Path, False) then begin
+        MRRequireProtected(Path);
+        RequireWritableManagedFile(Path);
+        Current := GetSHA256OfFile(Path);
+      end;
+      if Committed then begin
+        if (Current = '') or ((I < N) and (CompareText(Current, NewHash) <> 0)) then
+          RaiseException('Committed file changed: ' + Path);
+      end else begin
+        if (Current <> '') and (CompareText(Current, OldHash) <> 0) and
+           (CompareText(Current, NewHash) <> 0) then RaiseException('Unrecognized contents: ' + Path);
+        if (OldHash <> '') and not HasBackup and (CompareText(Current, OldHash) <> 0) then
+          RaiseException('Required backup missing: ' + Path);
+      end;
+      MREntries[I].Target := Path;
+      MREntries[I].Digest := OldHash;
+      MREntries[I].IncomingDigest := NewHash;
+      if OldHash <> '' then MREntries[I].Backup := Backup;
+      MREntries[I].Armed := True;
+      MREntries[I].RestoreAllowed := True;
+      if I < N then begin
+        Current := '';
+        if (OldHash <> '') or MRManifestValuePresent(Name) then Current := MRManifestRead(Name);
+        if (CompareText(Current, NewHash) <> 0) and (Committed or (CompareText(Current, OldHash) <> 0)) then
+          RaiseException('Unexpected registry digest: ' + Name);
+      end;
+    end;
+    if MsgBox(UpgradeText('Interrupted upgrade detected. Recover verified files or finish committed cleanup? Check the service manually afterwards.',
+      '检测到中断的覆盖安装。恢复已验证的文件或清理已提交的备份？完成后请手动检查服务。'),
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then RaiseException(CustomMessage('VWManualRecoveryRequired'));
+    CheckNamedService;
+    if not Committed then begin
+      for I := Names.Count - 1 downto 0 do MRRestoreEntry(I);
+      for I := 0 to N - 1 do begin
+        Name := Names[I];
+        OldHash := MREntries[I].Digest;
+        if (OldHash <> '') or MRManifestValuePresent(Name) then begin
+          Current := MRManifestRead(Name);
+          if Current <> OldHash then begin
+            if CompareText(Current, Hashes[I]) <> 0 then RaiseException('Manifest conflict: ' + Name);
+            if OldHash = '' then begin
+              if not RegDeleteValue(HKA, MRManifestFilesKey, Name) then RaiseException('Cannot undo addition');
+              MRManifestRequireAbsent(Name);
+            end else if not RegWriteStringValue(HKA, MRManifestFilesKey, Name, OldHash) or
+               (MRManifestRead(Name) <> OldHash) then RaiseException('Cannot restore manifest: ' + Name);
+          end;
+        end;
+      end;
+    end;
+    ClearManualPending;
+    if not MRCleanWorkspace then RaiseException(CustomMessage('VWManualRecoveryRequired'));
+  finally
+    Rows.Free;
+    Hashes.Free;
+    Dirs.Free;
+    Names.Free;
+  end;
+  RaiseException(UpgradeText('Recovery finished. Check Active Defense and restart Setup to update.',
+    '已完成恢复。请检查主动防御服务，再重新打开安装程序更新。'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Base, RecordedPath: String;
@@ -709,9 +900,6 @@ begin
       if MsgBox(FmtMessage(CustomMessage('VWConfirmOverwrite'), [Base]),
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
         RaiseException(CustomMessage('VWOverwriteNotConfirmed'));
-      if CheckedPath(Base + '\.viruswise-update.pending', False) or
-         CheckedPath(Base + '\' + MRWorkLeaf, True) then
-        RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
       if IsMachineMode then begin
         if not VerifyMachineUpgradePath(Base, True) then
           RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Base]));
@@ -720,6 +908,9 @@ begin
       end;
       AcquireUpgradeLock(Base);
       UpgradeApproved := True;
+      if CheckedPath(Base + '\.viruswise-update.pending', False) or
+         CheckedPath(Base + '\' + MRWorkLeaf, True) or RegValueExists(HKA, Manifest, MRAnchor) then
+        MRRecoverInterrupted(Base);
       if IsMachineMode and not WizardSilent then
         ServiceUpgrade := InspectUpgradeService
       else
@@ -794,6 +985,7 @@ begin
     Files.Free;
     Dirs.Free;
   end;
+  MRSaveJournal;
   { Backups take time. Recheck our own service before the first write. }
   CheckNamedService;
   TemporaryMarker := MRWork + '\pending.tmp';
@@ -838,11 +1030,12 @@ begin
     end;
   end;
   if (CurStep = ssPostInstall) and UpgradeVerified then begin
+    MRPin('C');
     UpgradeCommitted := True;
+    ClearManualPending;
     CommitManualRollback;
     if CheckedPath(FixedDirectory('') + '\' + MRWorkLeaf, True) then
       RaiseException(CustomMessage('VWManualRecoveryRequired'));
-    ClearManualPending;
     if ServiceRestoreSelected then RecoverService;
     ReleaseUpgradeLock;
   end;
@@ -865,6 +1058,8 @@ begin
       FilesOK := RestoreManualRollback;
       if ManifestOK and FilesOK then begin
         ClearManualPending;
+        if MRState = mrRollingBack then
+          if not MRCleanWorkspace then MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
         RecoverService;
       end
       else MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);

@@ -67,7 +67,12 @@ def launch_desktop(*, elevated, relaunched=False, standard=False, handoff=None):
     from core.desktop_single_instance import DesktopBusy, DesktopLease, InvalidHandoff
 
     try:
-        if handoff is None:
+        ticket = os.environ.pop('VIRUSWISE_STANDARD_HANDOFF', None) if standard else None
+        if ticket is not None:
+            if elevated or handoff is not None:
+                raise InvalidHandoff
+            lease = DesktopLease.accept_standard(ticket)
+        elif handoff is None:
             lease = DesktopLease.reserve()
         else:
             if not elevated:
@@ -81,6 +86,8 @@ def launch_desktop(*, elevated, relaunched=False, standard=False, handoff=None):
             '如果已收进系统托盘，请从 VirusWise 托盘图标打开。', 'VirusWise', 0x40)
         return 0
     except InvalidHandoff:
+        if standard:
+            return 6
         return _fail('管理员启动交接无效或已结束。请从原入口重新打开 VirusWise。')
     except OSError as exc:
         return _fail(f'无法确认此 Windows 会话是否已有 VirusWise 桌面，已停止启动。\n\n{exc}')
@@ -90,12 +97,6 @@ def launch_desktop(*, elevated, relaunched=False, standard=False, handoff=None):
             result = _launch_reserved(lease, elevated=elevated, relaunched=relaunched, standard=standard)
         except OSError as exc:
             return _fail(f'无法完成 VirusWise 桌面启动交接。\n\n{exc}')
-    if callable(result):
-        try:
-            result()
-        except Exception:
-            return _fail('无法以普通权限重启。请从开始菜单的「VirusWise（普通权限）」入口打开。')
-        return 0
     return result
 
 
@@ -227,23 +228,28 @@ def _run_desktop(*, restricted_reason, lease, can_restart=False):
     launch_path = '/launch/' + secrets.token_urlsafe(32)
     app.add_middleware(_DesktopAccess, authority=authority, launch_path=launch_path,
                        cookie='vw_' + secrets.token_hex(12), session_token=secrets.token_urlsafe(32))
-    restart = None
+    restarting = False
     exiting = Event()
 
     def exit_desktop():
         exiting.set()
         app.shutdown()
 
-    def request_standard_restart():
-        nonlocal restart
-        if restart is not None:
+    async def request_standard_restart():
+        nonlocal restarting
+        if restarting or exiting.is_set():
             return
-        from utils.desktop_restart import prepare_standard_restart
-
+        restarting = True
         try:
-            restart = prepare_standard_restart()
-        except Exception:
-            ui.notify('无法确认当前登录用户的普通权限。请从开始菜单的普通权限入口打开。', type='warning')
+            from utils.desktop_restart import restart_standard
+            ui.notify('正在等待普通权限窗口就绪…')
+            await restart_standard(lease)
+        except Exception as exc:
+            restarting = False
+            code = getattr(exc, 'winerror', None)
+            detail = f'Windows {code}：{exc}' if code else f'{type(exc).__name__}：{exc}'
+            ui.notify(f'未能切换普通权限，当前窗口已保留。{detail}', type='negative',
+                      timeout=0, close_button='关闭')
             return
         exit_desktop()
 
@@ -257,6 +263,30 @@ def _run_desktop(*, restricted_reason, lease, can_restart=False):
                       on_install_exit=exit_desktop,
                       on_standard_restart=request_standard_restart if can_restart else None)
     ui.page('/')(desktop.render)
+
+    async def verify_standard_window():
+        try:
+            async with asyncio.timeout(35):
+                while not lease.child_aborted():
+                    client = desktop._client
+                    if client is not None and client.has_socket_connection:
+                        ready = await client.run_javascript(
+                            'document.visibilityState === "visible" && !!document.querySelector(".vw-hero")',
+                            timeout=3)
+                        if ready is True and client.has_socket_connection:
+                            lease.rendered()
+                            while not lease.child_aborted():
+                                if lease.child_committed():
+                                    return
+                                await asyncio.sleep(0.05)
+                            break
+                    await asyncio.sleep(0.1)
+        except Exception:
+            traceback.print_exc()
+        exit_desktop()
+
+    if lease.standard_pending:
+        app.timer(0.1, verify_standard_window, once=True)
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
     from ui.nicegui_tray import TrayStartup
 
@@ -282,7 +312,7 @@ def _run_desktop(*, restricted_reason, lease, can_restart=False):
            show=False, reload=False, show_welcome_message=False,
            access_log=False, proxy_headers=False, timeout_graceful_shutdown=3)
 
-    return restart if restart is not None else 0
+    return 0
 
 
 if __name__ == '__main__':

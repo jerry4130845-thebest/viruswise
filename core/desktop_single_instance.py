@@ -90,12 +90,14 @@ class DesktopLease:
         self._handle = handle
         self._baton = None
         self._ack = None
+        self._commit = None
+        self._abort = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        for handle in (self._ack, self._baton, self._handle):
+        for handle in (self._ack, self._baton, self._commit, self._abort, self._handle):
             if handle:
                 self._api.close(handle)
 
@@ -142,9 +144,9 @@ class DesktopLease:
         key = hashlib.sha256(b'VirusWise event:' + bytes.fromhex(ticket)).hexdigest()
         return f'{_NAME}.{kind}.{key}'
 
-    def _new_event(self, ticket, kind, manual, initial, admin_mask):
+    def _new_event(self, ticket, kind, manual, initial, admin_mask, principal='BA'):
         api = self._api
-        with api.security(f'(A;;GA;;;SY)(A;;GA;;;OW)(A;;{admin_mask};;;BA)') as sa:
+        with api.security(f'(A;;GA;;;SY)(A;;GA;;;OW)(A;;{admin_mask};;;{principal})') as sa:
             ctypes.set_last_error(0)
             event = api.create_event(ctypes.byref(sa), manual, initial, self._event_name(ticket, kind))
             error = ctypes.get_last_error()
@@ -207,6 +209,72 @@ class DesktopLease:
                 raise ctypes.WinError(ctypes.get_last_error())
             on_error.pop_all()
             return lease
+
+    @contextmanager
+    def standard_transfer(self, user_sid):
+        """Pin the existing lease while an ordinary window is starting."""
+        api = self._api
+        # The UAC recipient only holds a read view. Reopen under its own
+        # identity, without granting additional rights to other accounts.
+        handle = api.open_mapping(_WRITE, False, _NAME)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        with DesktopLease(api, handle) as transfer:
+            ticket = secrets.token_hex(32)
+            transfer._baton = self._new_event(ticket, 'standard', False, True, '0x100000', user_sid)
+            transfer._ack = self._new_event(ticket, 'rendered', True, False, '0x2', user_sid)
+            transfer._commit = self._new_event(ticket, 'commit', True, False, '0x100000', user_sid)
+            transfer._abort = self._new_event(ticket, 'abort', True, False, '0x100000', user_sid)
+            with transfer._view(_WRITE) as view:
+                ctypes.memmove(view, self._digest(ticket), _SIZE)
+                try:
+                    yield ticket, transfer
+                finally:
+                    ctypes.memset(view, 0, _SIZE)
+                    if not transfer.child_committed():
+                        api.signal(transfer._abort)
+
+    @classmethod
+    def accept_standard(cls, ticket):
+        if not re.fullmatch(r'[0-9a-f]{64}', ticket):
+            raise InvalidHandoff
+        api = _Windows()
+        handle = api.open_mapping(_READ, False, _NAME)
+        if not handle:
+            raise InvalidHandoff
+        with ExitStack() as stack:
+            lease = stack.enter_context(cls(api, handle))
+            with lease._view(_READ) as view:
+                if not secrets.compare_digest(ctypes.string_at(view, _SIZE), cls._digest(ticket)):
+                    raise InvalidHandoff
+            lease._baton = api.open_event(_SYNC, False, cls._event_name(ticket, 'standard'))
+            lease._ack = api.open_event(_MODIFY, False, cls._event_name(ticket, 'rendered'))
+            lease._commit = api.open_event(_SYNC, False, cls._event_name(ticket, 'commit'))
+            lease._abort = api.open_event(_SYNC, False, cls._event_name(ticket, 'abort'))
+            if not all((lease._baton, lease._ack, lease._commit, lease._abort)):
+                raise InvalidHandoff
+            if not api.signaled(lease._baton, 0) or lease.child_aborted():
+                raise InvalidHandoff
+            stack.pop_all()
+            return lease
+
+    @property
+    def standard_pending(self):
+        return self._commit is not None
+
+    def rendered(self):
+        if not self._api.signal(self._ack):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def commit(self):
+        if not self._api.signal(self._commit):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def child_committed(self):
+        return self._api.signaled(self._commit, 0)
+
+    def child_aborted(self):
+        return self._api.signaled(self._abort, 0)
 
     def native_callback(self, callback):
         return _NativeCallback(self._handle, callback)
