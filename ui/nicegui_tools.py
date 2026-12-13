@@ -10,6 +10,7 @@ from nicegui import ui
 
 from core import disk_health, temp_cleanup
 from ui import nicegui_legacy_tools
+from ui.i18n import t
 
 
 _WINDOWS = sys.platform == 'win32'
@@ -27,7 +28,7 @@ def _size(size: int | None) -> str:
 
 
 def _table(*columns):
-    return ui.table(columns=[{'name': key, 'label': name, 'field': key, 'align': 'left'}
+    return ui.table(columns=[{'name': key, 'label': t(name), 'field': key, 'align': 'left'}
                              for key, name in columns],
                     rows=[], row_key='id', pagination=0).props('flat bordered dense hide-pagination').classes('w-full')
 
@@ -40,7 +41,7 @@ def _button(text, icon, callback, *, flat=False):
     with ui.button(on_click=callback).classes('vw-tool-btn').props(
             'rounded no-caps flat' if flat else 'rounded no-caps unelevated') as button:
         ui.icon(icon, size='20px').classes('vw-tool-icon').props('aria-hidden=true')
-        ui.html(escape(text), tag='span').classes('vw-tool-label')
+        ui.html(escape(t(text)), tag='span').classes('vw-tool-label')
     return button
 
 
@@ -81,7 +82,7 @@ class ToolsPage:
         ui.context.client.on_disconnect(self._disconnect)
 
     def _render_overview(self):
-        ui.label('小工具').classes('text-lg font-semibold')
+        ui.label(t('小工具')).classes('text-lg font-semibold')
         if not _WINDOWS:
             _status('这些小工具仅支持 Windows。')
         elif self._restricted_reason is not None:
@@ -94,7 +95,7 @@ class ToolsPage:
              lambda: self._start_tool(nicegui_legacy_tools.open_quarantine, '未能安全打开当前隔离目录。')),
             ('打开旧版隔离目录', 'folder_open', '用于查看旧版或便携版留下的文件。',
              lambda: self._start_tool(nicegui_legacy_tools.open_legacy_quarantine, '未能安全打开旧版隔离目录。')),
-            ('管理自启动（Autoruns）', 'rule', 'Microsoft Sysinternals 工具；如未缓存，将从微软下载，验证签名后才启动。',
+            (t('管理自启动') + '（Autoruns）', 'rule', 'Microsoft Sysinternals 工具；如未缓存，将从微软下载，验证签名后才启动。',
              self._confirm_autoruns),
         ):
             with ui.row().classes('w-full items-center gap-x-4 gap-y-1 flex-wrap'):
@@ -210,7 +211,7 @@ class ToolsPage:
         task.add_done_callback(self._tasks.discard)
 
     def _render_cleanup(self):
-        ui.label('垃圾清理').classes('text-lg font-semibold')
+        ui.label(t('垃圾清理')).classes('text-lg font-semibold')
         ui.label('仅预览当前 Windows 用户本地临时目录中至少 24 小时未修改的候选文件。'
                  '确认后永久删除，不经过回收站；后端会重新校验预览中的文件。').classes('vw-muted text-sm')
         if not _WINDOWS:
@@ -289,7 +290,7 @@ class ToolsPage:
         self._render_cleanup_rows(0)
         cancel = self._cleanup_cancel = Event()
         self._preview_button.disable()
-        self._cleanup_status.set_text('正在清理临时文件…' if preview is not None else '正在扫描临时文件…')
+        self._cleanup_status.set_text(t('正在清理临时文件…') if preview is not None else t('正在扫描临时文件…'))
         self._start_task(self._run_cleanup(cancel, preview))
 
     async def _run_cleanup(self, cancel, preview):
@@ -315,9 +316,9 @@ class ToolsPage:
                     'invalid_snapshot': '清理预览已失效，请重新预览。',
                     'root_unavailable': '无法安全打开当前用户的临时目录。',
                     'unsupported_platform': '此系统不支持临时文件清理。'
-                    }.get(exc.code, '无法扫描或清理临时文件。')
+                    }.get(exc.code, t('无法扫描或清理临时文件。'))
         except Exception:
-            text = '无法扫描或清理临时文件。'
+            text = t('无法扫描或清理临时文件。')
         finally:
             self._cleanup_cancel = None
             if not self._closed:
@@ -327,7 +328,7 @@ class ToolsPage:
             self._render_cleanup_rows(0)
 
     def _render_disk(self):
-        ui.label('硬盘健康').classes('text-lg font-semibold')
+        ui.label(t('硬盘健康')).classes('text-lg font-semibold')
         ui.label('显示 Windows 报告的物理硬盘状态，不是 SMART 健康百分比。').classes('vw-muted text-sm')
         with ui.row().classes('items-center gap-2 flex-wrap'):
             self._disk_start = _button('读取状态并开始采样', 'play_arrow', self._start_disk)
@@ -352,7 +353,7 @@ class ToolsPage:
         self._disk_end.enable()
         self._disk_table.update_rows([])
         self._writes_table.update_rows([])
-        self._disk_status.set_text('正在读取硬盘状态…')
+        self._disk_status.set_text(t('正在读取硬盘状态…'))
         self._writes_status.set_text('正在采集进程写入基线…')
         self._start_task(self._run_disk(stop))
 
@@ -362,7 +363,7 @@ class ToolsPage:
         self._disk_stop.set()
         if not self._closed:
             self._disk_end.disable()
-            if self._disk_status.text == '正在读取硬盘状态…':
+            if self._disk_status.text == t('正在读取硬盘状态…'):
                 self._disk_status.set_text('已停止等待硬盘状态。')
             self._writes_status.set_text('采样已停止。')
 
@@ -390,12 +391,12 @@ class ToolsPage:
         if result.error:
             self._disk_status.set_text(result.error)
             return
-        labels = {'healthy': '健康', 'warning': '警告', 'unhealthy': '不健康'}
-        self._disk_status.set_text('已读取 Windows 报告。' if result.disks else '未发现可读取的物理硬盘。')
+        labels = {'healthy': t('健康'), 'warning': t('警告'), 'unhealthy': t('不健康')}
+        self._disk_status.set_text('已读取 Windows 报告。' if result.disks else t('未发现可读取的物理硬盘。'))
         self._disk_table.update_rows([
             {'id': i, 'disk': disk.name or disk.device_id or '—', 'size': _size(disk.size_bytes),
-             'health': labels.get((disk.health_status or '').casefold(), '未知'),
-             'operation': '、'.join(disk.operational_status) or '未知'}
+             'health': labels.get((disk.health_status or '').casefold(), t('未知')),
+             'operation': '、'.join(disk.operational_status) or t('未知')}
             for i, disk in enumerate(result.disks)
         ])
 
@@ -407,7 +408,7 @@ class ToolsPage:
             except Exception:
                 if not stop.is_set():
                     self._writes_table.update_rows([])
-                    self._writes_status.set_text('无法读取进程写入统计。')
+                    self._writes_status.set_text(t('无法读取进程写入统计。'))
             else:
                 if not stop.is_set():
                     self._writes_status.set_text('正在采样。' if rows else '正在采样，暂无可观察的写入。')

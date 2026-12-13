@@ -14,6 +14,7 @@ type
 
 var
   MRManifestEntries: array of TMRManifestEntry;
+  MRManifestOrder: array of Integer;
   MRManifestPrepared, MRManifestWriteBlocked: Boolean;
 
 procedure MRManifestRequireLock;
@@ -41,16 +42,28 @@ begin
     RaiseException('Manifest value is not a 64-digit hex digest: ' + Name);
 end;
 
-function MRManifestFind(Name: String; Count: Integer): Integer;
+// Only entry numbers are sorted. Use native list insertion while building,
+// then keep a script-owned array for the lifetime of the snapshot.
+function MRManifestFind(Name: String; Building: TStringList): Integer;
 var
-  I: Integer;
+  Lo, Hi, Mid, I, C: Integer;
 begin
-  Result := -1;
-  for I := 0 to Count - 1 do
-    if CompareText(MRManifestEntries[I].Name, Name) = 0 then begin
+  Lo := 0;
+  if Building <> nil then Hi := Building.Count
+  else Hi := GetArrayLength(MRManifestOrder);
+  while Lo < Hi do begin
+    Mid := Lo + (Hi - Lo) div 2;
+    if Building <> nil then I := StrToInt(Building[Mid])
+    else I := MRManifestOrder[Mid];
+    C := CompareText(MRManifestEntries[I].Name, Name);
+    if C = 0 then begin
       Result := I;
       Exit;
     end;
+    if C < 0 then Lo := Mid + 1 else Hi := Mid;
+  end;
+  if Building <> nil then Building.Insert(Lo, IntToStr(Building.Count));
+  Result := -1;
 end;
 
 function MRManifestValuePresent(Name: String): Boolean;
@@ -78,6 +91,7 @@ end;
 function MRManifestPrepareWithAdditions(Names, Additions: TStringList): Boolean;
 var
   I, EntryIndex: Integer;
+  Building: TStringList;
   Name: String;
 begin
   Result := False;
@@ -89,18 +103,26 @@ begin
     MRManifestRequireLock;
     if Names = nil then RaiseException('Manifest name list is missing');
     SetArrayLength(MRManifestEntries, Names.Count);
-    for I := 0 to Names.Count - 1 do begin
-      Name := Names[I];
-      if (Name = '') or (Pos(#0, Name) <> 0) then
-        RaiseException('Invalid manifest value name');
-      if MRManifestFind(Name, I) >= 0 then
-        RaiseException('Duplicate manifest value name: ' + Name);
-      MRManifestEntries[I].Name := Name;
+    Building := TStringList.Create;
+    try
+      for I := 0 to Names.Count - 1 do begin
+        Name := Names[I];
+        if (Name = '') or (Pos(#0, Name) <> 0) then
+          RaiseException('Invalid manifest value name');
+        if MRManifestFind(Name, Building) >= 0 then
+          RaiseException('Duplicate manifest value name: ' + Name);
+        MRManifestEntries[I].Name := Name;
+      end;
+      SetArrayLength(MRManifestOrder, Building.Count);
+      for I := 0 to Building.Count - 1 do
+        MRManifestOrder[I] := StrToInt(Building[I]);
+    finally
+      Building.Free;
     end;
     if Additions <> nil then
       for I := 0 to Additions.Count - 1 do begin
         Name := Additions[I];
-        EntryIndex := MRManifestFind(Name, Names.Count);
+        EntryIndex := MRManifestFind(Name, nil);
         if EntryIndex < 0 then
           RaiseException('Addition is not in the manifest name list: ' + Name);
         if MRManifestEntries[EntryIndex].IsAddition then
@@ -118,6 +140,7 @@ begin
     MRManifestPrepared := True;
     Result := True;
   except
+    SetArrayLength(MRManifestOrder, 0);
     SetArrayLength(MRManifestEntries, 0);
     Log('MRManifestPrepare: ' + GetExceptionMessage);
   end;
@@ -134,7 +157,7 @@ begin
   MRManifestRequireLock;
   if not MRManifestPrepared or MRManifestWriteBlocked then
     RaiseException('No writable manifest snapshot');
-  I := MRManifestFind(Name, GetArrayLength(MRManifestEntries));
+  I := MRManifestFind(Name, nil);
   if I < 0 then RaiseException('Value is not in the prepared manifest snapshot');
   Name := MRManifestEntries[I].Name;
   Result := MRManifestEntries[I].OldHash;
@@ -154,7 +177,7 @@ begin
       RaiseException('No writable manifest snapshot');
     if (Name = '') or (Pos(#0, Name) <> 0) then
       RaiseException('Invalid manifest value name');
-    I := MRManifestFind(Name, GetArrayLength(MRManifestEntries));
+    I := MRManifestFind(Name, nil);
     if I < 0 then RaiseException('Value is not in the prepared manifest snapshot');
     if MRManifestEntries[I].Attempted then
       RaiseException('Manifest value already has a write attempt');
@@ -232,6 +255,7 @@ begin
 
   // Preserve failed entries for retry; do not replay verified restorations.
   if Result then begin
+    SetArrayLength(MRManifestOrder, 0);
     SetArrayLength(MRManifestEntries, 0);
     MRManifestPrepared := False;
     MRManifestWriteBlocked := False;

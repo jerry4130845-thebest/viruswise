@@ -101,7 +101,6 @@ def _open_process_instance(pid, *, expected_creation, expected_image):
     process = win32api.OpenProcess(0x00101A00, False, pid)
     try:
         handle = int(process)
-        handle = int(process)
         stamps = [w.FILETIME() for _ in range(4)]
         if not get_times(handle, *(ctypes.byref(stamp) for stamp in stamps)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -206,6 +205,8 @@ class ProcessPause:
             raise PauseUnavailable('Process is unavailable, critical, or does not match the verified instance')
         state = w.HANDLE()
         self._kernel = k
+        self._verified_handle = verified_handle
+        self._expected_pid = expected_pid
         self._state = None
         self._lock = threading.Lock()
         self._timer = threading.Timer(seconds, self.close)
@@ -227,6 +228,33 @@ class ProcessPause:
     def active(self):
         with self._lock:
             return self._state is not None
+
+    def terminate_confirmed(self, pinned, *, pid, deadline):
+        """One confirmed desktop decision; never terminate by PID alone."""
+        from ctypes import wintypes as w
+        import time
+        import win32api
+        if pinned != self._verified_handle or pid != self._expected_pid:
+            raise PauseUnavailable('Not the paused process')
+        k = self._kernel
+        compare = k.CompareObjectHandles
+        compare.argtypes = [w.HANDLE, w.HANDLE]
+        compare.restype = w.BOOL
+        # Only request termination after the user explicitly confirms. The
+        # still-open, verified process handle must refer to this same object.
+        target = win32api.OpenProcess(0x00101001, False, pid)
+        try:
+            with self._lock:
+                critical = w.BOOL()
+                if (self._state is None or not compare(pinned, int(target))
+                        or k.GetProcessId(pinned) != pid or k.WaitForSingleObject(pinned, 0) != 258
+                        or not k.IsProcessCritical(pinned, ctypes.byref(critical)) or critical.value
+                        or not time.monotonic() < deadline):
+                    raise PauseUnavailable('Pause expired or process identity changed')
+                win32api.TerminateProcess(target, 1)
+            return k.WaitForSingleObject(pinned, 1500) == 0
+        finally:
+            target.Close()
 
     def close(self):
         with self._lock:

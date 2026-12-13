@@ -54,7 +54,9 @@ class DefenseAlert:
     """One window worker per Desktop, using the existing download alert style."""
 
     def __init__(self):
+        from core.desktop_behavior import DesktopBehavior
         self._stopped = Event()
+        self.behavior = DesktopBehavior(self._stopped)
         self._lock = Lock()
         self._worker = None
 
@@ -74,14 +76,61 @@ class DefenseAlert:
 
                 notice = _ServiceNotice(self._stopped, desktop_pause_request)
                 Thread(target=notice.run, name='VirusWise service notice', daemon=True).start()
-                _run_window(self._stopped, notice)
+                _run_window(self._stopped, notice, self.behavior)
         except Exception:
             logging.getLogger(__name__).exception('Defense alert unavailable')
         finally:
             self._stopped.set()
 
 
-def _run_window(stopped, notice):
+def _decision_window(root, behavior, item):
+    import tkinter as tk
+    from datetime import datetime
+    from time import monotonic
+    from math import ceil
+
+    window = tk.Toplevel(root)
+    window.title('VirusWise · 已暂时挂起进程')
+    window.attributes('-topmost', True)
+    window.configure(bg=ALERT_SURFACE)
+    kind = {'modify': '修改受保护文件', 'delete': '删除受保护文件', 'system_write': '改动系统关键路径'}[item.kind]
+    started = datetime.fromtimestamp(item.created).strftime('%H:%M:%S')
+    tk.Label(window, text=f'{item.score} 分 · {kind}', bg=ALERT_SURFACE, fg=ALERT_INK,
+             font=(ALERT_FONT, 14, 'bold')).pack(anchor='w', padx=18, pady=(16, 6))
+    tk.Label(window, text=f'{item.entry.path}\nPID {item.pid} · 启动于 {started}', wraplength=470,
+             justify='left', bg=ALERT_SURFACE, fg=ALERT_INK).pack(anchor='w', padx=18)
+    countdown = tk.Label(window, bg=ALERT_SURFACE, fg=ALERT_MUTED)
+    countdown.pack(anchor='w', padx=18, pady=10)
+    row = tk.Frame(window, bg=ALERT_SURFACE)
+    row.pack(padx=18, pady=(0, 16))
+
+    def choose(action):
+        behavior.decide(item.key, action)
+        window.destroy()
+
+    def confirm():
+        stop.configure(text='确认终止（未保存内容会丢失）', command=lambda: choose('terminate'))
+
+    resume = tk.Button(row, text='恢复运行', command=lambda: choose('resume'))
+    resume.pack(side='left', padx=4)
+    tk.Button(row, text='恢复并加入桌面白名单', command=lambda: choose('allow')).pack(side='left', padx=4)
+    stop = tk.Button(row, text='终止进程…', command=confirm)
+    stop.pack(side='left', padx=4)
+    window.protocol('WM_DELETE_WINDOW', lambda: choose('resume'))
+    window.bind('<Escape>', lambda _: choose('resume'))
+    resume.focus_set()
+
+    def tick():
+        if behavior.visible() is not item or monotonic() >= item.deadline:
+            window.destroy()
+            return
+        countdown.configure(text=f'{ceil(item.deadline - monotonic())} 秒后自动恢复，关闭窗口也会恢复。')
+        window.after(200, tick)
+
+    tick()
+
+
+def _run_window(stopped, notice, behavior):
     import tkinter as tk
     from tkinter import font
 
@@ -119,12 +168,19 @@ def _run_window(stopped, notice):
             button.bind('<ButtonPress-1>', capture)
             button.configure(command=dismiss)
 
+            shown = None
+            behavior.start()
+
             def poll():
-                nonlocal current, metrics
+                nonlocal current, metrics, shown
                 if stopped.is_set():
                     root.quit()
                     return
                 try:
+                    item = behavior.visible()
+                    if item is not None and item.key != shown:
+                        _decision_window(root, behavior, item)
+                        shown = item.key
                     key = notice.visible()
                     if key is None:
                         if current is not None:

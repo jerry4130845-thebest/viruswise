@@ -443,10 +443,24 @@ class ScanPage:
                 ui.label('范围：本机固定盘').classes('vw-muted')
             elif not self._paths:
                 ui.label('尚未选择路径。').classes('vw-muted')
+            editable = self._mode.value == 'custom' and not self._task
+            checks = {}
+            if editable and len(self._paths) > 1:
+                def remove_checked():
+                    if self._closing or self.busy or self._picking or self._mode.value != 'custom':
+                        return
+                    selected = {path for path, check in checks.items() if check.value}
+                    if selected:
+                        self._paths[:] = [path for path in self._paths if path not in selected]
+                        self._render_targets()
+
+                ui.button('移除勾选的路径', on_click=remove_checked).props('flat')
             for path in self._paths:
                 with ui.row().classes('w-full items-center flex-nowrap'):
+                    if editable and len(self._paths) > 1:
+                        checks[path] = ui.checkbox().props('dense aria-label="勾选路径"')
                     ui.label(path).classes('flex-1 min-w-0 break-all')
-                    if self._mode.value == 'custom' and not self._task:
+                    if editable:
                         ui.button(icon='close', on_click=partial(self._remove, path)).props(
                             'flat round dense aria-label="移除路径"')
         self._controls()

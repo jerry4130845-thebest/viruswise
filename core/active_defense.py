@@ -600,6 +600,7 @@ class ProcessMonitor:
         self._fast_poll = fast_poll
         self.last_wmi_tick = 0.0
         self.process_table = {}
+        self.explorer_children = {}  # PID -> creation time; observation only
         self.lock = threading.Lock()
         self.running = True
         self.stop_event = threading.Event()
@@ -658,10 +659,37 @@ class ProcessMonitor:
                 except Exception:
                     pass
 
-    # 说明：下面名为 async fill cmdline 的函数负责实现本模块中的一项具体功能。
+    @staticmethod
+    def _is_explorer_child(proc, ppid, created, name):
+        from utils.risk import SYSTEM_PROCESSES
+        if not name or name.casefold() in SYSTEM_PROCESSES or not created or not ppid:
+            return False
+        try:
+            parent = proc.parent()
+            return bool(parent and parent.pid == ppid and parent.create_time() <= created
+                        and parent.name().casefold() == 'explorer.exe'
+                        and proc.is_running() and parent.is_running())
+        except (psutil.Error, OSError):
+            return False
+
+    def _record_creation(self, info, proc):
+        pid, created = info['pid'], info['create_time']
+        child = proc is not None and self._is_explorer_child(proc, info['ppid'], created, info['name'])
+        with self.lock:
+            previous = self.process_table.get(pid)
+            if previous and previous.get('create_time') and created and previous['create_time'] > created:
+                return
+            self.process_table[pid] = info
+            if child:
+                self.explorer_children[pid] = created
+            elif self.explorer_children.get(pid) != created:
+                self.explorer_children.pop(pid, None)
+        self.event_callback(info)
+
     def _async_fill_cmdline(self, pid, ppid, name, *, event_filetime=None):
         cmdline = "cmdline_unknown"
         created = None
+        p = None
         try:
             p = psutil.Process(pid)
             created = p.create_time()
@@ -679,18 +707,21 @@ class ProcessMonitor:
             "source": "wmi",
             "event_filetime": event_filetime,
         }
-        with self.lock:
-            self.process_table[pid] = proc_info
-        
-        self.event_callback(proc_info)
+        self._record_creation(proc_info, p)
 
     # 说明：下面名为 polling fallback loop 的函数负责实现本模块中的一项具体功能。
     def _polling_fallback_loop(self):
         while self.running:
             try:
+                with self.lock:
+                    previous = dict(self.process_table)
                 current_pids = set(psutil.pids())
                 with self.lock:
-                    known_pids = set(self.process_table.keys())
+                    for pid in previous.keys() - current_pids:
+                        if self.process_table.get(pid) is previous[pid]:
+                            self.process_table.pop(pid, None)
+                            self.explorer_children.pop(pid, None)
+                    known_pids = set(self.process_table)
                 
                 missing_pids = current_pids - known_pids
                 for pid in missing_pids:
@@ -712,9 +743,7 @@ class ProcessMonitor:
                             "cmdline": cmdline,
                             "time": datetime.now()
                         }
-                        with self.lock:
-                            self.process_table[pid] = proc_info
-                        self.event_callback(proc_info)
+                        self._record_creation(proc_info, p)
                     except Exception:
                         pass
             except Exception as e:

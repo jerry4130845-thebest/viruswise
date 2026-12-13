@@ -205,7 +205,8 @@ class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
     def __init__(self, *, view: Literal['settings', 'whitelist'] = 'settings',
-                 restricted_reason: str | None = None):
+                 restricted_reason: str | None = None, behavior=None):
+        self._behavior = behavior
         if view not in ('settings', 'whitelist'):
             raise ValueError('Unknown defense view')
         self._view = view
@@ -516,7 +517,9 @@ class DefensePage:
             self._service_info = ui.label().classes(_TEXT_STYLE)
             self._service_list = ui.label('服务实际名单：尚未查询。').props('role=status').classes(_TEXT_STYLE)
             self._service_rights = ui.label().classes(_TEXT_STYLE)
-            ui.label('桌面手动启动提交当前账户的名单快照；此启动方式下服务仅观察，不启用实时放行。开机名单独立。').classes(_TEXT_STYLE)
+            ui.label('桌面行为积分：60 秒内删除 +25、修改 +10、系统关键路径改动 +30；达到 80 分时暂时挂起已核实的进程。开机名单独立。').classes(_TEXT_STYLE)
+            if self._behavior is not None:
+                ui.label().classes(_TEXT_STYLE).bind_text_from(self._behavior, 'status')
             ui.label('安装为手动启动，不会启动服务。卸载前需先明确停止，只移除当前部署的服务注册。').classes(_TEXT_STYLE)
             self._service_provision_status = ui.label().classes(_TEXT_STYLE)
             self._service_action_status = ui.label().props('role=status').classes(_TEXT_STYLE)

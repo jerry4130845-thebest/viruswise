@@ -39,6 +39,7 @@ var
   MRState: TMRState;
   MRBase, MRWork: String;
   MREntries: array of TMREntry;
+  MRTargetOrder: TStringList;
 
 function MRCopyNew(Source, Dest: String; FailIfExists: BOOL): BOOL;
   external 'CopyFileW@kernel32.dll stdcall';
@@ -132,26 +133,53 @@ begin
   MRBase := Base;
   MRWork := Work;
   MRState := mrRecording;
+  MRTargetOrder := TStringList.Create;
   if not CheckedPath(MRWork, True) then
     RaiseException('Manual rollback: workspace missing: ' + MRWork);
   MRRequireProtected(MRWork);
 end;
 
+{ Keep journal numbers in Windows ordinal order, not TStringList's locale
+  order. Never reorder the journal itself: backup names and undo depend on it. }
+function MRFindTarget(Path: String; var Slot: Integer): Integer;
+var
+  Hi, Mid, I, C: Integer;
+  Target: String;
+begin
+  Slot := 0;
+  Hi := MRTargetOrder.Count;
+  if Hi <> GetArrayLength(MREntries) then
+    RaiseException('Manual rollback: incomplete journal index');
+  while Slot < Hi do begin
+    Mid := Slot + (Hi - Slot) div 2;
+    I := StrToInt(MRTargetOrder[Mid]);
+    Target := MREntries[I].Target;
+    C := MRCompareOrdinal(Target, Length(Target), Path, Length(Path), True);
+    if C = 0 then MRRaiseWinError('cannot compare target', Path, DLLGetLastError);
+    if C = 2 then begin
+      Result := I;
+      Exit;
+    end;
+    if C = 1 then Slot := Mid + 1 else Hi := Mid;
+  end;
+  Result := -1;
+end;
+
 procedure MRTrackOverwrite(Path, OldDigest: String; CheckSnapshot: Boolean);
 var
-  I, N: Integer;
+  I, N, Slot: Integer;
   A: Cardinal;
   Backup, Digest: String;
 begin
   if MRState <> mrRecording then
     RaiseException('Manual rollback: no open journal');
   MRCheckTarget(Path);
-  for I := 0 to GetArrayLength(MREntries) - 1 do
-    if MRSamePath(MREntries[I].Target, Path) then begin
-      if not MREntries[I].Armed then
-        RaiseException('Manual rollback: earlier backup did not complete: ' + Path);
-      Exit; { do not replace the original snapshot on a repeated callback }
-    end;
+  I := MRFindTarget(Path, Slot);
+  if I >= 0 then begin
+    if not MREntries[I].Armed then
+      RaiseException('Manual rollback: earlier backup did not complete: ' + Path);
+    Exit; { do not replace the original snapshot on a repeated callback }
+  end;
   if not CheckedPath(MRWork, True) then
     RaiseException('Manual rollback: workspace missing: ' + MRWork);
   MRRequireProtected(MRWork);
@@ -183,6 +211,7 @@ begin
   MREntries[N].Backup := Backup;
   MREntries[N].Digest := Digest;
   MREntries[N].Armed := False;
+  MRTargetOrder.Insert(Slot, IntToStr(N));
   if Backup <> '' then begin
     { No overwrite, even inside the already-checked workspace. Keep an
       unarmed entry if copying fails, so cleanup can remove any partial copy. }
@@ -206,7 +235,7 @@ begin
 end;
 
 procedure MRAuthorizePayloadWrite(Path, ExpectedDigest: String; IsAddition: Boolean);
-var I, J: Integer;
+var I, J, Slot: Integer;
 begin
   MRCheckTarget(Path);
   if (MRState <> mrRecording) or (Length(ExpectedDigest) <> 64) then
@@ -214,19 +243,19 @@ begin
   for J := 1 to Length(ExpectedDigest) do
     if Pos(ExpectedDigest[J], '0123456789abcdefABCDEF') = 0 then
       RaiseException('Manual rollback: invalid expected digest: ' + Path);
-  for I := 0 to GetArrayLength(MREntries) - 1 do
-    if MRSamePath(MREntries[I].Target, Path) then begin
-      if not MREntries[I].Armed or (IsAddition <> (MREntries[I].Backup = '')) then
-        RaiseException('Manual rollback: original state was not verified: ' + Path);
-      if CheckedPath(Path, False) = IsAddition then
-        RaiseException('Manual rollback: payload existence changed: ' + Path);
-      if (MREntries[I].IncomingDigest <> '') and
-         (CompareText(MREntries[I].IncomingDigest, ExpectedDigest) <> 0) then
-        RaiseException('Manual rollback: conflicting expected digest: ' + Path);
-      MREntries[I].IncomingDigest := ExpectedDigest;
-      MREntries[I].RestoreAllowed := True;
-      Exit;
-    end;
+  I := MRFindTarget(Path, Slot);
+  if I >= 0 then begin
+    if not MREntries[I].Armed or (IsAddition <> (MREntries[I].Backup = '')) then
+      RaiseException('Manual rollback: original state was not verified: ' + Path);
+    if CheckedPath(Path, False) = IsAddition then
+      RaiseException('Manual rollback: payload existence changed: ' + Path);
+    if (MREntries[I].IncomingDigest <> '') and
+       (CompareText(MREntries[I].IncomingDigest, ExpectedDigest) <> 0) then
+      RaiseException('Manual rollback: conflicting expected digest: ' + Path);
+    MREntries[I].IncomingDigest := ExpectedDigest;
+    MREntries[I].RestoreAllowed := True;
+    Exit;
+  end;
   RaiseException('Manual rollback: missing new file journal entry: ' + Path);
 end;
 
@@ -276,6 +305,15 @@ begin
     MRRaiseWinError('cannot restore ' + Path + ' from', Backup, DLLGetLastError);
 end;
 
+{ Only recording uses the index. Recovery and cleanup retries walk the journal. }
+procedure MRCloseIndex;
+begin
+  if MRTargetOrder <> nil then begin
+    MRTargetOrder.Free;
+    MRTargetOrder := nil;
+  end;
+end;
+
 function MRCleanWorkspace: Boolean;
 var
   I: Integer;
@@ -314,6 +352,7 @@ begin
   Result := True;
   if (MRState = mrIdle) or (MRState = mrCommitted) then Exit;
   MRState := mrRollingBack;
+  MRCloseIndex;
   for I := GetArrayLength(MREntries) - 1 downto 0 do
     if MREntries[I].Armed and MREntries[I].RestoreAllowed then begin
       try
@@ -337,6 +376,7 @@ begin
   { Commit is irreversible before cleanup. Cleanup errors cannot turn a
     successful install into a rollback with only part of its journal left. }
   MRState := mrCommitted;
+  MRCloseIndex;
   if not MRCleanWorkspace then
     Log('Manual rollback committed; could not clean workspace: ' + MRWork);
 end;

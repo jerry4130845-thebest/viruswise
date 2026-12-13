@@ -35,7 +35,8 @@ def _validated_asset_redirect(location: str) -> URL:
         raise ValueError('Invalid GitHub asset redirect')
     target = urlsplit(location)
     if (target.scheme != 'https' or target.netloc not in _ASSET_HOSTS
-            or not target.path.startswith('/github-production-release-asset-')
+            or not target.path.startswith(('/github-production-release-asset/',
+                                           '/github-production-release-asset-'))
             or target.fragment):
         raise ValueError('Unexpected GitHub asset redirect')
     return URL(location, encoded=True)

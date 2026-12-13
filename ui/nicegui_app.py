@@ -5,6 +5,8 @@ from queue import Empty, SimpleQueue
 
 from nicegui import app, ui
 
+from core.defense_control import status_for_ui
+
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
@@ -51,7 +53,39 @@ class Desktop:
         set_event_sink(self._sink)
         main_log('VirusWise 桌面已启动。')
         self._pump = app.timer(0.15, self._read_logs)
+        self._last_service_message = None
+        self._service_timer = app.timer(5, self._poll_service_log)
         app.on_shutdown(self.shutdown)
+
+    async def _poll_service_log(self):
+        if self._stopping:
+            return
+        try:
+            result = await asyncio.to_thread(status_for_ui)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            result = {}
+        if self._stopping:
+            return
+        message = '无法确认 Windows 防御服务状态'
+        if result.get('code') == 'not_installed':
+            message = '未安装 Windows 防御服务'
+        elif result.get('ok') is True and result.get('deployment_matches') is True:
+            state = result.get('service_state')
+            if state == 'running':
+                if result.get('ready') is True and result.get('readiness') == 'powershell':
+                    message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
+                elif result.get('readiness') == 'delay_waiting':
+                    message = '服务已延迟-等待中'
+                else:
+                    message = '服务正在运行 · 防护尚未就绪'
+            elif state == 'start_pending':
+                message = 'Windows 防御服务正在启动'
+            elif state == 'stopped':
+                message = ('服务未运行 · 已设置延迟自启' if result.get('startup_mode') == 'delayed'
+                           else 'Windows 防御服务已停止')
+        if message != self._last_service_message:
+            self._last_service_message = message
+            main_log(t(message))
 
     def _read_logs(self):
         for _ in range(100):
@@ -75,6 +109,7 @@ class Desktop:
         self._stopping = True
         clear_event_sink(self._sink)
         self._pump.deactivate()
+        self._service_timer.deactivate()
         self._download_alert.close()
         self._website_alert.close()
         self._website_test_alert.close()
@@ -157,7 +192,8 @@ class Desktop:
                                                  on_popup_preview=popup_preview.show,
                                                  restricted_reason=self._restricted_reason)
                     with settings_card('主动防御设置', icon='security'), settings_card_body():
-                        self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings')
+                        self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
+                                                    behavior=self._defense_alert.behavior if self._defense_alert else None)
                 with ui.column().classes('w-full gap-4') as about:
                     self._about = AboutPanel(on_update=update_badge.set_visibility)
 

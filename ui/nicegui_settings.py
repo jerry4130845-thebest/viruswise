@@ -102,9 +102,9 @@ class SettingsPage:
         for key, select in self._desktop_selects.items():
             select.on_value_change(partial(self._desktop_changed, key))
         with settings_card('扫描设置', icon='tune'), settings_card_body():
-            self._sensitive = ui.switch('高灵敏模式', value=False, on_change=self._sensitive_changed)
+            self._sensitive = ui.switch(t('高灵敏模式'), value=False, on_change=self._sensitive_changed)
             ui.label('仅调整 VirusTotal 的命中判定；不改变 ClamAV 的检测规则。').classes('vw-muted text-sm')
-            self._auto = ui.switch('自动处理', value=False, on_change=self._auto_changed)
+            self._auto = ui.switch(t('自动处理'), value=False, on_change=self._auto_changed)
             ui.label('目前仅支持符合条件的 VirusTotal 手动单文件扫描。ClamAV、文件夹扫描、下载扫描和主动防御复扫不自动隔离；'
                      '不会直接删除文件。').classes('vw-muted text-sm')
             self._multicore = ui.switch(
@@ -119,7 +119,7 @@ class SettingsPage:
                 ui.button(icon='close', on_click=self._consent.close).props('flat round dense aria-label=关闭')
             ui.label('开启自动处理会增大误杀风险，确认开启吗？')
             with ui.row().classes('w-full justify-end gap-2'):
-                ui.button('取消', on_click=self._consent.close).props('flat rounded autofocus')
+                ui.button(t('取消'), on_click=self._consent.close).props('flat rounded autofocus')
                 ui.button('确认开启', on_click=self._confirm_auto).props('rounded unelevated color=negative')
         with ui.dialog() as self._multicore_consent, ui.card().classes('vw-card w-full max-w-md gap-3'):
             with ui.row().classes('w-full items-center justify-between'):
