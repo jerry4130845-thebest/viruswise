@@ -33,8 +33,9 @@ DirExistsWarning=no
 CloseApplications=no
 RestartApplications=no
 AllowCancelDuringInstall=yes
-Uninstallable=IsInstalledMode
-CreateUninstallRegKey=IsInstalledMode
+Uninstallable=RegistersUninstallFiles
+UninstallLogMode=append
+CreateUninstallRegKey=IsFreshInstalledMode
 UninstallFilesDir={app}\_setup
 UninstallDisplayIcon={app}\VirusWise.exe
 SetupMutex=VirusWiseOfflineInstaller80F161EE,Global\VirusWiseOfflineInstaller80F161EE
@@ -118,26 +119,10 @@ english.VWUnknownProgramSubdirectory=Setup will not use an unrecognized program 
 zhcn.VWUnknownProgramSubdirectory=不使用来源不明的程序子目录：%1
 english.VWServiceManagerUnavailable=Could not connect to the Windows Service Control Manager.
 zhcn.VWServiceManagerUnavailable=无法连接 Windows 服务控制管理器。
-english.VWProductServiceRegistered=The VirusWise Active Defense service is registered. Setup will not overwrite the installation even if the service is stopped. Address the service separately before trying again.
-zhcn.VWProductServiceRegistered=已注册 VirusWise 主动防御服务（即使已停止也不会覆盖）。请单独处理服务后重试。
+english.VWProductServiceRegistered=The VirusWise Active Defense service is registered. Setup cannot continue even if the service is stopped. Address the service separately before trying again.
+zhcn.VWProductServiceRegistered=已注册 VirusWise 主动防御服务，即使服务已停止，安装也不能继续。请单独处理服务后重试。
 english.VWProductServiceStatusUnknown=Could not verify that the VirusWise Active Defense service is absent. Windows error: %1
 zhcn.VWProductServiceStatusUnknown=无法确认 VirusWise 主动防御服务不存在。Windows 错误：%1
-english.VWServiceListUnavailable=Could not read the list of Windows service configurations.
-zhcn.VWServiceListUnavailable=无法读取 Windows 服务配置清单。
-english.VWServiceTypeUnknown=Could not verify the Windows service type: %1
-zhcn.VWServiceTypeUnknown=无法核验 Windows 服务类型：%1
-english.VWServiceImageUnknown=Could not verify the Windows service image: %1
-zhcn.VWServiceImageUnknown=无法核验 Windows 服务映像：%1
-english.VWServiceDependencyUnknown=Could not rule out a Windows service dependency on this installation: %1
-zhcn.VWServiceDependencyUnknown=无法排除 Windows 服务对本安装的依赖：%1
-english.VWServiceConfigUnknown=Could not verify the Windows service configuration: %1
-zhcn.VWServiceConfigUnknown=无法核验 Windows 服务配置：%1
-english.VWServiceDllUnknown=Could not verify the Windows service DLL: %1
-zhcn.VWServiceDllUnknown=无法核验 Windows 服务 DLL：%1
-english.VWServiceSubkeysUnknown=Could not verify the Windows service registry subkeys: %1
-zhcn.VWServiceSubkeysUnknown=无法核验 Windows 服务子项：%1
-english.VWServiceParametersUnknown=Could not verify the Windows service parameters: %1
-zhcn.VWServiceParametersUnknown=无法核验 Windows 服务参数：%1
 english.VWUnownedUninstallDirectory=Setup will not use an unrecognized uninstall directory.
 zhcn.VWUnownedUninstallDirectory=不使用来源不明的卸载目录。
 english.VWUninstallDirectoryUnknown=Could not verify the uninstall directory.
@@ -156,8 +141,18 @@ english.VWOverwriteNotConfirmed=Overwrite was not confirmed. Setup did not proce
 zhcn.VWOverwriteNotConfirmed=未确认覆盖。安装未进行。
 english.VWDestinationChanged=The destination directory changed during validation.
 zhcn.VWDestinationChanged=目标目录在检查期间发生变化。
-english.VWInPlaceOverwriteBlocked=Setup could not verify that no service depends indirectly on the existing installation or that its program files can be safely replaced in place. Setup blocked the overwrite and left the existing installation unchanged.
-zhcn.VWInPlaceOverwriteBlocked=尚不能证明现有部署不存在服务的间接依赖，或能安全地就地替换程序。已阻止覆盖，原安装保持不变。
+english.VWInventoryChanged=The existing program inventory differs from the version Setup can replace: %1
+zhcn.VWInventoryChanged=现有程序文件清单与可覆盖的清单不一致：%1
+english.VWIncomingInventoryAddition=This installer adds a path not tracked by the old installation: %1
+zhcn.VWIncomingInventoryAddition=新版新增了旧安装未登记的路径，暂不能覆盖：%1
+english.VWInPlaceOverwriteBlocked=Setup could not verify the overwrite state. Check for an unfinished update or recovery files before trying again.
+zhcn.VWInPlaceOverwriteBlocked=无法确认覆盖安装状态。请检查是否有未完成的更新或待恢复的备份，暂时不要删除这些文件。
+english.VWManualRecoveryRequired=Setup could not complete the rollback. Keep the recovery directory and do not start VirusWise.
+zhcn.VWManualRecoveryRequired=无法完成回滚。请保留恢复目录，暂时不要启动 VirusWise。
+english.VWUpgradeNotCompleted=Upgrade not completed
+zhcn.VWUpgradeNotCompleted=覆盖安装未完成
+english.VWUpgradeNotCompletedDetail=Close Setup to finish recovery. If Setup reports a recovery error, keep the backup and do not start VirusWise.
+zhcn.VWUpgradeNotCompletedDetail=请关闭安装器以完成恢复。如出现恢复错误，请保留备份，暂时不要启动 VirusWise。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:VWCreateDesktopShortcut}"; Flags: unchecked; Check: IsInstalledMode
@@ -167,15 +162,15 @@ Name: "desktopicon"; Description: "{cm:VWCreateDesktopShortcut}"; Flags: uncheck
 
 [Registry]
 #include GeneratedDir + "\payload-registry.iss"
-Root: HKA; Subkey: "{#ManifestKey}"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsInstalledMode
+Root: HKA; Subkey: "{#ManifestKey}"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsFreshInstalledMode
 
 [Icons]
-Name: "{autoprograms}\VirusWise"; Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Check: IsInstalledMode
-Name: "{autodesktop}\VirusWise"; Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: IsInstalledMode
-Name: "{autoprograms}\{cm:VWStandardShortcut}"; Filename: "{app}\VirusWiseLauncher.exe"; Parameters: "--desktop-standard"; WorkingDir: "{app}"; Check: IsMachineMode
+Name: "{autoprograms}\VirusWise"; Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Check: IsFreshInstalledMode
+Name: "{autodesktop}\VirusWise"; Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: IsFreshInstalledMode
+Name: "{autoprograms}\{cm:VWStandardShortcut}"; Filename: "{app}\VirusWiseLauncher.exe"; Parameters: "--desktop-standard"; WorkingDir: "{app}"; Check: IsFreshMachineMode
 
 [Run]
-Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Description: "{cm:VWOpenVirusWise}"; Flags: postinstall nowait runasoriginaluser skipifsilent unchecked; Check: IsInstalledMode
+Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Description: "{cm:VWOpenVirusWise}"; Flags: postinstall nowait runasoriginaluser skipifsilent unchecked; Check: MayLaunchInstalledApp
 
 [Code]
 #include SafetyInclude

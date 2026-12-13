@@ -149,6 +149,7 @@ def generate(generated, onedir, expected_identity):
     payload += [(license_file, ("LICENSE",)), (lock, (lock.name,))]
 
     files, registry = [], []
+    manual = ["procedure VerifyIncomingPayload(Base: String);", "begin"]
     checks = ["procedure ValidatePayload;", "begin"]
     dirs, seen = set(), set()
     for source, parts in payload:
@@ -164,18 +165,20 @@ def generate(generated, onedir, expected_identity):
         flags = "ignoreversion onlyifdoesntexist" if parts == (lock.name,) else "ignoreversion"
         files.append(
             f'Source: "{safe_source(source)}"; DestDir: "{dest}"; '
-            f'DestName: "{parts[-1]}"; Flags: {flags}; BeforeInstall: ValidateFile(\'{item}\')'
+            f'DestName: "{parts[-1]}"; Flags: {flags}; BeforeInstall: BeforePayloadFile(\'{item}\', \'{sha256(source)}\')'
         )
+        if parts != (lock.name,):
+            manual.append(f"  VerifyAndPublishPayload(Base, '{item}', '{sha256(source)}');")
         registry.append(
             f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '
             f'ValueName: "{item}"; ValueData: "{sha256(source)}"; '
-            'Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsInstalledMode'
+            'Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsFreshInstalledMode'
         )
     for directory in sorted(dirs):
         checks.append(f"  ValidateFolder('{directory}');")
         registry.append(
             f'Root: HKA; Subkey: "{MANIFEST}\\Dirs"; ValueType: string; '
-            f'ValueName: "{directory}"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsInstalledMode'
+            f'ValueName: "{directory}"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsFreshInstalledMode'
         )
     checks.extend(f"  ValidateFile('{chr(92).join(parts)}');" for _, parts in payload)
     marker_name = "viruswise-installed.marker"
@@ -189,18 +192,29 @@ def generate(generated, onedir, expected_identity):
         files.append(
             f'Source: "{safe_source(marker)}"; DestDir: "{{app}}"; '
             f'DestName: "{marker_name}"; Flags: ignoreversion; '
-            f"Check: Is{mode}Mode; BeforeInstall: ValidateFile('{marker_name}')"
+            f"Check: Is{mode}Mode; BeforeInstall: BeforePayloadFile('{marker_name}', '{sha256(marker)}')"
         )
         if mode != "Portable":
+            manual.append(f"  if Is{mode}Mode then VerifyAndPublishPayload(Base, '{marker_name}', '{sha256(marker)}');")
             registry.append(
                 f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '
                 f'ValueName: "{marker_name}"; ValueData: "{sha256(marker)}"; '
-                f'Flags: uninsdeletevalue uninsdeletekeyifempty; Check: Is{mode}Mode'
+                f'Flags: uninsdeletevalue uninsdeletekeyifempty; Check: IsFresh{mode}Mode'
             )
     checks.extend([f"  ValidateFile('{marker_name}');", "end;"])
+    # Last file entry: verify while Inno can still fail the install, not in ssPostInstall.
+    finalizer = generated / "viruswise-manual-finalize.bin"
+    finalizer.write_bytes(b"VirusWise upgrade finalizer\n")
+    files.append(f'Source: "{safe_source(finalizer)}"; DestDir: "{{tmp}}"; '
+                 'Flags: deleteafterinstall; Check: IsManualOverwrite; AfterInstall: VerifyManualOverwrite')
     put(generated / "payload-files.iss", files)
     put(generated / "payload-registry.iss", registry)
     put(generated / "payload-checks.iss", checks)
+    put(generated / "payload-verify.iss", [*manual, "end;"])
+    inventory = ["procedure FillIncomingInventory(Files, Dirs: TStringList);", "begin"]
+    inventory.extend(f"  Files.Add('{path}');" for path in sorted(seen | {marker_name.lower()}))
+    inventory.extend(f"  Dirs.Add('{path.lower()}');" for path in sorted(dirs))
+    put(generated / "payload-inventory.iss", [*inventory, "end;"])
     license_text = license_file.read_text(encoding="utf-8")
     for language in ("en", "zh-CN"):
         notes = (HERE / f"notes.{language}.txt").read_text(encoding="utf-8-sig")
@@ -250,7 +264,7 @@ def main():
             suffix = "_preview" if channel == "preview" else ""
             output_name = f"viruswise_installer_v{version}{suffix}"
             # Give Inno an explicit encoding for Chinese text in both includes.
-            for source_name in ("VirusWise.iss", "safety.iss"):
+            for source_name in ("VirusWise.iss", "safety.iss", "manual_acl.iss", "manual_rollback.iss", "manual_manifest.iss"):
                 text = (HERE / source_name).read_text(encoding="utf-8-sig")
                 put(generated / source_name, [text.rstrip("\n")])
             wrapper = generated / "compile.iss"

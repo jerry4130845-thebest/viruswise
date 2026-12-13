@@ -107,13 +107,9 @@ class WhitelistGuard:
 # 说明：下面名为 baseline from service args 的函数负责实现本模块中的一项具体功能。
 def _baseline_from_service_args(args):
     """Use only caller's SCM handoff, never LocalSystem profile defaults."""
-    from core.defense_control import BASELINE_ARGUMENT, MAX_HANDOFF_BYTES
+    from core.defense_control import _service_payload
     from utils.whitelist import snapshot_identity
-    if len(args) != 3 or args[1] != BASELINE_ARGUMENT:
-        raise ValueError('Explicit whitelist snapshot handoff is required; start through defense_control')
-    if len(args[2].encode('utf-8')) > MAX_HANDOFF_BYTES:
-        raise ValueError('Whitelist handoff exceeds size limit')
-    payload = json.loads(args[2])
+    payload = json.loads(_service_payload(args))
     if not isinstance(payload, dict) or payload.get('version') != 1:
         raise ValueError('Unsupported whitelist handoff')
     stamp = payload.get('recorded_at')

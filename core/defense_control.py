@@ -21,6 +21,36 @@ import time
 SERVICE_NAME = 'VirusWiseActiveDefense'
 BASELINE_ARGUMENT = '--viruswise-baseline-v1'
 MAX_HANDOFF_BYTES = 65536
+# MS-SCMR limits each RStartServiceW argument to 1024 characters.
+_SCM_CHUNK = 960
+_CHUNKED_BASELINE = '--viruswise-baseline-chunks-v1'
+
+
+def _service_arguments(payload):
+    if not payload.isascii() or not 0 < len(payload) <= MAX_HANDOFF_BYTES or '\x00' in payload:
+        raise ValueError('Invalid service handoff')
+    if len(payload) <= _SCM_CHUNK:
+        return [BASELINE_ARGUMENT, payload]
+    return [_CHUNKED_BASELINE, str(len(payload)),
+            *(payload[i:i + _SCM_CHUNK] for i in range(0, len(payload), _SCM_CHUNK))]
+
+
+def _service_payload(args):
+    if len(args) == 3 and args[1] == BASELINE_ARGUMENT:
+        if len(args[2].encode('utf-8')) > MAX_HANDOFF_BYTES:
+            raise ValueError('Whitelist handoff exceeds size limit')
+        return args[2]
+    if len(args) < 5 or args[1] != _CHUNKED_BASELINE or not re.fullmatch(r'[1-9][0-9]{0,4}', args[2]):
+        raise ValueError('Invalid service handoff header')
+    size = int(args[2])
+    if size > MAX_HANDOFF_BYTES or len(args) - 3 != (size + _SCM_CHUNK - 1) // _SCM_CHUNK:
+        raise ValueError('Invalid service handoff size')
+    for i, part in enumerate(args[3:]):
+        if len(part) != min(_SCM_CHUNK, size - i * _SCM_CHUNK) or not part.isascii() or '\x00' in part:
+            raise ValueError('Invalid service handoff chunk')
+    return ''.join(args[3:])
+
+
 _STATE_NAMES = {1: 'stopped', 2: 'start_pending', 3: 'stop_pending',
                 4: 'running', 5: 'continue_pending', 6: 'pause_pending', 7: 'paused'}
 
@@ -141,7 +171,7 @@ class _Service:
 
     # 说明：下面名为 start 的函数负责实现本模块中的一项具体功能。
     def start(self, payload):
-        self.api.StartService(self.handle, [BASELINE_ARGUMENT, payload])
+        self.api.StartService(self.handle, _service_arguments(payload))
 
     # 说明：下面名为 stop 的函数负责实现本模块中的一项具体功能。
     def stop(self):
@@ -861,6 +891,10 @@ def start_for_ui(timeout=120, cancel_event=None, on_event=None, allow_system_eff
     except (Exception, KeyboardInterrupt) as exc:
         result = _failure(exc)
         result['start_requested'] = requested
+        if result['code'] == 'service_error':
+            number = _winerror(exc)
+            if type(number) is int:
+                result['winerror'] = number
         if requested:
             result['next_action'] = 'Query status; service may still start. Stop only through an explicit stop request'
         return result

@@ -84,6 +84,12 @@ def _service_action_message(action, result):
     if not isinstance(result, dict):
         return '无法确认服务操作结果；请刷新后检查。'
     code = result.get('code')
+    if action == 'start' and code == 'service_error':
+        number = result.get('winerror')
+        detail = f'（Windows 错误 {number}）' if type(number) is int else ''
+        if result.get('start_requested'):
+            return f'无法确认服务是否已启动{detail}，请刷新服务状态后再试。'
+        return f'启动前检查失败{detail}，尚未发送启动请求。'
     if action not in _SERVICE_PROVISION_ACTIONS:
         return {'deployment_mismatch': '服务指向其他部署，本窗口不能操作。',
                 'access_denied': 'Windows 未授予当前账户此服务操作权限；未尝试自动提权。',

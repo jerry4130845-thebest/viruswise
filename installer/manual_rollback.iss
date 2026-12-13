@@ -1,0 +1,342 @@
+{ task-35: include in [Code] after the safety helpers. This journal is only
+  for normal in-process failure/cancellation, not crash/power-loss recovery.
+
+  Caller contract: use only for a verified existing installation. Hold the
+  exclusive update lock from Prepare through Commit/Restore, quiesce the app,
+  and verify ownership, allowed directories, and old file digests (including
+  the expected absence of new paths) immediately before each TrackOverwrite.
+  Supply only canonical absolute paths to managed, writable payload files.
+  Never track the lock, user data, or paths with deferred/reboot writes.
+
+  ACL precondition: Base, its ancestors, and each destination's ancestors
+  must stay protected against untrusted writes, ownership/DACL changes, or
+  redirection. New workspaces/files must inherit safe, deployment-compatible
+  ACLs from Base: restored file contents are moved from this workspace and
+  per-file security descriptors/metadata are not restored by this journal.
+  CheckedPath and the update lock alone do NOT prove this precondition.
+
+  Snapshot payloads before writes, then authorize each payload in BeforeInstall
+  after rechecking its original state. Preserve unopened payload entries on
+  rollback. On failure/cancel call RestoreManualRollback only AFTER the
+  engine finishes its own rollback, before releasing the lock. A False result
+  needs a visible recovery error, not a claim of successful rollback. Commit
+  only at the point of no return for the tracked files. This file provides no
+  hooks and does not roll back directories, services, registry or other files. }
+
+const
+  MRWorkLeaf = '.viruswise-manual-rollback';
+  MRReadOnly = $00000001;
+  MRMoveReplaceExisting = $00000001;
+
+type
+  TMRState = (mrIdle, mrRecording, mrRollingBack, mrCommitted);
+  TMREntry = record
+    Target, Backup, Digest, IncomingDigest: String;
+    Armed, RestoreAllowed: Boolean;
+  end;
+
+var
+  MRState: TMRState;
+  MRBase, MRWork: String;
+  MREntries: array of TMREntry;
+
+function MRCopyNew(Source, Dest: String; FailIfExists: BOOL): BOOL;
+  external 'CopyFileW@kernel32.dll stdcall';
+function MRMove(Source, Dest: String; Flags: Cardinal): BOOL;
+  external 'MoveFileExW@kernel32.dll stdcall';
+function MRCompareOrdinal(Left: String; LeftLength: Integer; Right: String;
+  RightLength: Integer; IgnoreCase: BOOL): Integer;
+  external 'CompareStringOrdinal@kernel32.dll stdcall';
+
+function MRSamePath(Left, Right: String): Boolean;
+begin
+  Result := MRCompareOrdinal(Left, Length(Left), Right, Length(Right), True) = 2;
+end;
+
+procedure MRRaiseWinError(Action, Path: String; Error: Cardinal);
+begin
+  RaiseException('Manual rollback: ' + Action + ': ' + Path +
+    ' (Windows error ' + IntToStr(Error) + ')');
+end;
+
+{ Reject DOS/Win32 aliases (including NTFS streams and short names). The
+  caller still supplies the exact paths from its verified payload allowlist. }
+procedure MRCheckPathSyntax(Path: String);
+var
+  I, Start, Dot, J: Integer;
+  Part, Stem: String;
+begin
+  if (Length(Path) < 4) or (Pos(Uppercase(Copy(Path, 1, 1)), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') = 0) or
+     (Copy(Path, 2, 2) <> ':\') then
+    RaiseException('Manual rollback: not a drive-qualified path: ' + Path);
+  Start := 4;
+  for I := 4 to Length(Path) + 1 do begin
+    if (I = Length(Path) + 1) or (Copy(Path, I, 1) = '\') then begin
+      Part := Copy(Path, Start, I - Start);
+      if (Part = '') or (Trim(Part) <> Part) or
+         (Copy(Part, Length(Part), 1) = '.') then
+        RaiseException('Manual rollback: noncanonical path: ' + Path);
+      for J := 1 to Length(Part) do
+        if (Ord(Part[J]) < 32) or (Pos(Part[J], '/:*?"<>|~') > 0) then
+          RaiseException('Manual rollback: invalid path character: ' + Path);
+      Dot := Pos('.', Part);
+      Stem := Uppercase(Part);
+      if Dot > 0 then Stem := Uppercase(Trim(Copy(Part, 1, Dot - 1)));
+      if (Stem = 'CON') or (Stem = 'PRN') or (Stem = 'AUX') or (Stem = 'NUL') or
+         (Stem = 'CONIN$') or (Stem = 'CONOUT$') or
+         ((Length(Stem) = 4) and ((Copy(Stem, 1, 3) = 'COM') or
+           (Copy(Stem, 1, 3) = 'LPT'))) then
+        RaiseException('Manual rollback: reserved device name: ' + Path);
+      Start := I + 1;
+    end;
+  end;
+end;
+
+procedure MRCheckTarget(Path: String);
+var
+  Rel, First: String;
+  Sep: Integer;
+begin
+  MRCheckPathSyntax(Path);
+  if not MRSamePath(Copy(Path, 1, Length(MRBase) + 1), MRBase + '\') then
+    RaiseException('Manual rollback: target outside installation: ' + Path);
+  Rel := Copy(Path, Length(MRBase) + 2, Length(Path));
+  Sep := Pos('\', Rel);
+  if Sep = 0 then First := Rel
+  else First := Copy(Rel, 1, Sep - 1);
+  if MRSamePath(First, MRWorkLeaf) or MRSamePath(First, '.viruswise-update.lock') then
+    RaiseException('Manual rollback: reserved target: ' + Path);
+end;
+
+procedure MRRequireProtected(Path: String);
+begin
+  if IsMachineMode then
+    if not VerifyMachineUpgradePath(Path, True) then
+      RaiseException('Manual rollback: cannot verify protected path: ' + Path);
+end;
+
+procedure PrepareManualRollback(Base: String);
+var
+  Work: String;
+begin
+  if MRState <> mrIdle then
+    RaiseException('Manual rollback: previous journal not closed');
+  MRCheckPathSyntax(Base);
+  if not CheckedPath(Base, True) then
+    RaiseException('Manual rollback: installation directory missing: ' + Base);
+  MRRequireProtected(Base);
+  Work := Base + '\' + MRWorkLeaf;
+  { CreateDir must create a new directory. Never adopt or purge a stale one. }
+  if not CreateDir(Work) then
+    RaiseException('Manual rollback: could not create a fresh workspace: ' + Work);
+  MRBase := Base;
+  MRWork := Work;
+  MRState := mrRecording;
+  if not CheckedPath(MRWork, True) then
+    RaiseException('Manual rollback: workspace missing: ' + MRWork);
+  MRRequireProtected(MRWork);
+end;
+
+procedure MRTrackOverwrite(Path, OldDigest: String; CheckSnapshot: Boolean);
+var
+  I, N: Integer;
+  A: Cardinal;
+  Backup, Digest: String;
+begin
+  if MRState <> mrRecording then
+    RaiseException('Manual rollback: no open journal');
+  MRCheckTarget(Path);
+  for I := 0 to GetArrayLength(MREntries) - 1 do
+    if MRSamePath(MREntries[I].Target, Path) then begin
+      if not MREntries[I].Armed then
+        RaiseException('Manual rollback: earlier backup did not complete: ' + Path);
+      Exit; { do not replace the original snapshot on a repeated callback }
+    end;
+  if not CheckedPath(MRWork, True) then
+    RaiseException('Manual rollback: workspace missing: ' + MRWork);
+  MRRequireProtected(MRWork);
+  MRRequireProtected(ExtractFileDir(Path));
+  N := GetArrayLength(MREntries);
+  if CheckedPath(Path, False) then begin
+    MRRequireProtected(Path);
+    RequirePlainUnlockedFile(Path);
+    A := WinAttributes(Path);
+    if (A = AttrInvalid) or ((A and (MRReadOnly or AttrDirectory or AttrReparse)) <> 0) then
+      RaiseException('Manual rollback: expected a writable payload file: ' + Path);
+    Digest := GetSHA256OfFile(Path);
+    if Length(Digest) <> 64 then
+      RaiseException('Manual rollback: cannot hash old file: ' + Path);
+    if CheckSnapshot and (CompareText(Digest, OldDigest) <> 0) then
+      RaiseException('Manual rollback: file no longer matches the snapshot: ' + Path);
+    Backup := MRWork + '\' + IntToStr(N) + '.bak';
+    if CheckedPath(Backup, False) then
+      RaiseException('Manual rollback: unexpected backup path: ' + Backup);
+  end else begin
+    if CheckSnapshot and (OldDigest <> '') then
+      RaiseException('Manual rollback: old snapshot file disappeared: ' + Path);
+    Backup := '';
+    Digest := '';
+  end;
+
+  SetArrayLength(MREntries, N + 1);
+  MREntries[N].Target := Path;
+  MREntries[N].Backup := Backup;
+  MREntries[N].Digest := Digest;
+  MREntries[N].Armed := False;
+  if Backup <> '' then begin
+    { No overwrite, even inside the already-checked workspace. Keep an
+      unarmed entry if copying fails, so cleanup can remove any partial copy. }
+    if not MRCopyNew(Path, Backup, True) then
+      MRRaiseWinError('cannot copy old file', Path, DLLGetLastError);
+    if not CheckedPath(Backup, False) then
+      RaiseException('Manual rollback: backup missing: ' + Backup);
+    MRRequireProtected(Backup);
+    RequirePlainUnlockedFile(Backup);
+    if CompareText(GetSHA256OfFile(Backup), Digest) <> 0 then
+      RaiseException('Manual rollback: backup digest mismatch: ' + Backup);
+  end;
+  MREntries[N].Armed := True;
+  { Native uninstall metadata has no per-file Setup callback. Payload does. }
+  MREntries[N].RestoreAllowed := not CheckSnapshot;
+end;
+
+procedure TrackOverwrite(Path: String);
+begin
+  MRTrackOverwrite(Path, '', False);
+end;
+
+procedure MRAuthorizePayloadWrite(Path, ExpectedDigest: String; IsAddition: Boolean);
+var I, J: Integer;
+begin
+  MRCheckTarget(Path);
+  if (MRState <> mrRecording) or (Length(ExpectedDigest) <> 64) then
+    RaiseException('Manual rollback: invalid new file declaration: ' + Path);
+  for J := 1 to Length(ExpectedDigest) do
+    if Pos(ExpectedDigest[J], '0123456789abcdefABCDEF') = 0 then
+      RaiseException('Manual rollback: invalid expected digest: ' + Path);
+  for I := 0 to GetArrayLength(MREntries) - 1 do
+    if MRSamePath(MREntries[I].Target, Path) then begin
+      if not MREntries[I].Armed or (IsAddition <> (MREntries[I].Backup = '')) then
+        RaiseException('Manual rollback: original state was not verified: ' + Path);
+      if CheckedPath(Path, False) = IsAddition then
+        RaiseException('Manual rollback: payload existence changed: ' + Path);
+      if (MREntries[I].IncomingDigest <> '') and
+         (CompareText(MREntries[I].IncomingDigest, ExpectedDigest) <> 0) then
+        RaiseException('Manual rollback: conflicting expected digest: ' + Path);
+      MREntries[I].IncomingDigest := ExpectedDigest;
+      MREntries[I].RestoreAllowed := True;
+      Exit;
+    end;
+  RaiseException('Manual rollback: missing new file journal entry: ' + Path);
+end;
+
+procedure MRRestoreEntry(I: Integer);
+var
+  Path, Backup: String;
+  Exists: Boolean;
+  Flags: Cardinal;
+begin
+  Path := MREntries[I].Target;
+  Backup := MREntries[I].Backup;
+  MRCheckTarget(Path);
+  MRRequireProtected(MRWork);
+  MRRequireProtected(ExtractFileDir(Path));
+  Exists := CheckedPath(Path, False);
+  if Exists then begin
+    MRRequireProtected(Path);
+    RequirePlainUnlockedFile(Path);
+  end;
+  if Backup = '' then begin
+    if Exists then begin
+      if (MREntries[I].IncomingDigest = '') or
+         (CompareText(GetSHA256OfFile(Path), MREntries[I].IncomingDigest) <> 0) then
+        RaiseException('Manual rollback: new file does not match the incoming payload: ' + Path);
+      if not DeleteFile(Path) then
+        RaiseException('Manual rollback: cannot delete new file: ' + Path);
+    end;
+    Exit;
+  end;
+
+  { If Setup never reached this file, keep its original object and metadata. }
+  if Exists then
+    if CompareText(GetSHA256OfFile(Path), MREntries[I].Digest) = 0 then Exit;
+
+  if not CheckedPath(Backup, False) then
+    RaiseException('Manual rollback: backup missing: ' + Backup);
+  MRRequireProtected(Backup);
+  RequirePlainUnlockedFile(Backup);
+  if CompareText(GetSHA256OfFile(Backup), MREntries[I].Digest) <> 0 then
+    RaiseException('Manual rollback: backup digest mismatch: ' + Backup);
+  if not CheckedPath(ExtractFileDir(Path), True) then
+    RaiseException('Manual rollback: old file directory missing: ' + Path);
+  Flags := 0;
+  if Exists then Flags := MRMoveReplaceExisting;
+  { Same-volume rename only: no copy fallback, delayed rename or reboot. }
+  if not MRMove(Backup, Path, Flags) then
+    MRRaiseWinError('cannot restore ' + Path + ' from', Backup, DLLGetLastError);
+end;
+
+function MRCleanWorkspace: Boolean;
+var
+  I: Integer;
+  Backup: String;
+begin
+  Result := False;
+  try
+    if not CheckedPath(MRWork, True) then
+      RaiseException('Manual rollback: workspace missing: ' + MRWork);
+    for I := 0 to GetArrayLength(MREntries) - 1 do begin
+      Backup := MREntries[I].Backup;
+      if Backup <> '' then
+        if CheckedPath(Backup, False) then begin
+          RequirePlainUnlockedFile(Backup);
+          if not DeleteFile(Backup) then
+            RaiseException('Manual rollback: cannot delete backup: ' + Backup);
+        end;
+    end;
+    { Remove only the empty directory we created. Never delete recursively. }
+    if not RemoveDir(MRWork) then
+      RaiseException('Manual rollback: cannot remove workspace: ' + MRWork);
+    MRBase := '';
+    MRWork := '';
+    SetArrayLength(MREntries, 0);
+    MRState := mrIdle;
+    Result := True;
+  except
+    Log(GetExceptionMessage);
+  end;
+end;
+
+function RestoreManualRollback: Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  if (MRState = mrIdle) or (MRState = mrCommitted) then Exit;
+  MRState := mrRollingBack;
+  for I := GetArrayLength(MREntries) - 1 downto 0 do
+    if MREntries[I].Armed and MREntries[I].RestoreAllowed then begin
+      try
+        MRRestoreEntry(I);
+        MREntries[I].Armed := False;
+      except
+        Result := False;
+        Log('Manual rollback failed for ' + MREntries[I].Target +
+          ' (backup: ' + MREntries[I].Backup + '): ' + GetExceptionMessage);
+      end;
+    end;
+  if Result then Result := MRCleanWorkspace
+  else Log('Manual rollback incomplete; leaving workspace for inspection: ' + MRWork);
+end;
+
+procedure CommitManualRollback;
+begin
+  if MRState = mrIdle then Exit;
+  if MRState = mrRollingBack then
+    RaiseException('Manual rollback: cannot commit after a restore attempt');
+  { Commit is irreversible before cleanup. Cleanup errors cannot turn a
+    successful install into a rollback with only part of its journal left. }
+  MRState := mrCommitted;
+  if not MRCleanWorkspace then
+    Log('Manual rollback committed; could not clean workspace: ' + MRWork);
+end;

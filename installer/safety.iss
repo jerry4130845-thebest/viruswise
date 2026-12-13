@@ -1,13 +1,17 @@
 const
   Manifest = '{#ManifestKey}';
-  Services = 'SYSTEM\CurrentControlSet\Services';
   ProductService = 'VirusWiseActiveDefense';
+  ManualPendingPayload = '{"kind":"manual-overwrite"}';
   AttrDirectory = $10;
   AttrReparse = $400;
   AttrInvalid = $FFFFFFFF;
 
 var
   UpgradeApproved: Boolean;
+  UpgradeLock: THandle;
+  UpgradePendingPath: String;
+  UpgradeCommitted, UpgradeVerified: Boolean;
+  UpgradeAdditions: TStringList;
   PortableMode: Boolean;
   PortableDirectory: String;
   UserModePage: TInputOptionWizardPage;
@@ -59,6 +63,29 @@ begin
   Result := not PortableMode;
 end;
 
+function IsFreshInstalledMode: Boolean;
+begin
+  Result := IsInstalledMode and not UpgradeApproved;
+end;
+
+function IsManualOverwrite: Boolean;
+begin
+  Result := UpgradeApproved and IsInstalledMode;
+end;
+
+function RegistersUninstallFiles: Boolean;
+begin
+  Result := IsFreshInstalledMode;
+  if IsManualOverwrite and (UpgradeAdditions <> nil) then
+    Result := UpgradeAdditions.Count > 0;
+end;
+
+function MayLaunchInstalledApp: Boolean;
+begin
+  Result := IsInstalledMode and
+    (not UpgradeApproved or (UpgradeCommitted and (UpgradePendingPath = '') and (UpgradeLock = 0)));
+end;
+
 function IsMachineMode: Boolean;
 begin
   Result := IsAdminInstallMode;
@@ -67,6 +94,16 @@ end;
 function IsUserMode: Boolean;
 begin
   Result := IsInstalledMode and not IsMachineMode;
+end;
+
+function IsFreshUserMode: Boolean;
+begin
+  Result := IsUserMode and not UpgradeApproved;
+end;
+
+function IsFreshMachineMode: Boolean;
+begin
+  Result := IsMachineMode and not UpgradeApproved;
 end;
 
 function IsPortableMode: Boolean;
@@ -150,6 +187,10 @@ begin
       WizardForm.SelectDirBrowseLabel.Caption := CustomMessage('VWPortableDirectoryHint')
     else
       WizardForm.SelectDirBrowseLabel.Caption := CustomMessage('VWFixedDirectoryHint');
+  end;
+  if (PageID = wpFinished) and UpgradeApproved and not MayLaunchInstalledApp then begin
+    WizardForm.FinishedHeadingLabel.Caption := CustomMessage('VWUpgradeNotCompleted');
+    WizardForm.FinishedLabel.Caption := CustomMessage('VWUpgradeNotCompletedDetail');
   end;
   if PortableMode and (PageID = wpFinished) then begin
     WizardForm.FinishedHeadingLabel.Caption := CustomMessage('VWPortableFinishedHeading');
@@ -248,13 +289,13 @@ begin
   end;
 end;
 
-procedure RequirePlainUnlockedFile(Path: String);
+procedure RequirePlainFileAccess(Path: String; Access: Cardinal);
 var
   H: THandle;
   Info: TFileInformation;
 begin
-  { No sharing; examine the object itself without traversing a leaf link. }
-  H := WinOpenFile(Path, $80, 0, 0, 3, $00200000, 0);
+  { OPEN_EXISTING, no sharing and no traversal of a leaf reparse point. }
+  H := WinOpenFile(Path, Access, 0, 0, 3, $00200000, 0);
   if H = THandle(-1) then
     RaiseException(FmtMessage(CustomMessage('VWFileInUse'), [Path]));
   try
@@ -264,6 +305,55 @@ begin
       RaiseException(FmtMessage(CustomMessage('VWLinkOrTypeConflict'), [Path]));
   finally
     WinCloseFile(H);
+  end;
+end;
+
+procedure RequirePlainUnlockedFile(Path: String);
+begin
+  RequirePlainFileAccess(Path, $80); { FILE_READ_ATTRIBUTES }
+end;
+
+procedure RequireWritableManagedFile(Path: String);
+begin
+  { FILE_WRITE_DATA also probes image sections that survive closed reader handles.
+    The handle is only a probe; no bytes are written and it does not reserve the file. }
+  RequirePlainFileAccess(Path, $82); { FILE_READ_ATTRIBUTES | FILE_WRITE_DATA }
+end;
+
+#include GeneratedDir + "\manual_acl.iss"
+#include GeneratedDir + "\manual_rollback.iss"
+#include GeneratedDir + "\manual_manifest.iss"
+
+procedure ReleaseUpgradeLock;
+begin
+  if UpgradeLock <> 0 then begin
+    WinCloseFile(UpgradeLock);
+    UpgradeLock := 0;
+  end;
+end;
+
+procedure AcquireUpgradeLock(Base: String);
+var
+  Path: String;
+  H: THandle;
+  Info: TFileInformation;
+begin
+  if UpgradeLock <> 0 then Exit;
+  Path := Base + '\.viruswise-update.lock';
+  if not CheckedPath(Path, False) then
+    RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Path]));
+  H := WinOpenFile(Path, $40000000, 0, 0, 3, $00200000, 0);
+  if H = THandle(-1) then
+    RaiseException(FmtMessage(CustomMessage('VWFileInUse'), [Path]));
+  try
+    if not WinFileInformation(H, Info) then
+      RaiseException(FmtMessage(CustomMessage('VWFileInfoUnavailable'), [Path]));
+    if (Info.Links <> 1) or ((Info.Attributes and (AttrReparse or AttrDirectory)) <> 0) then
+      RaiseException(FmtMessage(CustomMessage('VWLinkOrTypeConflict'), [Path]));
+    UpgradeLock := H;
+  except
+    WinCloseFile(H);
+    RaiseException(GetExceptionMessage);
   end;
 end;
 
@@ -278,12 +368,48 @@ begin
   if not CheckedPath(Path, False) then Exit;
   if not UpgradeApproved then
     RaiseException(FmtMessage(CustomMessage('VWUnknownExistingFile'), [Path]));
-  RequirePlainUnlockedFile(Path);
-  if not RegQueryStringValue(HKA, Manifest + '\Files', RelativeName, Expected) then
+  if (UpgradeLock <> 0) and (RelativeName = '.viruswise-update.lock') then Exit;
+  RequireWritableManagedFile(Path);
+  if MRManifestPrepared then Expected := MRManifestRequireCurrent(RelativeName)
+  else if not RegQueryStringValue(HKA, Manifest + '\Files', RelativeName, Expected) then
     RaiseException(FmtMessage(CustomMessage('VWUnownedFile'), [Path]));
   if CompareText(GetSHA256OfFile(Path), Expected) <> 0 then
     RaiseException(FmtMessage(CustomMessage('VWModifiedFile'), [Path]));
 end;
+
+procedure BeforePayloadFile(RelativeName, ExpectedDigest: String);
+var Path: String;
+begin
+  ValidateFile(RelativeName);
+  if UpgradeApproved and (CompareText(RelativeName, '.viruswise-update.lock') <> 0) then begin
+    if (UpgradeLock = 0) or (UpgradePendingPath = '') or (MRState <> mrRecording) then
+      RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+    Path := FixedDirectory('') + '\' + RelativeName;
+    if UpgradeAdditions = nil then
+      RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+    if CheckedPath(Path, False) = (UpgradeAdditions.IndexOf(Lowercase(RelativeName)) >= 0) then
+      RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
+    if UpgradeAdditions.IndexOf(Lowercase(RelativeName)) >= 0 then
+      if MRManifestRequireCurrent(RelativeName) <> '' then
+        RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
+    MRAuthorizePayloadWrite(Path, ExpectedDigest, UpgradeAdditions.IndexOf(Lowercase(RelativeName)) >= 0);
+  end;
+end;
+
+procedure VerifyAndPublishPayload(Base, RelativeName, Expected: String);
+var Path: String;
+begin
+  Path := Base + '\' + RelativeName;
+  if not CheckedPath(Path, False) then
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
+  MRRequireProtected(Path);
+  if CompareText(GetSHA256OfFile(Path), Expected) <> 0 then
+    RaiseException(FmtMessage(CustomMessage('VWModifiedFile'), [Path]));
+  if not MRManifestSet(RelativeName, Expected) then
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
+end;
+
+#include GeneratedDir + "\payload-verify.iss"
 
 procedure ValidateFolder(RelativeName: String);
 begin
@@ -293,6 +419,109 @@ begin
 end;
 
 #include GeneratedDir + "\payload-checks.iss"
+#include GeneratedDir + "\payload-inventory.iss"
+
+procedure CompareRecordedInventory(Key: String; Expected: TStringList; Base: String;
+  Directory: Boolean; Additions: TStringList);
+var
+  Names: TArrayOfString;
+  I: Integer;
+  Path: String;
+  Remaining: TStringList;
+begin
+  if not RegGetValueNames(HKA, Key, Names) then
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Key]));
+  Remaining := TStringList.Create;
+  try
+    Remaining.Sorted := True;
+    for I := 0 to Expected.Count - 1 do Remaining.Add(Expected[I]);
+    for I := 0 to GetArrayLength(Names) - 1 do begin
+      Path := Lowercase(Names[I]);
+      if Remaining.IndexOf(Path) < 0 then
+        RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Names[I]]));
+      Remaining.Delete(Remaining.IndexOf(Path));
+      if not CheckedPath(Base + '\' + Names[I], Directory) then
+        RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Names[I]]));
+    end;
+    for I := 0 to Remaining.Count - 1 do begin
+      Path := Base + '\' + Remaining[I];
+      { Only new files in already tracked runtime directories; no new directories. }
+      if Directory or (Additions = nil) or (Pos('_internal\', Remaining[I]) <> 1) then
+        RaiseException(FmtMessage(CustomMessage('VWIncomingInventoryAddition'), [Remaining[I]]));
+      if not CheckedPath(ExtractFileDir(Path), True) or CheckedPath(Path, False) then
+        RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Remaining[I]]));
+      MRRequireProtected(ExtractFileDir(Path));
+      Additions.Add(Remaining[I]);
+    end;
+  finally
+    Remaining.Free;
+  end;
+end;
+
+procedure CheckManagedTree(Base, Relative: String; Files, Dirs, Observed: TStringList);
+var
+  Item: TWinFindData;
+  H: THandle;
+  Leaf, Name: String;
+  I: Integer;
+begin
+  if not CheckedPath(Base + '\' + Relative, True) then
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Relative]));
+  H := WinFindFirst(Base + '\' + Relative + '\*', Item);
+  if H = THandle(-1) then
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Relative]));
+  try
+    repeat
+      Leaf := '';
+      for I := 0 to 259 do begin
+        if Item.Name[I] = 0 then Break;
+        Leaf := Leaf + Chr(Item.Name[I]);
+      end;
+      if (Leaf <> '.') and (Leaf <> '..') then begin
+        Name := Relative + '\' + Leaf;
+        if Observed.IndexOf(Lowercase(Name)) >= 0 then
+          RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Name]));
+        Observed.Add(Lowercase(Name));
+        if (Item.Attributes and AttrDirectory) <> 0 then begin
+          if Dirs.IndexOf(Lowercase(Name)) < 0 then
+            RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Name]));
+          CheckManagedTree(Base, Name, Files, Dirs, Observed);
+        end else begin
+          if (Files.IndexOf(Lowercase(Name)) < 0) or not CheckedPath(Base + '\' + Name, False) then
+            RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Name]));
+        end;
+      end;
+    until not WinFindNext(H, Item);
+    if DLLGetLastError <> 18 then
+      RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Relative]));
+  finally
+    WinFindClose(H);
+  end;
+end;
+
+
+procedure CheckUpgradeInventory(Base: String; Additions: TStringList);
+var
+  Files, Dirs, Observed: TStringList;
+begin
+  Files := TStringList.Create;
+  Dirs := TStringList.Create;
+  Observed := TStringList.Create;
+  try
+    Observed.Sorted := True;
+    FillIncomingInventory(Files, Dirs);
+    Files.Sorted := True;
+    Dirs.Sorted := True;
+    if Additions <> nil then Additions.Clear;
+    CompareRecordedInventory(Manifest + '\Dirs', Dirs, Base, True, nil);
+    CompareRecordedInventory(Manifest + '\Files', Files, Base, False, Additions);
+    CheckManagedTree(Base, '_internal', Files, Dirs, Observed);
+  finally
+    Observed.Free;
+    Dirs.Free;
+    Files.Free;
+  end;
+end;
 
 procedure CheckNamedService;
 var
@@ -316,100 +545,6 @@ begin
   end;
 end;
 
-{ No generic service command line or wrapper can be proven unrelated here.
-  Only simple Windows-owned paths from the Windows system tree are admitted;
-  unresolved/third-party paths and indirect system launchers are blockers. }
-function SystemServicePath(Value: String; IsImage: Boolean): Boolean;
-var
-  Win, Prefix, Path, Rest, Leaf: String;
-  P: Integer;
-begin
-  Result := False;
-  Win := Lowercase(ExpandConstant('{win}'));
-  Value := Lowercase(Trim(Value));
-  if Value = '' then Exit;
-  if Value[1] = '"' then begin
-    Delete(Value, 1, 1);
-    P := Pos('"', Value);
-    if P < 2 then Exit;
-    Path := Copy(Value, 1, P - 1);
-    Rest := Trim(Copy(Value, P + 1, Length(Value)));
-  end else begin
-    P := Pos(' ', Value);
-    if P = 0 then P := Length(Value) + 1;
-    Path := Copy(Value, 1, P - 1);
-    Rest := Trim(Copy(Value, P + 1, Length(Value)));
-  end;
-  if Pos('%systemroot%\', Path) = 1 then
-    Path := Win + Copy(Path, 13, Length(Path))
-  else if Pos('\systemroot\', Path) = 1 then
-    Path := Win + Copy(Path, 12, Length(Path))
-  else if Pos('system32\', Path) = 1 then
-    Path := Win + '\' + Path;
-  Prefix := Win + '\system32\';
-  if Pos(Prefix, Path) <> 1 then Exit;
-  Leaf := Copy(Path, Length(Prefix) + 1, Length(Path));
-  if (Leaf = '') or (Pos('..', Leaf) > 0) or (Pos('/', Leaf) > 0) or
-     (Pos(':', Leaf) > 0) or (Pos('%', Leaf) > 0) or (Pos('~', Leaf) > 0) then Exit;
-  if Pos('\', Leaf) <> 0 then
-    if (Pos('drivers\', Leaf) <> 1) or (ExtractFileExt(Leaf) <> '.sys') or
-       (ExtractFileName(Leaf) <> Copy(Leaf, 9, Length(Leaf))) then Exit;
-  if IsImage then begin
-    if (Leaf = 'rundll32.exe') or (Leaf = 'cmd.exe') or (Leaf = 'powershell.exe') or
-       (Leaf = 'regsvr32.exe') or (Leaf = 'wscript.exe') or (Leaf = 'cscript.exe') or
-       (Leaf = 'mshta.exe') or (Leaf = 'dllhost.exe') then Exit;
-    if Rest <> '' then begin
-      if (Leaf <> 'svchost.exe') or (Pos('-k ', Rest) <> 1) then Exit;
-      for P := 1 to Length(Rest) do
-        if Pos(Rest[P], 'abcdefghijklmnopqrstuvwxyz0123456789 -_') = 0 then Exit;
-    end;
-  end else if (Rest <> '') or (ExtractFileExt(Leaf) <> '.dll') then Exit;
-  Result := CheckedPath(Path, False);
-end;
-
-procedure CheckServiceReferences;
-var
-  Names, Values: TArrayOfString;
-  Key, SubKey, Value: String;
-  I, J: Integer;
-  Kind: Cardinal;
-begin
-  CheckNamedService;
-  if not RegGetSubkeyNames(HKLM, Services, Names) then
-    RaiseException(CustomMessage('VWServiceListUnavailable'));
-  for I := 0 to GetArrayLength(Names) - 1 do begin
-    Key := Services + '\' + Names[I];
-    if not RegQueryDWordValue(HKLM, Key, 'Type', Kind) then
-      RaiseException(FmtMessage(CustomMessage('VWServiceTypeUnknown'), [Names[I]]));
-    if not RegQueryStringValue(HKLM, Key, 'ImagePath', Value) then begin
-      { Default image for kernel/file-system drivers; no inferred Win32 paths. }
-      if ((Kind and 3) = 0) or RegValueExists(HKLM, Key, 'ImagePath') then
-        RaiseException(FmtMessage(CustomMessage('VWServiceImageUnknown'), [Names[I]]));
-      Value := 'system32\drivers\' + Names[I] + '.sys';
-    end;
-    if not SystemServicePath(Value, True) then
-      RaiseException(FmtMessage(CustomMessage('VWServiceDependencyUnknown'), [Names[I]]));
-    SubKey := Key + '\Parameters';
-    if not RegGetValueNames(HKLM, Key, Values) then
-      RaiseException(FmtMessage(CustomMessage('VWServiceConfigUnknown'), [Names[I]]));
-    for J := 0 to GetArrayLength(Values) - 1 do
-      if CompareText(Values[J], 'ServiceDll') = 0 then
-        if not RegQueryStringValue(HKLM, Key, Values[J], Value) or not SystemServicePath(Value, False) then
-          RaiseException(FmtMessage(CustomMessage('VWServiceDllUnknown'), [Names[I]]));
-    if not RegGetSubkeyNames(HKLM, Key, Values) then
-      RaiseException(FmtMessage(CustomMessage('VWServiceSubkeysUnknown'), [Names[I]]));
-    for J := 0 to GetArrayLength(Values) - 1 do
-      if CompareText(Values[J], 'Parameters') = 0 then begin
-        if not RegGetValueNames(HKLM, SubKey, Values) then
-          RaiseException(FmtMessage(CustomMessage('VWServiceParametersUnknown'), [Names[I]]));
-        if RegValueExists(HKLM, SubKey, 'ServiceDll') then
-          if not RegQueryStringValue(HKLM, SubKey, 'ServiceDll', Value) or not SystemServicePath(Value, False) then
-            RaiseException(FmtMessage(CustomMessage('VWServiceDllUnknown'), [Names[I]]));
-        Break;
-      end;
-  end;
-end;
-
 procedure ValidateSetupFiles(Base: String; Existing: Boolean);
 var
   Item: TFindRec;
@@ -427,7 +562,7 @@ begin
           RaiseException(FmtMessage(CustomMessage('VWUnknownUninstallEntry'), [Name]));
         if not CheckedPath(Base + '\_setup\' + Name, False) then
           RaiseException(FmtMessage(CustomMessage('VWUninstallFileChanged'), [Name]));
-        RequirePlainUnlockedFile(Base + '\_setup\' + Name);
+        RequireWritableManagedFile(Base + '\_setup\' + Name);
       end;
     until not FindNext(Item);
   finally
@@ -460,8 +595,20 @@ begin
       if MsgBox(FmtMessage(CustomMessage('VWConfirmOverwrite'), [Base]),
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
         RaiseException(CustomMessage('VWOverwriteNotConfirmed'));
+      if CheckedPath(Base + '\.viruswise-update.pending', False) or
+         CheckedPath(Base + '\' + MRWorkLeaf, True) then
+        RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+      if IsMachineMode then begin
+        if not VerifyMachineUpgradePath(Base, True) then
+          RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Base]));
+        if not VerifyMachineUpgradePath(Base + '\.viruswise-update.lock', True) then
+          RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Base + '\.viruswise-update.lock']));
+      end;
+      AcquireUpgradeLock(Base);
       UpgradeApproved := True;
-      CheckServiceReferences;
+      CheckNamedService;
+      if UpgradeAdditions = nil then UpgradeAdditions := TStringList.Create;
+      CheckUpgradeInventory(Base, UpgradeAdditions);
     end else
       CheckNamedService;
     CurrentExists := CheckedPath(Base, True);
@@ -469,14 +616,120 @@ begin
       RaiseException(CustomMessage('VWDestinationChanged'));
     ValidateSetupFiles(Base, Existing);
     ValidatePayload;
-    { Release blocker: the registry screen above is necessary, not proof that
-      no SCM service can resolve or indirectly load the existing installation.
-      Do not write into an existing deployment until service/ACL safety and
-      in-place replacement have been validated. No command-line override. }
-    if Existing then
-      RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
   except
     Result := GetExceptionMessage;
     UpgradeApproved := False;
+    ReleaseUpgradeLock;
   end;
+end;
+
+procedure StartManualOverwrite;
+var
+  Base, TemporaryMarker: String;
+  Files, Dirs: TStringList;
+  I: Integer;
+begin
+  if not IsManualOverwrite or (UpgradeLock = 0) then
+    RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+  Base := FixedDirectory('');
+  CheckNamedService;
+  if UpgradeAdditions = nil then
+    RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+  CheckUpgradeInventory(Base, UpgradeAdditions);
+  ValidatePayload;
+  Files := TStringList.Create;
+  Dirs := TStringList.Create;
+  try
+    FillIncomingInventory(Files, Dirs);
+    if not MRManifestPrepareWithAdditions(Files, UpgradeAdditions) then
+      RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Base]));
+    PrepareManualRollback(Base);
+    for I := 0 to Files.Count - 1 do
+      if CompareText(Files[I], '.viruswise-update.lock') <> 0 then
+        { MRManifestPrepareWithAdditions preserves the same order; a blank
+          old hash is reserved for an explicitly approved absent addition. }
+        MRTrackOverwrite(Base + '\' + Files[I], MRManifestEntries[I].OldHash, True);
+    if RegistersUninstallFiles then begin
+      if not CheckedPath(Base + '\_setup\unins000.exe', False) or
+         not CheckedPath(Base + '\_setup\unins000.dat', False) then
+        RaiseException(CustomMessage('VWUninstallDirectoryUnknown'));
+      TrackOverwrite(Base + '\_setup\unins000.exe');
+      TrackOverwrite(Base + '\_setup\unins000.dat');
+      if CheckedPath(Base + '\_setup\unins000.msg', False) then
+        TrackOverwrite(Base + '\_setup\unins000.msg');
+    end;
+  finally
+    Files.Free;
+    Dirs.Free;
+  end;
+  { Backups take time. Recheck our own service before the first write. }
+  CheckNamedService;
+  TemporaryMarker := MRWork + '\pending.tmp';
+  if not SaveStringToFile(TemporaryMarker, ManualPendingPayload, False) then
+    RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [TemporaryMarker]));
+  MRRequireProtected(TemporaryMarker);
+  if not MRMove(TemporaryMarker, Base + '\.viruswise-update.pending', 0) then
+    RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [TemporaryMarker]));
+  UpgradePendingPath := Base + '\.viruswise-update.pending';
+end;
+
+procedure ClearManualPending;
+var Contents: AnsiString;
+begin
+  if UpgradePendingPath = '' then Exit;
+  if not CheckedPath(UpgradePendingPath, False) or
+     not LoadStringFromFile(UpgradePendingPath, Contents) or (Contents <> ManualPendingPayload) then
+    RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [UpgradePendingPath]));
+  if not DeleteFile(UpgradePendingPath) then
+    RaiseException(FmtMessage(CustomMessage('VWFileInUse'), [UpgradePendingPath]));
+  UpgradePendingPath := '';
+end;
+
+procedure VerifyManualOverwrite;
+begin
+  if not IsManualOverwrite or (UpgradePendingPath = '') or (UpgradeLock = 0) then
+    RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+  VerifyIncomingPayload(FixedDirectory(''));
+  UpgradeVerified := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if not UpgradeApproved then Exit;
+  if CurStep = ssInstall then StartManualOverwrite;
+  if (CurStep = ssPostInstall) and UpgradeVerified then begin
+    UpgradeCommitted := True;
+    CommitManualRollback;
+    if CheckedPath(FixedDirectory('') + '\' + MRWorkLeaf, True) then
+      RaiseException(CustomMessage('VWManualRecoveryRequired'));
+    ClearManualPending;
+    ReleaseUpgradeLock;
+  end;
+end;
+
+procedure DeinitializeSetup;
+var ManifestOK, FilesOK: Boolean;
+begin
+  try
+    if UpgradeApproved and not UpgradeCommitted then begin
+      ManifestOK := MRManifestRestore;
+      FilesOK := RestoreManualRollback;
+      if ManifestOK and FilesOK then ClearManualPending
+      else MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
+    end;
+  except
+    Log(GetExceptionMessage);
+    MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
+  end;
+  ReleaseUpgradeLock;
+  if UpgradeAdditions <> nil then begin
+    UpgradeAdditions.Free;
+    UpgradeAdditions := nil;
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if UpgradeApproved and not MayLaunchInstalledApp then Result := 20;
 end;
