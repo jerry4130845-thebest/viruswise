@@ -8,9 +8,25 @@
 </head>
 <body>
   <h1>VirusWise 浏览器上报</h1>
-  <section class="result" aria-label="上报状态">
-    <p role="status">此版本暂未开放浏览器上报。</p>
-    <p class="hint">扩展不会读取或发送网页地址和下载路径。仍可在 VirusWise 桌面端手动扫描。</p>
-  </section>
+  <p id="pair-status" role="status"></p>
+  <form id="pairing" autocomplete="off">
+    <label for="pair-code">从可信的 VirusWise 桌面窗口复制一次性配对码</label>
+    <input id="pair-code" type="password" autocomplete="off" required minlength="43" maxlength="43" disabled>
+    <div class="buttons">
+      <button id="pair" type="submit" disabled>配对</button>
+      <button id="disconnect" type="button" disabled>清除本机配对</button>
+    </div>
+  </form>
+  <form id="reporting">
+    <fieldset id="choices" disabled>
+      <legend>选择发送给桌面端的数据</legend>
+      <label class="toggle"><input id="visit" type="checkbox">网页检查：顶层网址（含查询参数，去除片段）</label>
+      <label class="toggle"><input id="download" type="checkbox">下载扫描：已完成下载的本地完整路径</label>
+      <button type="submit">保存上报选项</button>
+    </fieldset>
+  </form>
+  <p id="feedback" role="status"></p>
+  <p class="hint">仅本次浏览器会话有效。重新配对后两项默认关闭。要彻底撤销，请同时在桌面端撤销配对。</p>
+  <script type="module" src="options.mjs"></script>
 </body>
 </html>

@@ -27,12 +27,13 @@ from versions import CURRENT_VERSION
 
 class Desktop:
     def __init__(self, *, restricted_reason: str | None = None, inbox_session=None,
-                 inbox_unavailable_reason: str | None = None, on_standard_restart=None):
+                 inbox_unavailable_reason: str | None = None, on_standard_restart=None, on_install_exit=None):
         # The entry point supplies None only after confirming elevation.
         self._restricted_reason = restricted_reason
         self._inbox_session = inbox_session
         self._inbox_unavailable_reason = inbox_unavailable_reason
         self._on_standard_restart = on_standard_restart
+        self._on_install_exit = on_install_exit
         self._quarantine = None
         self._downloads = None
         self._defense = None
@@ -195,7 +196,8 @@ class Desktop:
                         self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
                                                     behavior=self._defense_alert.behavior if self._defense_alert else None)
                 with ui.column().classes('w-full gap-4') as about:
-                    self._about = AboutPanel(on_update=update_badge.set_visibility)
+                    self._about = AboutPanel(on_update=update_badge.set_visibility,
+                                                 on_install_exit=self._on_install_exit)
 
         def show_engine(name):
             clamav_view.set_visibility(name == 'clamav')

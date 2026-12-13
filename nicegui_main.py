@@ -216,7 +216,8 @@ class _DesktopAccess:
 def _run_desktop(*, restricted_reason, lease, can_restart=False):
     from nicegui import app, ui
 
-    from core.download_inbox_launch import DISABLED_REASON
+    from multiprocessing import Event
+    from core.download_inbox_launch import DISABLED_REASON, open_session
     from ui.nicegui_app import Desktop
 
     with socket.socket() as probe:
@@ -227,6 +228,11 @@ def _run_desktop(*, restricted_reason, lease, can_restart=False):
     app.add_middleware(_DesktopAccess, authority=authority, launch_path=launch_path,
                        cookie='vw_' + secrets.token_hex(12), session_token=secrets.token_urlsafe(32))
     restart = None
+    exiting = Event()
+
+    def exit_desktop():
+        exiting.set()
+        app.shutdown()
 
     def request_standard_restart():
         nonlocal restart
@@ -239,17 +245,23 @@ def _run_desktop(*, restricted_reason, lease, can_restart=False):
         except Exception:
             ui.notify('无法确认当前登录用户的普通权限。请从开始菜单的普通权限入口打开。', type='warning')
             return
-        app.shutdown()
+        exit_desktop()
 
-    desktop = Desktop(restricted_reason=restricted_reason, inbox_session=None,
-                      inbox_unavailable_reason=DISABLED_REASON,
+    # Only the ordinary desktop may process browser input. The session also
+    # verifies its actual Windows token before binding the receiver.
+    session = open_session() if restricted_reason is not None else None
+    unavailable = (DISABLED_REASON if restricted_reason is not None else
+                   '浏览器接收仅在普通权限下运行。请使用「以普通权限重启」后配对。')
+    desktop = Desktop(restricted_reason=restricted_reason, inbox_session=session,
+                      inbox_unavailable_reason=None if session is not None else unavailable,
+                      on_install_exit=exit_desktop,
                       on_standard_restart=request_standard_restart if can_restart else None)
     ui.page('/')(desktop.render)
     app.native.window_args.update(url='about:blank', min_size=(840, 620))
-    from ui.nicegui_tray import install_tray
+    from ui.nicegui_tray import TrayStartup
 
     app.native.start_args.update(gui='edgechromium', private_mode=True, debug=False,
-                                 func=lease.native_callback(install_tray))
+                                 func=lease.native_callback(TrayStartup(exiting)))
 
     async def navigate_when_bound():
         from nicegui.server import Server

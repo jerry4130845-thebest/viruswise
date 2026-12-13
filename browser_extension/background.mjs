@@ -1,7 +1,8 @@
 import { completedDownloadPath, DOWNLOAD_PERMISSION } from './download_scan.mjs';
 import { pairWithDesktop, reportableUrl, sendReport, validToken } from './loopback.mjs';
 
-const KEY = 'localReporting';
+const KEY = 'v2Reporting';
+const VISIT_PERMISSION = { permissions: ['webNavigation'] };
 const OFF = { token: '', visit: false, download: false };
 const POPUP = chrome.runtime.getURL('popup.html');
 const OPTIONS = chrome.runtime.getURL('options.html');
@@ -16,6 +17,7 @@ let connection = 'unpaired';
 let operations = Promise.resolve();
 let inFlight = 0;
 let downloadListener;
+let visitListener;
 let permissionRevision = 0;
 
 function reset(stream) {
@@ -37,18 +39,19 @@ function serialize(task) {
   return result;
 }
 
-const ready = chrome.storage.local.get(KEY).then(async (stored) => {
+const ready = chrome.storage.session.get(KEY).then(async (stored) => {
   const saved = stored[KEY];
   if (!validToken(saved?.token)) return;
   const revision = permissionRevision;
+  const visitsAllowed = saved.visit === true && await chrome.permissions.contains(VISIT_PERMISSION).catch(() => false);
   const downloadsAllowed = saved.download === true && await chrome.permissions.contains(DOWNLOAD_PERMISSION).catch(() => false);
-  apply({ token: saved.token, visit: saved.visit === true, download: downloadsAllowed && revision === permissionRevision });
+  apply({ token: saved.token, visit: visitsAllowed && revision === permissionRevision, download: downloadsAllowed && revision === permissionRevision });
   connection = 'paired';
 }).catch(() => {});
 
 chrome.runtime.onInstalled.addListener(() => {
   // Old opt-ins are not consent to the new protocol. Remove obsolete extension-owned data.
-  void chrome.storage.local.remove(['webProtection', 'downloadScanEnabled']).catch(() => {});
+  void chrome.storage.local.remove(['webProtection', 'downloadScanEnabled', 'localReporting']).catch(() => {});
   void chrome.storage.session.remove(['downloadSubmissionHistory', 'downloadScanHistory']).catch(() => {});
 });
 
@@ -60,7 +63,7 @@ function status() {
 }
 
 async function save(next) {
-  await chrome.storage.local.set({ [KEY]: next });
+  await chrome.storage.session.set({ [KEY]: next });
   apply(next);
 }
 
@@ -70,7 +73,7 @@ function revoke(token) {
   connection = 'revoked';
   // Re-check inside the write chain so a concurrent successful pairing isn't erased.
   void serialize(async () => {
-    if (!settings.token && connection === 'revoked') await chrome.storage.local.remove(KEY);
+    if (!settings.token && connection === 'revoked') await chrome.storage.session.remove(KEY);
   }).catch(() => {});
 }
 
@@ -103,7 +106,7 @@ async function report(kind, getValue) {
     const result = await sendReport(event, token, signal);
     if (signal.aborted) return;
     if (result === 'revoked') { revoke(token); return; }
-    connection = result === 'offline' ? 'offline' : 'reachable';
+    connection = result === 'delivered' ? 'reachable' : 'offline';
     if (latest === stream.latest) stream.result = result;
   } catch {
     if (signal && !signal.aborted && latest === stream.latest) stream.result = 'not_checked';
@@ -112,7 +115,7 @@ async function report(kind, getValue) {
   }
 }
 
-chrome.webNavigation.onCommitted.addListener((details) => {
+function onVisit(details) {
   if (details.frameId !== 0 || !Number.isInteger(details.tabId) || details.tabId < 0
       || (details.documentLifecycle && details.documentLifecycle !== 'active')) return;
   // Manifest forbids incognito access; this extra check covers the tab explicitly.
@@ -120,7 +123,7 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     const tab = await chrome.tabs.get(details.tabId);
     return tab.incognito ? null : reportableUrl(details.url);
   });
-}, FILTER);
+}
 
 function onDownloadChanged(delta) {
   if (Number.isSafeInteger(delta.id) && delta.id >= 0 && delta.state?.current === 'complete') {
@@ -128,7 +131,13 @@ function onDownloadChanged(delta) {
   }
 }
 
-function bindDownloads() {
+function bindStreams() {
+  const visits = chrome.webNavigation?.onCommitted;
+  if (visits && visits !== visitListener) {
+    visitListener?.removeListener(onVisit);
+    visits.addListener(onVisit, FILTER);
+    visitListener = visits;
+  }
   const event = chrome.downloads?.onChanged;
   if (event && event !== downloadListener) {
     downloadListener?.removeListener(onDownloadChanged);
@@ -137,15 +146,19 @@ function bindDownloads() {
   }
 }
 
-bindDownloads();
-chrome.permissions.onAdded.addListener(bindDownloads);
+bindStreams();
+chrome.permissions.onAdded.addListener(bindStreams);
 chrome.permissions.onRemoved.addListener(({ permissions }) => {
-  if (!permissions?.includes('downloads')) return;
+  const visit = permissions?.includes('webNavigation');
+  const download = permissions?.includes('downloads');
+  if (!visit && !download) return;
   permissionRevision += 1;
-  if (settings.download) apply({ ...settings, download: false });
+  const disable = () => apply({ ...settings, visit: !visit && settings.visit, download: !download && settings.download });
+  disable();
   void serialize(async () => {
     await ready;
-    if (settings.token) await chrome.storage.local.set({ [KEY]: { ...settings, download: false } });
+    disable();
+    if (settings.token) await chrome.storage.session.set({ [KEY]: settings });
   }).catch(() => {});
 });
 
@@ -154,7 +167,7 @@ async function change(message) {
   switch (message.type) {
     case 'pair': {
       const code = typeof message.code === 'string' ? message.code.trim() : '';
-      if (!/^[\x21-\x7e]{1,128}$/.test(code)) return { ok: false, error: 'invalid_code' };
+      if (!validToken(code)) return { ok: false, error: 'invalid_code' };
       if (settings.token) return { ok: false, error: 'already_paired' };
       const outcome = await pairWithDesktop(code);
       if (!outcome.ok) return outcome;
@@ -165,19 +178,20 @@ async function change(message) {
     }
     case 'set_reporting': {
       if (!settings.token) return { ok: false, error: 'unpaired' };
+      const visit = message.visit === true;
       const download = message.download === true;
       const revision = permissionRevision;
-      if (download && (!await chrome.permissions.contains(DOWNLOAD_PERMISSION) || revision !== permissionRevision)) {
+      if ((visit && !await chrome.permissions.contains(VISIT_PERMISSION)) ||
+          (download && !await chrome.permissions.contains(DOWNLOAD_PERMISSION)) || revision !== permissionRevision) {
         return { ok: false, error: 'permission' };
       }
       // Stop opted-out streams immediately; an unsuccessful write must not resume them in this worker.
-      const visit = message.visit === true;
       const token = settings.token;
+      if (!token) return { ok: false, error: 'unpaired' };
       apply({ token, visit: settings.visit && visit, download: settings.download && download });
-      await chrome.storage.local.set({ [KEY]: { token, visit, download } });
+      await chrome.storage.session.set({ [KEY]: { token, visit, download } });
       if (settings.token !== token) return { ok: false, error: 'unpaired' };
-      if (download && revision !== permissionRevision) {
-        apply({ token, visit, download: false });
+      if (revision !== permissionRevision) {
         return { ok: false, error: 'permission' };
       }
       apply({ token, visit, download });
@@ -186,7 +200,7 @@ async function change(message) {
     case 'disconnect':
       apply(OFF);
       connection = 'unpaired';
-      await chrome.storage.local.remove(KEY);
+      await chrome.storage.session.remove(KEY);
       return status();
     default:
       return { ok: false };

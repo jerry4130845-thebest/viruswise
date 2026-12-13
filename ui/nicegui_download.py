@@ -2,6 +2,8 @@
 
 import asyncio
 import ntpath
+import re
+import time
 from collections import OrderedDict
 from functools import partial
 
@@ -16,7 +18,7 @@ _POLL_SECONDS = 0.2
 _EXTENSION_ID = 'jhngpmceggokjfkcjogeehimdphehpio'
 _STATES = {
     'connecting': ('sync', '正在连接下载扫描助手…'),
-    'receiving': ('check_circle', '正在接收浏览器下载任务。'),
+    'receiving': ('check_circle', '接收端已就绪，请在扩展中确认配对及上报权限。'),
     'unbound': ('link_off', '尚未检测到可用的浏览器助手绑定。'),
     'unavailable': ('info', '本机接收端暂不可用。'),
     'scanner_unavailable': ('info', '接收端已启动，但下载扫描器暂不可用。'),
@@ -105,6 +107,7 @@ class DownloadPage:
         self._closing = False
         self._ordinary = _ordinary_process()
         self._extension_busy = False
+        self._pair_deadline = None
 
         with ui.column().classes('w-full gap-4 min-w-0') as self._root:
             ui.label('下载扫描').classes('vw-title')
@@ -152,6 +155,9 @@ class DownloadPage:
     def _poll(self):
         if self._closing or self._session is None:
             return
+        if self._pair_deadline is not None and time.monotonic() >= self._pair_deadline:
+            self._pair_status.set_text('配对码已隐藏。如尚未配对，请重新生成。')
+            self._pair_deadline = None
         try:
             events = self._session.read_events()
         except Exception:
@@ -257,11 +263,11 @@ class DownloadPage:
         with ui.card().classes('vw-card w-full gap-2'):
             ui.label('浏览器扩展').classes('text-lg font-bold')
             ui.link('下载扩展 ZIP', extension.RELEASE_URL, new_tab=True)
-            ui.label('在新版扩展中输入这里生成的配对码。旧版 ZIP 不支持此配对方式。').classes('vw-muted text-sm')
+            ui.label('只将配对码粘贴到可信的新版扩展。重新生成或退出 VirusWise 会使原配对失效。').classes('vw-muted text-sm')
             with ui.row().classes('items-center gap-2'):
                 ui.button('生成配对码', on_click=self._request_pairing).set_enabled(self._session is not None)
                 ui.button('撤销配对', on_click=self._revoke_pairing).set_enabled(self._session is not None)
-            self._pair_status = ui.label().classes('vw-muted text-sm')
+            self._pair_status = ui.label().classes('vw-muted text-sm break-all select-text')
 
     async def _request_pairing(self):
         await self._pair_operation('pair')
@@ -276,7 +282,9 @@ class DownloadPage:
         try:
             result = await self._binding_operation(self._binding_manager(), action, '')
             if not self._closing:
-                if len(result) == 8 and result.isascii() and result.isdigit():
+                self._pair_deadline = None
+                if action == 'pair' and re.fullmatch(r'[A-Za-z0-9_-]{43}', result):
+                    self._pair_deadline = time.monotonic() + 300
                     self._pair_status.set_text(f'配对码：{result}（5 分钟内有效，仅能使用一次）')
                 elif result == 'revoked':
                     self._pair_status.set_text('配对已撤销。')

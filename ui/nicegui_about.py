@@ -1,16 +1,19 @@
-"""Read-only NiceGUI About and release summary panel."""
+"""NiceGUI release checks and user-initiated installer verification."""
 import asyncio
 import hashlib
 import json
 import webbrowser
 from collections.abc import Callable
+from pathlib import Path
+from threading import Event
 from urllib.parse import urlsplit
 
 import aiohttp
 from nicegui import app, ui
 from yarl import URL
 
-from utils import update_checker
+from core.defense_control import status_for_ui
+from utils import update_checker, update_launch, updater
 from versions import CURRENT_CHANNEL, CURRENT_VERSION
 
 _REPOSITORY_URL = f'https://github.com/{update_checker.REPOSITORY}'
@@ -54,6 +57,49 @@ async def _read_text_asset(response: aiohttp.ClientResponse, asset: update_check
     return text
 
 
+async def _confirm_release(session, candidate):
+    async with session.get(f'{update_checker.RELEASE_API}/tags/{candidate.tag}',
+                           headers=update_checker.GITHUB_API_HEADERS,
+                           allow_redirects=False) as response:
+        if response.status != 200:
+            raise ValueError('Could not fetch tagged Release metadata')
+        release = json.loads(await _read_limited(response, update_checker.MAX_METADATA_BYTES))
+    if update_checker.release_candidate(release, candidate.channel) != candidate:
+        raise ValueError('Selected Release or asset metadata changed')
+
+
+def _service_preflight() -> str:
+    unknown = '无法确认服务状态或所属部署'
+    try:
+        result = status_for_ui()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return unknown
+    if not isinstance(result, dict):
+        return unknown
+    if result.get('code') == 'not_installed':
+        return '未安装服务'
+    if result.get('deployment_matches') is False:
+        return '同名服务属于其他部署'
+    if result.get('ok') is not True or result.get('deployment_matches') is not True:
+        return unknown
+    return {'running': '本部署服务正在运行', 'stopped': '本部署服务已停止',
+            'paused': '本部署服务已暂停'}.get(result.get('service_state'), '本部署服务状态尚未稳定')
+
+
+def _save_installer(candidate, cancel, progress):
+    asset = candidate.installer
+    if not asset or not asset.sha256 or cancel.is_set():
+        raise updater.UpdateError('下载已取消或缺少 SHA-256。')
+    folder = updater.safe_path(Path.home() / 'Downloads', kind='dir')
+    path = folder / asset.name
+    url = f'{update_checker.RELEASES_URL}/download/{candidate.tag}/{asset.name}'
+    try:
+        updater.verify_package(path, asset.size, asset.sha256)
+    except FileNotFoundError:
+        updater.download_package(url, asset.size, asset.sha256, path, cancel=cancel, progress=progress)
+    return path
+
+
 async def _fetch_release_summary(candidate: update_checker.ReleaseCandidate) -> str | None:
     asset = candidate.summary
     if asset is None:
@@ -62,14 +108,7 @@ async def _fetch_release_summary(candidate: update_checker.ReleaseCandidate) -> 
         async with aiohttp.ClientSession(headers={'User-Agent': f'VirusWise/{CURRENT_VERSION}',
                                                    'Accept-Encoding': 'identity'},
                                          auto_decompress=False) as session:
-            async with session.get(f'{update_checker.RELEASE_API}/tags/{candidate.tag}',
-                                   headers=update_checker.GITHUB_API_HEADERS,
-                                   allow_redirects=False) as response:
-                if response.status != 200:
-                    raise ValueError('Could not fetch tagged Release metadata')
-                release = json.loads(await _read_limited(response, update_checker.MAX_METADATA_BYTES))
-            if update_checker.release_candidate(release, candidate.channel) != candidate:
-                raise ValueError('Selected Release or asset metadata changed')
+            await _confirm_release(session, candidate)
             # A tag/name can be reused. Address the checked asset by its immutable ID.
             headers = {**update_checker.GITHUB_API_HEADERS, 'Accept': 'application/octet-stream'}
             async with session.get(asset.api_url, headers=headers, allow_redirects=False) as response:
@@ -83,7 +122,10 @@ async def _fetch_release_summary(candidate: update_checker.ReleaseCandidate) -> 
 class AboutPanel:
     """Build in the current NiceGUI slot; report confirmed badge state via on_update."""
 
-    def __init__(self, *, on_update: Callable[[bool], None]) -> None:
+    def __init__(self, *, on_update: Callable[[bool], None],
+                 on_install_exit: Callable[[], None] | None = None) -> None:
+        self._on_install_exit = on_install_exit
+        self._handed_off = False
         self._on_update = on_update
         self._stopping = False
         self._timer = None
@@ -93,6 +135,8 @@ class AboutPanel:
         self._channel_status = {}
         self._actions = {}
         self._installer_status = {}
+        self._download_buttons = {}
+        self._download_cancel = None
         with ui.card().classes('vw-card w-full gap-3'):
             ui.label('关于 VirusWise').classes('text-lg font-semibold')
             ui.label(f'当前版本：{CURRENT_VERSION} · {_CHANNEL_NAMES[CURRENT_CHANNEL]}').classes('vw-muted')
@@ -101,11 +145,19 @@ class AboutPanel:
                 self._external_button('B 站空间', _BILIBILI_URL)
             ui.separator()
             ui.label('检查更新').classes('text-base font-semibold')
-            ui.label('通过 GitHub 检查正式版及预览版。可打开对应发布页，由你决定是否下载和安装；应用不下载或运行安装包。').classes('vw-muted text-sm')
+            ui.label('手动下载到用户目录下的 Downloads，校验大小和 SHA-256 后只读检查服务。安装版可确认后运行安装器；不验证发布者签名。').classes('vw-muted text-sm')
             self._check_button = ui.button('检查更新', icon='update', on_click=self._manual_check).props('no-caps rounded')
             self._status = ui.label('尚未检查。').classes('vw-muted text-sm').props('role=status')
             for channel, label in _CHANNEL_NAMES.items():
                 self._add_channel(channel, label)
+            self._download_status = ui.label().classes('text-sm break-all').props('role=status')
+            self._cancel_button = ui.button('取消下载', on_click=self._cancel_download).props('flat')
+            self._cancel_button.set_visibility(False)
+        with ui.dialog() as self._install_dialog, ui.card().classes('vw-card max-w-full'):
+            self._install_prompt = ui.label().classes('break-all')
+            with ui.row():
+                ui.button('仅下载', on_click=lambda: self._install_dialog.submit(False)).props('flat autofocus')
+                ui.button('退出并安装', on_click=lambda: self._install_dialog.submit(True))
         with ui.dialog() as self._dialog, ui.card().classes('vw-card w-[40rem] max-w-full gap-3'):
             self._summary_title = ui.label().classes('text-lg font-semibold')
             self._summary_text = ui.label().classes('w-full overflow-y-auto').style(
@@ -115,6 +167,9 @@ class AboutPanel:
     def _add_channel(self, channel: str, label: str) -> None:
         def show_summary() -> None:
             self._show_summary(channel)
+
+        def download() -> None:
+            self._start_download(channel)
 
         async def open_release() -> None:
             candidate = self._releases.get(channel)
@@ -126,6 +181,7 @@ class AboutPanel:
             with ui.column().classes('gap-1') as actions:
                 self._installer_status[channel] = ui.label().classes('vw-muted text-sm break-all')
                 with ui.row().classes('items-center gap-2 flex-wrap'):
+                    self._download_buttons[channel] = ui.button('下载并校验', icon='download', on_click=download)
                     ui.button('查看更新摘要', on_click=show_summary).props('no-caps flat rounded')
                     ui.button('打开 GitHub 发布页', icon='open_in_new', on_click=open_release).props('no-caps flat rounded')
             actions.set_visibility(False)
@@ -155,11 +211,15 @@ class AboutPanel:
     async def shutdown(self) -> None:
         """Stop scheduling checks and prevent in-flight work from updating the UI."""
         self._stopping = True
+        self._install_dialog.submit(False)
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
         if self._task is not None:
-            self._task.cancel()
+            if self._download_cancel is not None:
+                self._download_cancel.set()
+            else:
+                self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
 
@@ -170,7 +230,7 @@ class AboutPanel:
         self._start_check(force=False)
 
     def _busy(self) -> bool:
-        return self._stopping or (self._task is not None and not self._task.done())
+        return self._stopping or self._handed_off or (self._task is not None and not self._task.done())
 
     def _start_check(self, *, force: bool) -> None:
         if self._busy():
@@ -188,6 +248,9 @@ class AboutPanel:
             self._releases[channel] = candidate
             message = f'发现更新 {candidate.tag}。'
             installer = candidate.installer
+            self._download_buttons[channel].set_enabled(bool(installer and installer.sha256))
+            if installer and not installer.sha256:
+                message += ' 安装包缺少 SHA-256，已禁用下载。'
             self._installer_status[channel].set_text(
                 f'发布页附件：{installer.name}' if installer else '未找到符合命名及元数据要求的安装包。')
         else:
@@ -211,6 +274,91 @@ class AboutPanel:
             self._on_update(bool(self._releases))
         finally:
             if not self._stopping:
+                self._check_button.enable()
+
+    def _cancel_download(self) -> None:
+        if self._download_cancel is not None:
+            self._download_cancel.set()
+            self._download_status.set_text('正在取消下载…')
+
+    def _start_download(self, channel: str) -> None:
+        candidate = self._releases.get(channel)
+        if self._busy() or not candidate or not candidate.installer or not candidate.installer.sha256:
+            return
+        self._download_cancel = Event()
+        self._check_button.disable()
+        self._cancel_button.set_visibility(True)
+        self._task = asyncio.create_task(self._download(candidate, self._download_cancel))
+
+    async def _download(self, candidate, cancel: Event) -> None:
+        label = f'{_CHANNEL_NAMES[candidate.channel]} {candidate.tag}'
+        loop = asyncio.get_running_loop()
+        last = -1
+
+        def show_progress(percent):
+            if self._download_cancel is cancel and not cancel.is_set():
+                self._download_status.set_text(f'{label} 下载中：{percent}%')
+
+        def progress(received, size):
+            nonlocal last
+            percent = received * 100 // size
+            if percent != last:
+                last = percent
+                loop.call_soon_threadsafe(show_progress, percent)
+
+        try:
+            if cancel.is_set():
+                return
+            self._download_status.set_text(f'正在核对 {label} 的发布信息…')
+            async with asyncio.timeout(12):
+                async with aiohttp.ClientSession(headers={'User-Agent': f'VirusWise/{CURRENT_VERSION}'}) as session:
+                    await _confirm_release(session, candidate)
+            if cancel.is_set():
+                return
+            self._download_status.set_text(f'{label} 正在检查本地安装包或开始下载…')
+            path = await asyncio.to_thread(_save_installer, candidate, cancel, progress)
+            if cancel.is_set():
+                return
+            self._cancel_button.set_visibility(False)
+            service = await asyncio.to_thread(_service_preflight)
+            scope = await asyncio.to_thread(update_launch.installed_scope) if self._on_install_exit else None
+            if self._stopping or cancel.is_set():
+                return
+            self._download_status.set_text(f'{label} 大小和 SHA-256 校验通过：{path}。服务预检：{service}。未执行安装。')
+            if not scope:
+                return
+            mode = '全机' if scope == 'machine' else '仅当前用户'
+            self._install_prompt.set_text(f'确认更新到 {label}（{mode}）？{service}。将退出 VirusWise 并打开安装向导。'
+                                          '更新成功后自动重开。')
+            if await self._install_dialog is not True or self._stopping or cancel.is_set():
+                return
+            self._download_status.set_text('正在锁定并复验安装包…')
+            try:
+                launched = await asyncio.to_thread(update_launch.launch, candidate, scope, cancel)
+            except OSError:
+                self._download_status.set_text('安装包锁定或启动失败，请检查文件和运行权限。')
+                return
+            if launched:
+                self._handed_off = True
+                self._download_status.set_text('已启动安装向导，请按向导提示继续。')
+                try:
+                    self._on_install_exit()
+                except Exception:
+                    self._download_status.set_text('已启动安装向导，请手动退出 VirusWise 和托盘。')
+        except updater.UpdateError as exc:
+            if not self._stopping:
+                self._download_status.set_text(f'{label}：{exc}')
+        except (aiohttp.ClientError, OSError, ValueError, RecursionError):
+            if not self._stopping:
+                self._download_status.set_text('请重新检查发布信息、网络和 Downloads 目录权限。')
+        finally:
+            cancel_requested = cancel.is_set()
+            cancel.set()
+            self._download_cancel = None
+            if not self._stopping:
+                if cancel_requested and not self._handed_off:
+                    self._download_status.set_text('已取消。未执行安装。')
+                self._cancel_button.set_visibility(False)
                 self._check_button.enable()
 
     def _show_summary(self, channel: str) -> None:

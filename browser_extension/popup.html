@@ -9,8 +9,12 @@
 <body>
   <h1>VirusWise 浏览器上报</h1>
   <section class="result" aria-label="上报状态">
-    <p role="status">此版本暂未开放浏览器上报。</p>
-    <p class="hint">扩展不会读取或发送网页地址和下载路径。仍可在 VirusWise 桌面端手动扫描。</p>
+    <p id="connection" role="status">读取中…</p>
+    <p id="visit-status"></p>
+    <p id="download-status"></p>
+    <p class="hint">已送达表示桌面端已接收入队。检查结果请查看 VirusWise。</p>
   </section>
+  <div class="buttons"><button id="options">配对与上报设置</button></div>
+  <script type="module" src="popup.mjs"></script>
 </body>
 </html>

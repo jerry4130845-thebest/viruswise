@@ -9,7 +9,21 @@ _UNAVAILABLE = '无法收进系统托盘，主窗口将保持打开。可在设�
 __all__ = ['install_tray']
 
 
-def install_tray() -> None:
+class TrayStartup:
+    """Keep the Event out of NiceGUI's pre-spawn pickle probe."""
+
+    def __init__(self, exit_requested):
+        self.exit_requested = exit_requested
+
+    def __reduce__(self):
+        from multiprocessing.context import get_spawning_popen
+        return TrayStartup, (self.exit_requested if get_spawning_popen() is not None else None,)
+
+    def __call__(self):
+        install_tray(self.exit_requested)
+
+
+def install_tray(exit_requested=None) -> None:
     """Pass as app.native.start_args['func']; requires the main WinForms window."""
     if sys.platform != 'win32':
         return
@@ -32,7 +46,7 @@ def install_tray() -> None:
         if form.IsDisposed:
             return
         try:
-            _bind(form)
+            _bind(form, exit_requested)
         except Exception:
             report_install_failure()
 
@@ -66,7 +80,7 @@ def _registration_field(notify_icon_type):
     raise RuntimeError('This WinForms runtime does not expose NotifyIcon registration status')
 
 
-def _bind(form) -> None:
+def _bind(form, exit_requested=None) -> None:
     from System.Drawing import SystemIcons
     from System.Windows.Forms import (
         CloseReason, ContextMenuStrip, FormWindowState, MessageBox,
@@ -134,6 +148,8 @@ def _bind(form) -> None:
         # Never veto logoff, system shutdown or Application.Exit. Honor any
         # earlier veto from pywebview (e.g. a declined close confirmation).
         if args.CloseReason != CloseReason.UserClosing or exiting or args.Cancel:
+            return
+        if exit_requested is not None and exit_requested.is_set():
             return
         if warning_open:
             args.Cancel = True

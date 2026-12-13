@@ -7,12 +7,16 @@ const
   AttrInvalid = $FFFFFFFF;
 
 var
+  AppUpdate, AppRestartAttempted: Boolean;
   UpgradeApproved: Boolean;
+  ServiceUpgrade, ServiceRestoreSelected, ServiceChangeStarted, ServiceRestoreFailed: Boolean;
   UpgradeLock: THandle;
   UpgradePendingPath: String;
   UpgradeCommitted, UpgradeVerified: Boolean;
   UpgradeAdditions: TStringList;
   PortableMode: Boolean;
+  UpgradePage: TOutputProgressWizardPage;
+  UpgradeFileCount, UpgradeChecked: Integer;
   PortableDirectory: String;
   UserModePage: TInputOptionWizardPage;
 
@@ -86,6 +90,11 @@ begin
     (not UpgradeApproved or (UpgradeCommitted and (UpgradePendingPath = '') and (UpgradeLock = 0)));
 end;
 
+function OfferManualLaunch: Boolean;
+begin
+  Result := not AppUpdate and MayLaunchInstalledApp;
+end;
+
 function IsMachineMode: Boolean;
 begin
   Result := IsAdminInstallMode;
@@ -149,6 +158,14 @@ begin
   end;
   for I := 1 to ParamCount do begin
     Arg := Uppercase(ParamStr(I));
+    if Pos('/VWUPDATE', Arg) = 1 then begin
+      if AppUpdate or not (((Arg = '/VWUPDATE=MACHINE') and IsMachineMode) or
+          ((Arg = '/VWUPDATE=USER') and not IsMachineMode)) then begin
+        MsgBox(CustomMessage('VWUnsupportedArgs'), mbError, MB_OK);
+        Exit;
+      end;
+      AppUpdate := True;
+    end;
     if (Arg = '/DIR') or (Pos('/DIR=', Arg) = 1) or
        (Arg = '/LOADINF') or (Pos('/LOADINF=', Arg) = 1) then begin
       MsgBox(CustomMessage('VWUnsupportedArgs'), mbError, MB_OK);
@@ -162,8 +179,27 @@ begin
   Result := True;
 end;
 
+function UpgradeText(EnglishText, ChineseText: String): String;
+begin
+  if ActiveLanguage = 'zhcn' then Result := ChineseText else Result := EnglishText;
+end;
+
+procedure UpgradeProgress(EnglishText, ChineseText: String; Done, Total: Integer);
+var Detail: String;
+begin
+  if UpgradePage = nil then Exit;
+  if (Done <> Total) and ((Done mod 16) <> 0) then Exit;
+  Detail := '';
+  if Total > 0 then Detail := IntToStr(Done) + ' / ' + IntToStr(Total);
+  UpgradePage.SetText(UpgradeText(EnglishText, ChineseText), Detail);
+  UpgradePage.SetProgress(Done, Total);
+end;
+
 procedure InitializeWizard;
 begin
+  if not WizardSilent then
+    UpgradePage := CreateOutputProgressPage(UpgradeText('Preparing the upgrade', '正在准备覆盖安装'),
+      UpgradeText('Checking the existing installation and preparing backups.', '检查现有版本并准备备份。'));
   if not IsMachineMode then begin
     UserModePage := CreateInputOptionPage(wpLicense, CustomMessage('VWUserModeTitle'),
       CustomMessage('VWUserModeDescription'), CustomMessage('VWUserModePrompt'), True, False);
@@ -176,6 +212,8 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := PortableMode and (PageID = wpSelectTasks);
+  if AppUpdate and not IsMachineMode then
+    Result := Result or (PageID = UserModePage.ID);
 end;
 
 procedure CurPageChanged(PageID: Integer);
@@ -361,6 +399,10 @@ procedure ValidateFile(RelativeName: String);
 var
   Path, Expected: String;
 begin
+  if UpgradeApproved and not MRManifestPrepared then begin
+    UpgradeProgress('Verifying existing files', '正在校验原有文件', UpgradeChecked, UpgradeFileCount);
+    UpgradeChecked := UpgradeChecked + 1;
+  end;
   if PortableMode then
     Path := ExpandConstant('{app}') + '\' + RelativeName
   else
@@ -369,7 +411,9 @@ begin
   if not UpgradeApproved then
     RaiseException(FmtMessage(CustomMessage('VWUnknownExistingFile'), [Path]));
   if (UpgradeLock <> 0) and (RelativeName = '.viruswise-update.lock') then Exit;
-  RequireWritableManagedFile(Path);
+  { A running service maps its executable. Keep hash checks now, then
+    require exclusive access after removal and before any overwrite. }
+  if not ServiceUpgrade or ServiceChangeStarted then RequireWritableManagedFile(Path);
   if MRManifestPrepared then Expected := MRManifestRequireCurrent(RelativeName)
   else if not RegQueryStringValue(HKA, Manifest + '\Files', RelativeName, Expected) then
     RaiseException(FmtMessage(CustomMessage('VWUnownedFile'), [Path]));
@@ -436,6 +480,8 @@ begin
     Remaining.Sorted := True;
     for I := 0 to Expected.Count - 1 do Remaining.Add(Expected[I]);
     for I := 0 to GetArrayLength(Names) - 1 do begin
+      if not Directory then
+        UpgradeProgress('Checking the file inventory', '正在核对文件清单', I, GetArrayLength(Names));
       Path := Lowercase(Names[I]);
       if Remaining.IndexOf(Path) < 0 then
         RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Names[I]]));
@@ -511,10 +557,13 @@ begin
     Observed.Sorted := True;
     FillIncomingInventory(Files, Dirs);
     Files.Sorted := True;
+    UpgradeFileCount := Files.Count;
+    UpgradeChecked := 0;
     Dirs.Sorted := True;
     if Additions <> nil then Additions.Clear;
     CompareRecordedInventory(Manifest + '\Dirs', Dirs, Base, True, nil);
     CompareRecordedInventory(Manifest + '\Files', Files, Base, False, Additions);
+    UpgradeProgress('Checking installed folders', '正在检查安装目录', 0, 0);
     CheckManagedTree(Base, '_internal', Files, Dirs, Observed);
   finally
     Observed.Free;
@@ -542,6 +591,67 @@ begin
       RaiseException(FmtMessage(CustomMessage('VWProductServiceStatusUnknown'), [IntToStr(E)]));
   finally
     WinCloseService(SCM);
+  end;
+end;
+
+#include GeneratedDir + "\service_migration.iss"
+
+procedure ConfirmServiceUpgrade;
+var
+  Dialog: TSetupForm;
+  Notice: TNewStaticText;
+  RestoreBox: TNewCheckBox;
+  ProceedButton, CancelButton: TNewButton;
+begin
+  Dialog := CreateCustomForm(470, 212, False, True);
+  try
+    Dialog.Caption := UpgradeText('VirusWise Active Defense', 'VirusWise 主动防御服务');
+    Dialog.ClientWidth := ScaleX(470);
+    Dialog.ClientHeight := ScaleY(212);
+    Notice := TNewStaticText.Create(Dialog);
+    Notice.Parent := Dialog;
+    Notice.AutoSize := False;
+    Notice.WordWrap := True;
+    Notice.SetBounds(ScaleX(16), ScaleY(14), ScaleX(438), ScaleY(105));
+    Notice.Caption := UpgradeText(
+      'Setup will stop and remove this installation''s service. Active Defense will pause. Settings and allowlists are preserved. If you clear the box, the service will stay uninstalled after the upgrade. Restart uses the boot policy, not the previous desktop allowlist snapshot.',
+      '更新需要停止并移除当前安装的服务，期间主动防御将暂停。设置和白名单会保留。取消下方勾选后，更新成功时将不再安装服务。自动重启服务使用开机策略，不恢复上次手动启动的桌面名单快照。');
+    RestoreBox := TNewCheckBox.Create(Dialog);
+    RestoreBox.Parent := Dialog;
+    RestoreBox.SetBounds(ScaleX(16), ScaleY(125), ScaleX(438), ScaleY(24));
+    RestoreBox.Caption := UpgradeText('Reinstall the service and restore its previous state after updating',
+      '更新完成后重新安装服务并恢复原运行状态');
+    RestoreBox.Checked := True;
+    ProceedButton := TNewButton.Create(Dialog);
+    ProceedButton.Parent := Dialog;
+    ProceedButton.SetBounds(ScaleX(212), ScaleY(170), ScaleX(130), ScaleY(26));
+    ProceedButton.Caption := UpgradeText('Continue update', '继续更新');
+    ProceedButton.ModalResult := mrOk;
+    CancelButton := TNewButton.Create(Dialog);
+    CancelButton.Parent := Dialog;
+    CancelButton.SetBounds(ScaleX(354), ScaleY(170), ScaleX(100), ScaleY(26));
+    CancelButton.Caption := UpgradeText('Cancel', '取消');
+    CancelButton.Cancel := True;
+    CancelButton.ModalResult := mrCancel;
+    Dialog.ActiveControl := CancelButton;
+    if Dialog.ShowModal <> mrOk then RaiseException(CustomMessage('VWOverwriteNotConfirmed'));
+    ServiceRestoreSelected := RestoreBox.Checked;
+  finally
+    Dialog.Free;
+  end;
+end;
+
+procedure RecoverService;
+begin
+  if not ServiceChangeStarted then Exit;
+  try
+    RestoreUpgradeService;
+    ServiceChangeStarted := False;
+  except
+    ServiceRestoreFailed := True;
+    Log(GetExceptionMessage);
+    MsgBox(UpgradeText('Service recovery failed. Check Active Defense before relying on protection.',
+      '服务恢复失败，请在主动防御页检查并手动恢复服务。') + #13#10 + GetExceptionMessage, mbError, MB_OK);
   end;
 end;
 
@@ -577,6 +687,8 @@ var
 begin
   Result := '';
   UpgradeApproved := False;
+  ServiceUpgrade := False;
+  ServiceRestoreSelected := False;
   try
     if PortableMode then begin
       ValidatePortableDirectory(ExpandConstant('{app}'));
@@ -588,6 +700,8 @@ begin
     if CompareText(WizardDirValue, Base) <> 0 then
       RaiseException(CustomMessage('VWFixedDirectoryRequired'));
     Existing := CheckedPath(Base, True);
+    if AppUpdate and (not Existing or PortableMode) then
+      RaiseException(CustomMessage('VWDestinationChanged'));
     if Existing then begin
       if not RegQueryStringValue(HKA, Manifest, 'InstallPath', RecordedPath) or
          (CompareText(RecordedPath, Base) <> 0) then
@@ -606,16 +720,25 @@ begin
       end;
       AcquireUpgradeLock(Base);
       UpgradeApproved := True;
-      CheckNamedService;
+      if IsMachineMode and not WizardSilent then
+        ServiceUpgrade := InspectUpgradeService
+      else
+        CheckNamedService;
       if UpgradeAdditions = nil then UpgradeAdditions := TStringList.Create;
-      CheckUpgradeInventory(Base, UpgradeAdditions);
+      if UpgradePage <> nil then UpgradePage.Show;
     end else
       CheckNamedService;
-    CurrentExists := CheckedPath(Base, True);
-    if CurrentExists <> Existing then
-      RaiseException(CustomMessage('VWDestinationChanged'));
-    ValidateSetupFiles(Base, Existing);
-    ValidatePayload;
+    try
+      if Existing then CheckUpgradeInventory(Base, UpgradeAdditions);
+      CurrentExists := CheckedPath(Base, True);
+      if CurrentExists <> Existing then
+        RaiseException(CustomMessage('VWDestinationChanged'));
+      ValidateSetupFiles(Base, Existing);
+      ValidatePayload;
+    finally
+      if Existing and (UpgradePage <> nil) then UpgradePage.Hide;
+    end;
+    if ServiceUpgrade then ConfirmServiceUpgrade;
   except
     Result := GetExceptionMessage;
     UpgradeApproved := False;
@@ -632,6 +755,11 @@ begin
   if not IsManualOverwrite or (UpgradeLock = 0) then
     RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
   Base := FixedDirectory('');
+  if ServiceUpgrade then begin
+    UpgradeProgress('Removing the previous service', '正在移除旧服务', 0, 0);
+    ServiceChangeStarted := True;
+    RemoveUpgradeService;
+  end;
   CheckNamedService;
   if UpgradeAdditions = nil then
     RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
@@ -641,14 +769,18 @@ begin
   Dirs := TStringList.Create;
   try
     FillIncomingInventory(Files, Dirs);
+    UpgradeProgress('Reading the installed manifest', '正在读取旧版清单', 0, 0);
     if not MRManifestPrepareWithAdditions(Files, UpgradeAdditions) then
       RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Base]));
     PrepareManualRollback(Base);
-    for I := 0 to Files.Count - 1 do
+    UpgradeProgress('Preparing rollback backups', '正在准备回滚备份', 0, Files.Count);
+    for I := 0 to Files.Count - 1 do begin
       if CompareText(Files[I], '.viruswise-update.lock') <> 0 then
         { MRManifestPrepareWithAdditions preserves the same order; a blank
           old hash is reserved for an explicitly approved absent addition. }
         MRTrackOverwrite(Base + '\' + Files[I], MRManifestEntries[I].OldHash, True);
+      UpgradeProgress('Preparing rollback backups', '正在准备回滚备份', I + 1, Files.Count);
+    end;
     if RegistersUninstallFiles then begin
       if not CheckedPath(Base + '\_setup\unins000.exe', False) or
          not CheckedPath(Base + '\_setup\unins000.dat', False) then
@@ -694,16 +826,33 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var LaunchCode: Integer;
 begin
   if not UpgradeApproved then Exit;
-  if CurStep = ssInstall then StartManualOverwrite;
+  if CurStep = ssInstall then begin
+    if UpgradePage <> nil then UpgradePage.Show;
+    try
+      StartManualOverwrite;
+    finally
+      if UpgradePage <> nil then UpgradePage.Hide;
+    end;
+  end;
   if (CurStep = ssPostInstall) and UpgradeVerified then begin
     UpgradeCommitted := True;
     CommitManualRollback;
     if CheckedPath(FixedDirectory('') + '\' + MRWorkLeaf, True) then
       RaiseException(CustomMessage('VWManualRecoveryRequired'));
     ClearManualPending;
+    if ServiceRestoreSelected then RecoverService;
     ReleaseUpgradeLock;
+  end;
+  if (CurStep = ssDone) and AppUpdate and not AppRestartAttempted and UpgradeVerified and
+     MayLaunchInstalledApp and not ServiceRestoreFailed then begin
+    AppRestartAttempted := True;
+    if not ExecAsOriginalUser(ExpandConstant('{app}\VirusWiseLauncher.exe'), '',
+        ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, LaunchCode) then
+      MsgBox(UpgradeText('Update installed. Please reopen VirusWise manually.',
+        '更新已安装，请手动重新打开 VirusWise。'), mbError, MB_OK);
   end;
 end;
 
@@ -714,7 +863,10 @@ begin
     if UpgradeApproved and not UpgradeCommitted then begin
       ManifestOK := MRManifestRestore;
       FilesOK := RestoreManualRollback;
-      if ManifestOK and FilesOK then ClearManualPending
+      if ManifestOK and FilesOK then begin
+        ClearManualPending;
+        RecoverService;
+      end
       else MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
     end;
   except
@@ -731,5 +883,6 @@ end;
 function GetCustomSetupExitCode: Integer;
 begin
   Result := 0;
-  if UpgradeApproved and not MayLaunchInstalledApp then Result := 20;
+  if UpgradeApproved and not MayLaunchInstalledApp then Result := 20
+  else if ServiceRestoreFailed then Result := 21;
 end;

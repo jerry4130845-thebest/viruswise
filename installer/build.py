@@ -264,7 +264,8 @@ def main():
             suffix = "_preview" if channel == "preview" else ""
             output_name = f"viruswise_installer_v{version}{suffix}"
             # Give Inno an explicit encoding for Chinese text in both includes.
-            for source_name in ("VirusWise.iss", "safety.iss", "manual_acl.iss", "manual_rollback.iss", "manual_manifest.iss"):
+            for source_name in ("VirusWise.iss", "safety.iss", "manual_acl.iss", "manual_rollback.iss", "manual_manifest.iss",
+                                "service_migration.iss"):
                 text = (HERE / source_name).read_text(encoding="utf-8-sig")
                 put(generated / source_name, [text.rstrip("\n")])
             wrapper = generated / "compile.iss"

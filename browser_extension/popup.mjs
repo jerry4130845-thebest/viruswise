@@ -7,7 +7,7 @@ const connections = {
   unpaired: '未配对', revoked: '配对已失效，请重新配对', paired: '已配对 · 尚未确认连接',
   reachable: '最近一次请求已连接桌面端', offline: '最近一次请求未能连接桌面端',
 };
-const results = { waiting: '等待新事件', delivered: '最近一次已送达', offline: '未送达 · 未检查', not_checked: '未确认送达 · 未检查' };
+const results = { waiting: '等待新事件', delivered: '最近一次已送达', offline: '未送达 · 未检查', not_checked: '未确认送达' };
 
 function show(node, text) {
   if (node.textContent !== text) node.textContent = text;

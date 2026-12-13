@@ -88,6 +88,19 @@ def run_worker(connection, stop, *, loopback=None):
     ids = count(1)
     pending = {}  # row ID -> (path, token, expiry); _Host enforces file binding and one-shot use
     receiver = host = active = state = None
+    # Loopback jobs carry their pairing generation, including archive retries.
+    generation = None
+
+    def next_job():
+        job = jobs.get_nowait()
+        if loopback is not None:
+            owner, job = job
+            if owner != generation or owner != loopback.generation:
+                if isinstance(job, tuple):
+                    row(job[0], job[1], 'unavailable')
+                raise queue.Empty
+        return job
+
     next_check = 0.0
     try:
         if stop.is_set():
@@ -155,6 +168,15 @@ def run_worker(connection, stop, *, loopback=None):
                     state = new_state
                 next_check = time.monotonic() + _REGISTRATION_SECONDS
 
+            if loopback is not None and generation != loopback.generation:
+                generation = loopback.generation
+                if active is not None and not active.cancel.is_set():
+                    active.cancel.set()
+                    row(active.job[0], active.job[1], 'unavailable')
+                for row_id, (path, _, _) in pending.items():
+                    row(row_id, path, 'unavailable')
+                pending.clear()
+
             for row_id, (path, _, expiry) in tuple(pending.items()):
                 if time.monotonic() >= expiry:
                     del pending[row_id]
@@ -165,7 +187,8 @@ def run_worker(connection, stop, *, loopback=None):
                 if row_id in pending:
                     path, token, _ = pending[row_id]
                     try:
-                        jobs.put_nowait((row_id, path, token))
+                        retry = (row_id, path, token)
+                        jobs.put_nowait((generation, retry) if loopback is not None else retry)
                     except queue.Full:
                         row(row_id, path, 'confirm')  # No token was consumed; allow retry.
                     else:
@@ -190,7 +213,7 @@ def run_worker(connection, stop, *, loopback=None):
 
             if state == 'scanner_unavailable' and not stop.is_set():
                 try:
-                    job = jobs.get_nowait()
+                    job = next_job()
                 except queue.Empty:
                     continue
                 if isinstance(job, tuple):
@@ -200,7 +223,7 @@ def run_worker(connection, stop, *, loopback=None):
 
             if state == 'listening' and active is None and not stop.is_set():
                 try:
-                    job = jobs.get_nowait()
+                    job = next_job()
                 except queue.Empty:
                     continue
                 if not isinstance(job, tuple):

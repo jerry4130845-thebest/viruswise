@@ -170,7 +170,7 @@ Name: "{autodesktop}\VirusWise"; Filename: "{app}\VirusWiseLauncher.exe"; Workin
 Name: "{autoprograms}\{cm:VWStandardShortcut}"; Filename: "{app}\VirusWiseLauncher.exe"; Parameters: "--desktop-standard"; WorkingDir: "{app}"; Check: IsFreshMachineMode
 
 [Run]
-Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Description: "{cm:VWOpenVirusWise}"; Flags: postinstall nowait runasoriginaluser skipifsilent unchecked; Check: MayLaunchInstalledApp
+Filename: "{app}\VirusWiseLauncher.exe"; WorkingDir: "{app}"; Description: "{cm:VWOpenVirusWise}"; Flags: postinstall nowait runasoriginaluser skipifsilent unchecked; Check: OfferManualLaunch
 
 [Code]
 #include SafetyInclude

@@ -1,5 +1,3 @@
-import { DOWNLOAD_PERMISSION } from './download_scan.mjs';
-
 const byId = (id) => document.getElementById(id);
 const code = byId('pair-code');
 const visit = byId('visit');
@@ -26,7 +24,7 @@ const errors = {
   invalid_code: '请输入桌面端显示的配对码。', already_paired: '请先清除此浏览器的配对。',
   offline: '无法连接本机 VirusWise，请确认桌面端正在运行。', bad_reply: '桌面端配对响应无效。',
   pair_rejected: '配对未成功，请核对配对码或在桌面端生成新码。',
-  permission: '未授予下载权限，未保存上报选项。', unpaired: '请先配对。', storage: '无法保存设置。',
+  permission: '未授予所选权限，未保存上报选项。', unpaired: '请先配对。', storage: '无法保存设置。',
 };
 
 async function perform(action, success) {
@@ -66,7 +64,10 @@ byId('reporting').addEventListener('submit', (event) => {
   const selection = { type: 'set_reporting', visit: visit.checked, download: download.checked };
   void perform(async () => {
     // Call synchronously from this submit gesture before any await.
-    if (selection.download && !await chrome.permissions.request(DOWNLOAD_PERMISSION)) {
+    const permissions = [];
+    if (selection.visit) permissions.push('webNavigation');
+    if (selection.download) permissions.push('downloads');
+    if (permissions.length && !await chrome.permissions.request({ permissions })) {
       return { ok: false, error: 'permission' };
     }
     return chrome.runtime.sendMessage(selection);

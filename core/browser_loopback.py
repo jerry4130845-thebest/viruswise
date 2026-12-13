@@ -2,10 +2,10 @@
 
 The Windows token check applies to the receiver process. TCP does not identify
 its peer's Windows user or binary: Origin constrains browser callers, while the
-one-time code and bearer token authenticate requests. Nothing is persisted.
+out-of-band code authenticates both sides and derives a GCM key. Nothing is persisted.
 """
 
-import hashlib
+import base64
 import hmac
 import json
 import re
@@ -19,16 +19,18 @@ from http import HTTPStatus
 from urllib.parse import urlsplit
 
 from . import browser_download_ipc as _ipc
+from .browser_crypto import decrypt_event
 
 __all__ = ["Receiver"]
 
 _ADDRESS = ("127.0.0.1", 37653)
 _HOST = "127.0.0.1:37653"
 _ORIGIN = "chrome-extension://jhngpmceggokjfkcjogeehimdphehpio"
-_PAIR = "/v1/pair"
-_EVENT = "/v1/event"
+_PAIR = "/v2/pair"
+_EVENT = "/v2/event"
 _HEADER_MAX = 8192
-_BODY_MAX = 8192
+_BODY_MAX = 11264  # 8192 plaintext bytes plus tag, base64url and envelope
+_SESSION_EVENTS = 65536  # never evict an IV while its key is valid
 _URL_MAX = 4096
 _IO_SECONDS = 1.5
 _QUEUE_LIMIT = 32  # per kind, excluding the one callback already in flight
@@ -36,8 +38,6 @@ _PAIR_SECONDS = 300
 _PAIR_GUESSES = 5
 _HEADER = re.compile(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+")
 _JSON_TYPE = re.compile(r'application/json(?: *; *charset *= *(?:utf-8|"utf-8"))?', re.I)
-_BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43})")
-_CODE = re.compile(r"[0-9]{8}")
 
 
 class _Reject(Exception):
@@ -55,8 +55,24 @@ def _ordinary_identity():
         raise OSError("Could not verify the desktop process identity") from exc
 
 
-def _digest(secret):
-    return hashlib.sha256(secret.encode("ascii")).digest()
+def _encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
+
+
+def _decode(value, size=None):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', value):
+        raise _Reject(400, 'invalid_encoding')
+    try:
+        raw = base64.urlsafe_b64decode(value + '=' * (-len(value) % 4))
+    except ValueError:
+        raise _Reject(400, 'invalid_encoding') from None
+    if (size is not None and len(raw) != size) or _encode(raw) != value:
+        raise _Reject(400, 'invalid_encoding')
+    return raw
+
+
+def _mac(key, text):
+    return hmac.digest(key, text.encode('ascii'), 'sha256')
 
 
 class _Rate:
@@ -164,7 +180,7 @@ class _HTTP(socketserver.BaseRequestHandler):
             with receiver._state:
                 receiver._rates["preflight"].take()
             requested = {v.strip().lower() for v in headers.get("access-control-request-headers", "").split(",")} - {""}
-            allowed = {"content-type"} if target == _PAIR else {"content-type", "authorization"}
+            allowed = {"content-type"}
             private = headers.get("access-control-request-private-network")
             if (body or length not in (None, "0") or headers.get("access-control-request-method") != "POST"
                     or requested - allowed or private not in (None, "true")):
@@ -179,8 +195,8 @@ class _HTTP(socketserver.BaseRequestHandler):
             receiver._require_running()
             receiver._rates[target].take()
             generation = receiver._generation
-            if target == _EVENT:
-                receiver._authorize(headers.get("authorization", ""))
+            if "authorization" in headers:
+                raise _Reject(400, "invalid_request")
         if length is None:
             raise _Reject(411, "length_required")
         if not re.fullmatch(r"0|[1-9][0-9]*", length):
@@ -203,9 +219,8 @@ class _HTTP(socketserver.BaseRequestHandler):
         if not isinstance(data, dict):
             raise _Reject(400, "invalid_request")
         if target == _PAIR:
-            return 200, {"token": receiver._pair(data, generation)}, []
-        receiver._enqueue(data, generation)
-        return 202, {"status": "accepted"}, []
+            return 200, {"proof": receiver._pair(data, generation)}, []
+        return 202, {"proof": receiver._enqueue(data, generation)}, []
 
     def handle(self):
         self.deadline = time.monotonic() + _IO_SECONDS
@@ -218,8 +233,6 @@ class _HTTP(socketserver.BaseRequestHandler):
                 extra.append("Retry-After: 1")
             elif status == 405:
                 extra.append("Allow: POST, OPTIONS")
-            elif status == 401:
-                extra.append("WWW-Authenticate: Bearer")
         except OSError:
             return
         payload = b"" if result is None else json.dumps(result, separators=(",", ":")).encode("ascii")
@@ -246,9 +259,10 @@ class Receiver:
     admission, not callback completion or a scan result.
     """
 
-    def __init__(self, on_download, on_visit):
+    def __init__(self, on_download, on_visit, *, tagged=False):
         if not callable(on_download) or not callable(on_visit):
             raise TypeError("Both browser event callbacks must be callable")
+        self._tagged = tagged
         self._callbacks = {"download": on_download, "visit": on_visit}
         self._queues = {kind: deque() for kind in self._callbacks}
         self._lifecycle = threading.Lock()
@@ -256,7 +270,8 @@ class Receiver:
         self._server = None
         self._workers = []
         self._generation = 0
-        self._code = self._token = None
+        self._code = self._key = None
+        self._seen = set()
         self._expires = self._guesses = 0
 
     def start(self):
@@ -303,25 +318,30 @@ class Receiver:
             self._thread.join()
 
     def new_pairing(self) -> str:
-        """Replace all credentials with a fresh, single-use eight-digit code (five minutes)."""
+        """Replace all credentials with a fresh, single-use 256-bit code (five minutes)."""
         with self._state:
             if self._server is None:
                 raise OSError("Browser event receiver is not started")
             self._invalidate()
-            code = f"{secrets.randbelow(10 ** 8):08d}"
-            self._code = _digest(code)
+            self._code = secrets.token_bytes(32)
             self._expires = time.monotonic() + _PAIR_SECONDS
             self._guesses = _PAIR_GUESSES
-            return code
+            return _encode(self._code)
+
+    @property
+    def generation(self):
+        with self._state:
+            return self._generation
 
     def revoke(self):
-        """Invalidate the current code/token and discard pending events."""
+        """Invalidate the current code/session and discard pending events."""
         with self._state:
             self._invalidate()
 
     def _invalidate(self):
         self._generation += 1
-        self._token = self._code = None
+        self._key = self._code = None
+        self._seen.clear()
         self._expires = self._guesses = 0
         for pending in self._queues.values():
             pending.clear()
@@ -331,29 +351,53 @@ class Receiver:
             raise _Reject(503, "receiver_offline")
 
     def _pair(self, data, generation):
-        code = data.get("code")
-        if data.keys() != {"code"} or not isinstance(code, str) or not _CODE.fullmatch(code):
-            raise _Reject(400, "invalid_request")
+        if data.keys() != {'nonce', 'proof'}:
+            raise _Reject(400, 'invalid_request')
+        nonce = data['nonce']
+        _decode(nonce, 16)
+        proof = _decode(data['proof'], 32)
         with self._state:
             self._require_running()
-            if generation != self._generation or self._code is None or time.monotonic() >= self._expires:
-                raise _Reject(401, "invalid_code")
-            if not hmac.compare_digest(self._code, _digest(code)):
+            if generation != self._generation or self._code is None:
+                raise _Reject(401, 'invalid_code')
+            if time.monotonic() >= self._expires:
+                self._invalidate()
+                raise _Reject(401, 'invalid_code')
+            if not hmac.compare_digest(proof, _mac(self._code, 'client:' + nonce)):
                 self._guesses -= 1
                 if not self._guesses:
-                    self._code = None
-                raise _Reject(401, "invalid_code")
-            token = secrets.token_urlsafe(32)
+                    self._invalidate()
+                raise _Reject(401, 'invalid_code')
+            reply = _encode(_mac(self._code, 'server:' + nonce))
+            key = _mac(self._code, 'session:' + nonce)
             self._invalidate()
-            self._token = _digest(token)
-            return token
+            self._key = key
+            return reply
 
-    def _authorize(self, auth):
-        match = _BEARER.fullmatch(auth)
-        if self._token is None or match is None or not hmac.compare_digest(self._token, _digest(match[1])):
-            raise _Reject(401, "invalid_token")
-
-    def _enqueue(self, data, generation):
+    def _enqueue(self, envelope, generation):
+        if envelope.keys() != {'iv', 'box'}:
+            raise _Reject(400, 'invalid_request')
+        iv = _decode(envelope['iv'], 12)
+        box = _decode(envelope['box'])
+        with self._state:
+            self._require_running()
+            key = self._key
+            if generation != self._generation or key is None:
+                raise _Reject(401, 'invalid_session')
+            if iv in self._seen:
+                raise _Reject(409, 'replay')
+        try:
+            plaintext = decrypt_event(key, iv, box)
+        except ValueError:
+            raise _Reject(401, 'invalid_event') from None
+        except OSError:
+            raise _Reject(503, 'crypto_unavailable') from None
+        try:
+            data = json.loads(plaintext.decode('utf-8'), object_pairs_hook=_unique_object)
+            if not isinstance(data, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise _Reject(400, 'invalid_request') from None
         kind = data.get("kind")
         try:
             if kind == "visit" and data.keys() == {"kind", "url"} and isinstance(data["url"], str):
@@ -366,13 +410,19 @@ class Receiver:
             raise _Reject(400, "invalid_request") from None
         with self._state:
             self._require_running()
-            if generation != self._generation:
-                raise _Reject(401, "invalid_token")
+            if generation != self._generation or key is not self._key:
+                raise _Reject(401, 'invalid_session')
+            if iv in self._seen:
+                raise _Reject(409, 'replay')
+            if len(self._seen) >= _SESSION_EVENTS:
+                raise _Reject(401, 'session_exhausted')
+            self._seen.add(iv)
             pending = self._queues[kind]
             if len(pending) >= _QUEUE_LIMIT:
                 raise _Reject(503, "busy")
             pending.append(value)
             self._state.notify_all()
+            return _encode(_mac(key, "accepted:" + envelope["iv"] + ":" + envelope["box"]))
 
     def _deliver(self, server, kind):
         pending = self._queues[kind]
@@ -383,8 +433,12 @@ class Receiver:
                 if self._server is not server:
                     return
                 value = pending.popleft()
+                generation = self._generation
             try:
-                callback(value)
+                if self._tagged:
+                    callback(value, generation)
+                else:
+                    callback(value)
             except Exception:
                 # A consumer failure must not stop delivery of later events.
                 pass

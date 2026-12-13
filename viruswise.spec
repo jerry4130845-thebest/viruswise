@@ -61,8 +61,7 @@ analysis = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[launcher_source],
-    excludes=['browser_host_bootstrap',
-              'core.browser_loopback', 'core.browser_relay', 'core.download_inbox_session'],
+    excludes=['browser_host_bootstrap'],
     noarchive=False,
 )
 pyz = PYZ(analysis.pure)
