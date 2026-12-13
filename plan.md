@@ -1,3 +1,7 @@
+# P3：3.0.3 Preview 验收包
+
+202c415 + 版本号 3.0.3 preview。installer/viruswise_installer_v3.0.3_preview.exe，69,915,448 字节，SHA-256 caa8d739b4b12fd412595b079ea769ff9bdb701dd6242f0913eacad121890128。归档含 restart_standard，和 3.0.2 构建目录相比路径增删均为零。沿用上版四项隐藏导入警告。待实测覆盖、服务恢复和普通权限重启，未安装或发布。
+
 # P3：3.0.2 Preview 首轮实测
 
 - 用户反馈安装流畅，扩展正常，EICAR 命中，白名单、隔离及主动防御未见异常。覆盖安装、受阻回滚和服务迁移未验。
