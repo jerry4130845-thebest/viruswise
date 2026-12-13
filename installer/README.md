@@ -1,22 +1,48 @@
 # VirusWise 双语离线安装器
 
-同一个 Setup 包含 English 和简体中文，启动时选择语言。下面的三种模式描述的是当前源码，不代表已有预览 EXE 已包含这些功能；安装器不注册或启动防御服务。
+## 快速打包：PowerShell 逐条执行
 
-## 下一版怎么打包
+在 **VirusWise 项目根目录**打开 PowerShell（这里能看到 `viruswise.spec`）。先在 [versions.py](../versions.py) 设置版本和渠道：正式版用 `stable`，预览版用 `preview`。
 
-1. 为目标发行设置 [versions.py](../versions.py) 的 `CURRENT_VERSION` 和 `CURRENT_CHANNEL`；正式用 `stable`，预览用 `preview`。在项目根目录用现有 Windows x64 Python 环境构建完整目录（保留 `VirusWiseLauncher.exe`、`VirusWise.exe` 和同级 `_internal`）。示例版本 2.7.4：
+下面四条命令在**同一个 PowerShell 窗口**里逐条粘贴，每次按一次回车。终端提示「多行粘贴可能导致意外执行」时，点取消，改为只复制一条。不用关闭提醒。
+
+$version = python -c "from versions import CURRENT_VERSION; print(CURRENT_VERSION)"
+$channel = python -c "from versions import CURRENT_CHANNEL; print(CURRENT_CHANNEL)"
+
+python -m PyInstaller --noconfirm --distpath dist --workpath build viruswise.spec
+
+if ($LASTEXITCODE -eq 0) {
+    python -B installer/build.py `
+        --onedir "dist\VirusWise-$version-$channel-windows-x64-local-candidate" `
+        --version $version --channel $channel `
+        --iscc "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" `
+        --chinese-messages "$env:TEMP\viruswise-ChineseSimplified.isl"
+}
 
 ~~~powershell
-python -m PyInstaller --distpath dist --workpath build viruswise.spec
+$version = python -c "from versions import CURRENT_VERSION; print(CURRENT_VERSION)"
 ~~~
-
-2. 用同一套脚本编译中英双语 Setup。ISCC 已安装到本机当前用户目录。简体中文使用 [Inno 官方语言文件](https://jrsoftware.org/files/istrans/)，下载一次后保存在固定位置就能复用；英文使用编译器自带的 Default.isl。
 
 ~~~powershell
-python -B installer/build.py --onedir 'dist\VirusWise-2.7.4-stable-windows-x64-local-candidate' --version 2.7.4 --channel stable --iscc "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" --chinese-messages 'C:\path\to\ChineseSimplified.isl'
+$channel = python -c "from versions import CURRENT_CHANNEL; print(CURRENT_CHANNEL)"
 ~~~
 
-预览版用 `CURRENT_CHANNEL = "preview"` 重新构建 onedir，传入对应的 `dist\VirusWise-2.7.4-preview-windows-x64-local-candidate` 与 `--channel preview`；`--version 2.7.4` 不变，不带 v 或渠道后缀。
+~~~powershell
+python -m PyInstaller --noconfirm --distpath dist --workpath build viruswise.spec
+~~~
+
+**等第三条构建成功后**，再运行第四条：
+
+~~~powershell
+python -B installer/build.py --onedir "dist\VirusWise-$version-$channel-windows-x64-local-candidate" --version $version --channel $channel --iscc "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" --chinese-messages "$env:TEMP\viruswise-ChineseSimplified.isl"
+~~~
+
+成品在 `installer/`，正式版为 `viruswise_installer_v<版本>.exe`，预览版会加 `_preview`。这些命令只打包，不安装或上传。
+
+## 构建说明
+
+同一个 Setup 含 English 和简体中文。上面的命令使用当前用户安装的 Inno Setup 6；如果清空了临时目录，从 [Inno 官方语言页](https://jrsoftware.org/files/istrans/) 获取简体中文语言文件，并把最后一条的 `--chinese-messages` 改为它的实际路径。
+
 
 构建脚本只接受可信的、已完成的 onedir。它不下载或运行载荷，也不以当前源码或目录名推断身份。脚本从两个 EXE 的内置 PE 资源读取实际构建版本及渠道，任一个缺失、格式错误或不匹配都在调用 ISCC 之前失败。旧 onedir 缺少身份资源，须重新构建，不能靠重命名变更渠道。此检查防止混用候选，不替代可信发布签名。
 
