@@ -1,0 +1,62 @@
+name: VirusWise Windows x64
+
+'on':
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'build'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Install build dependencies
+        run: >-
+          python -m pip install setuptools==65.5.0 pyinstaller==6.20.0
+          pyinstaller-hooks-contrib==2026.4 nicegui==4.1.0 pywebview==6.2.1
+          pythonnet==3.2.1 pywin32==311 psutil==7.2.2 win10toast==0.9
+          requests==2.33.1 pillow==12.2.0
+      - name: Build application
+        run: python -m PyInstaller --noconfirm --distpath dist --workpath build viruswise.spec
+      - name: Compile bilingual installer
+        run: |
+          $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'
+          $iscc = Join-Path $inno 'ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $lang = Join-Path $inno 'Languages/ChineseSimplified.isl'
+          if (!(Test-Path $lang)) {
+            $lang = Join-Path $env:RUNNER_TEMP 'ChineseSimplified.isl'
+            Invoke-WebRequest 'https://raw.githubusercontent.com/jrsoftware/issrc/refs/heads/main/Files/Languages/ChineseSimplified.isl' -OutFile $lang
+            if ((Get-FileHash $lang).Hash -ne 'e0b0b350e2245f3c5e65586dfe43d574f6e7f06f2261149aba284954b3fc9a8d') {
+              throw 'Unexpected ChineseSimplified.isl SHA-256'
+            }
+          }
+          $version, $channel = python -B -c "from versions import CURRENT_VERSION, CURRENT_CHANNEL; print(CURRENT_VERSION); print(CURRENT_CHANNEL)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = "dist/VirusWise-$version-$channel-windows-x64-local-candidate"
+          python -B installer/build.py --onedir $dir --version $version --channel $channel --iscc $iscc --chinese-messages $lang
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = Get-Item installer/viruswise_installer_v*.exe
+          "$( (Get-FileHash $exe.FullName).Hash )  $($exe.Name)" | Set-Content installer/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v6
+        with:
+          name: VirusWise-Windows-x64
+          path: |
+            installer/viruswise_installer_v*.exe
+            installer/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -30,6 +30,29 @@ class BehaviorWindow:
         self._seen = set()
         self._active = {}
         self._scores = {}
+        self._batches = {}
+        self._batch_expiry = []
+        self.batch_trigger = None
+
+    def _batch(self, process, kind, digest, timestamp, now, limit, seconds):
+        while self._batch_expiry and self._batch_expiry[0][0] <= now:
+            deadline, key, path = heapq.heappop(self._batch_expiry)
+            paths = self._batches.get(key)
+            if paths and paths.get(path) == deadline:
+                del paths[path]
+                if not paths:
+                    del self._batches[key]
+        if kind not in ('delete', 'modify') or timestamp + seconds <= now:
+            return
+        key = process, kind
+        paths = self._batches.setdefault(key, {})
+        deadline = timestamp + seconds
+        if deadline <= paths.get(digest, 0):
+            return
+        paths[digest] = deadline
+        heapq.heappush(self._batch_expiry, (deadline, key, digest))
+        if len(paths) >= limit:
+            self.batch_trigger = kind
 
     def _expire(self, now: float) -> None:
         # A heap allows late arrivals without relying on delivery order.
@@ -47,11 +70,14 @@ class BehaviorWindow:
 
     def record(
         self, pid: int, created: float, record_id: int, timestamp: float,
-        kind: str, path: str, *, now: float,
+        kind: str, path: str, *, now: float, batch_kind=None, limit=5, seconds=1,
     ) -> tuple[int, int] | None:
         """Return (score, newly crossed threshold), or None for ignored input."""
+        self.batch_trigger = None
         if (
-            not _valid_process(pid, created)
+            type(limit) is not int or not 1 <= limit <= 512
+            or type(seconds) is not int or not 1 <= seconds <= 60
+            or not _valid_process(pid, created)
             or type(record_id) is not int or not 0 < record_id < 2**64
             or not _valid_time(timestamp) or not _valid_time(now)
             or now < self._now or not created <= timestamp <= now
@@ -74,9 +100,12 @@ class BehaviorWindow:
         # Consume even suppressed IDs so they cannot score after reset.
         self._seen.add(record_id)
         heapq.heappush(self._expiry, (timestamp, record_id, process, action))
+        # Independent time window: repeated paths can refresh batch membership
+        # without earning any more points. Event IDs are still consumed once.
+        self._batch(process, batch_kind, action[1], timestamp, now, limit, seconds)
         active = self._active.setdefault(process, {})
         if action in active:
-            return None
+            return (self._scores[process], 0) if self.batch_trigger else None
 
         active[action] = record_id
         previous = self._scores.get(process, 0)
@@ -89,5 +118,7 @@ class BehaviorWindow:
         """Clear one process's score and path keys, retaining replay protection."""
         if _valid_process(pid, created):
             process = (pid, created)
+            for kind in ('delete', 'modify'):
+                self._batches.pop((process, kind), None)
             self._active.pop(process, None)
             self._scores.pop(process, None)

@@ -93,7 +93,8 @@ def _decision_window(root, behavior, item):
     window.title('VirusWise · 已暂时挂起进程')
     window.attributes('-topmost', True)
     window.configure(bg=ALERT_SURFACE)
-    kind = {'modify': '修改受保护文件', 'delete': '删除受保护文件', 'system_write': '改动系统关键路径'}[item.kind]
+    kind = {'modify': '修改受保护文件', 'delete': '删除受保护文件', 'system_write': '改动系统关键路径',
+            'batch_delete': '批量删除达到阈值', 'batch_modify': '批量修改达到阈值'}[item.kind]
     started = datetime.fromtimestamp(item.created).strftime('%H:%M:%S')
     tk.Label(window, text=f'{item.score} 分 · {kind}', bg=ALERT_SURFACE, fg=ALERT_INK,
              font=(ALERT_FONT, 14, 'bold')).pack(anchor='w', padx=18, pady=(16, 6))

@@ -160,21 +160,27 @@ class DesktopBehavior:
             return
         with verified_pause_handle(event.pid, expected_creation=created, expected_image=event.image) as pinned:
             result = self.window.record(event.pid, created, event.record_id, event.timestamp,
-                                        kind, event.path, now=now)
-            if not result or not result[1]:
+                                        kind, event.path, now=now, batch_kind=event.kind,
+                                        limit=(policy.get('threshold', 5) if event.kind == 'delete'
+                                               else policy.get('modify_threshold', 10)),
+                                        seconds=policy.get('window_seconds', 1))
+            batch = self.window.batch_trigger
+            if not result or not (batch or result[1]):
                 return
             score, level = result
             entry = whitelist.fingerprint(event.image, self.stop, deadline=monotonic() + 2)
             if any(e.hash == entry.hash for e in whitelist.load_entries()):
                 self.window.reset(event.pid, created)
                 return
-            main_log(f'行为积分 · {entry.name}（PID {event.pid}）{score} 分：' +
-                     {20: '提醒', 50: '高风险', 80: '达到暂停阈值'}[level])
-            if level != 80 or self.stop.is_set() or service != _service_id() or read_file_policy() != policy:
+            reason = ({'delete': '批量删除', 'modify': '批量修改'}[batch] if batch else
+                      {20: '提醒', 50: '高风险', 80: '达到积分暂停阈值'}[level])
+            main_log(f'主动防御 · {entry.name}（PID {event.pid}）{score} 分：{reason}')
+            if (not batch and level != 80) or self.stop.is_set() or service != _service_id() or read_file_policy() != policy:
                 return
             if not 0 <= time() - event.timestamp <= 5 or _candidate(event, self.windows) != created:
                 return
-            notice = Notice(uuid4().hex, event.pid, created, entry, score, kind, monotonic() + 30)
+            notice = Notice(uuid4().hex, event.pid, created, entry, score,
+                            'batch_' + batch if batch else kind, monotonic() + 30)
             try:
                 self._pause(notice, pinned, service)
             except Exception:

@@ -50,18 +50,21 @@ def _clean_paths(paths):
     return sorted(clean)
 
 
-def _policy(roots, watch_delete, watch_modify, threshold, *, files=()):
+def _policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), modify_threshold=10, window_seconds=1):
     if (not isinstance(roots, (list, tuple)) or not isinstance(files, (list, tuple))
             or len(roots) + len(files) > MAX_ROOTS
             or type(watch_delete) is not bool or type(watch_modify) is not bool
-            or type(threshold) is not int or not 1 <= threshold <= 512):
+            or type(threshold) is not int or not 1 <= threshold <= 512
+            or type(modify_threshold) is not int or not 1 <= modify_threshold <= 512
+            or type(window_seconds) is not int or not 1 <= window_seconds <= 60):
         raise ValueError('Invalid file monitoring settings')
     roots, files = _clean_paths(roots), _clean_paths(files)
     if any(any(_below(root, parent) for parent in roots) for root in roots):
         raise ValueError('Remove overlapping directories')
     if set(roots).intersection(files) or any(_below(path, file) for file in files for path in roots + files):
         raise ValueError('A protected file cannot be used as a directory')
-    return dict(roots=roots, files=files, watch_delete=watch_delete, watch_modify=watch_modify, threshold=threshold)
+    return dict(roots=roots, files=files, watch_delete=watch_delete, watch_modify=watch_modify,
+                threshold=threshold, modify_threshold=modify_threshold, window_seconds=window_seconds)
 
 
 def read_file_policy():
@@ -75,7 +78,8 @@ def read_file_policy():
             raise
         return _policy([], True, True, 5)
     data = json.loads(blob)
-    if not isinstance(data, dict) or set(data) not in (_POLICY_FIELDS, _POLICY_FIELDS | {'files'}):
+    if (not isinstance(data, dict) or not _POLICY_FIELDS <= data.keys()
+            or data.keys() - _POLICY_FIELDS - {'files', 'modify_threshold', 'window_seconds'}):
         raise ValueError('Invalid file monitoring policy schema')
     return _policy(**data)
 
@@ -122,8 +126,10 @@ def _pin_policy(policy, stack, *, allow_missing_files=False):
                     raise ValueError('Protected files cannot have multiple hard links')
 
 
-def save_file_policy(roots, watch_delete, watch_modify, threshold, *, files=()):
-    policy = _policy(roots, watch_delete, watch_modify, threshold, files=files)
+def save_file_policy(roots, watch_delete, watch_modify, threshold=5, *, files=(),
+                     modify_threshold=10, window_seconds=1):
+    policy = _policy(roots, watch_delete, watch_modify, threshold, files=files,
+                     modify_threshold=modify_threshold, window_seconds=window_seconds)
     with ExitStack() as stack:
         with _key(write=True, validate=lambda: _pin_policy(policy, stack)) as (api, con, key):
             blob = json.dumps(policy, ensure_ascii=False).encode('utf-8')
@@ -149,8 +155,7 @@ class FileObservation:
         self._dropped = 0
         self._state = 'idle'
         self._policy = None
-        self._threshold = 5
-        self._deletions = deque()
+        self._batches = {'deleted': {}, 'modified': {}}
 
     def start(self):
         try:
@@ -162,7 +167,6 @@ class FileObservation:
             from core.active_defense import _DirectoryWatch
             from core.clamav import _windows_path
 
-            self._threshold = p['threshold']
             _pin_policy(p, self._pins, allow_missing_files=True)
             self._state = 'observing'
             protected_files = frozenset(files)
@@ -195,9 +199,9 @@ class FileObservation:
             return
         path = ntpath.normcase(path)
         if _below(path, watch_root) and (path in files or any(_below(path, root) for root in roots)):
-            self._record(kind)
+            self._record(kind, path)
 
-    def _record(self, kind):
+    def _record(self, kind, path=None):
         with self._lock:
             if self._state not in ('observing', 'interrupted') or kind not in ('modified', 'deleted', 'monitor_error'):
                 return
@@ -205,14 +209,24 @@ class FileObservation:
             count = 1
             if kind == 'monitor_error':
                 self._state = 'interrupted'
-            elif kind == 'deleted':
-                while self._deletions and elapsed - self._deletions[0] >= 5:
-                    self._deletions.popleft()
-                self._deletions.append(elapsed)
-                if len(self._deletions) < self._threshold:
+                for batch in self._batches.values():
+                    batch.clear()
+            else:
+                policy = self._policy
+                deleting = kind == 'deleted'
+                if not path or not policy or not policy['watch_delete' if deleting else 'watch_modify']:
                     return
-                count = len(self._deletions)
-                self._deletions.clear()
+                # A directory notification has no process identity. Count distinct
+                # paths for anonymous history only, never for process enforcement.
+                batch = self._batches[kind]
+                while batch and elapsed - next(iter(batch.values())) >= policy['window_seconds']:
+                    del batch[next(iter(batch))]
+                batch.pop(path, None)
+                batch[path] = elapsed
+                if len(batch) < policy['threshold' if deleting else 'modify_threshold']:
+                    return
+                count = len(batch)
+                batch.clear()
             if self._rows and self._rows[-1]['kind'] == kind and self._rows[-1]['time'] == now:
                 self._rows[-1]['count'] = min(2**31-1, self._rows[-1]['count'] + count)
                 return
@@ -228,7 +242,8 @@ class FileObservation:
         with self._lock:
             self._state = 'closed'
             self._rows.clear()
-            self._deletions.clear()
+            for batch in self._batches.values():
+                batch.clear()
         for watcher in self._watches:
             watcher.stop_event.set()
         try:

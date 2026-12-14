@@ -40,7 +40,8 @@ _SERVICE_INSTALL_LOCATION = '请从本机固定磁盘上由管理员保护的正
 _SERVICE_PROVISION_ACTIONS = ('install', 'uninstall')
 _HISTORY_LIMIT = 32
 _MAX_POLICY_ROOTS = 8
-_MAX_DELETE_THRESHOLD = 512
+_MAX_BATCH_THRESHOLD = 512
+_MAX_BATCH_SECONDS = 60
 _FILE_STATES = {
     'idle': '未启动', 'observing': '正在观察', 'disabled': '未启用', 'failed': '观察失败',
     'interrupted': '观察已中断', 'closed': '已停止',
@@ -335,7 +336,15 @@ class DefensePage:
             with ui.row().classes('flex-wrap items-center gap-3'):
                 self._policy_delete = ui.checkbox('观察删除活动', on_change=self._policy_changed)
                 self._policy_modify = ui.checkbox('观察修改活动', on_change=self._policy_changed)
-                self._policy_threshold = ui.number('批量删除阈值', min=1, max=_MAX_DELETE_THRESHOLD, step=1, precision=0, on_change=self._policy_changed)
+            ui.label('同一进程在统计窗口内删除、修改的不同文件分别计数。确认进程身份后，任一项达标即可触发挂起，'
+                     '不必等积分达到 80 分。').classes(_TEXT_STYLE)
+            with ui.row().classes('flex-wrap items-center gap-3'):
+                self._policy_threshold = ui.number('批量删除阈值（个）', value=5, min=1, max=_MAX_BATCH_THRESHOLD,
+                                                   step=1, on_change=self._policy_changed)
+                self._policy_modify_threshold = ui.number('批量修改阈值（个）', value=10, min=1, max=_MAX_BATCH_THRESHOLD,
+                                                          step=1, on_change=self._policy_changed)
+                self._policy_window_seconds = ui.number('统计窗口（秒）', value=1, min=1, max=_MAX_BATCH_SECONDS,
+                                                        step=1, on_change=self._policy_changed)
 
     def _can_edit_policy(self):
         return (self._session_available() and _service_admin() and self._policy_loaded
@@ -348,7 +357,7 @@ class DefensePage:
         self._policy_add.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
         self._policy_add_file.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
         for control in (self._policy_delete, self._policy_modify, self._policy_threshold,
-                        *self._policy_remove_buttons):
+                        self._policy_modify_threshold, self._policy_window_seconds, *self._policy_remove_buttons):
             control.set_enabled(enabled)
 
     def _show_policy_roots(self):
@@ -368,11 +377,16 @@ class DefensePage:
             raise ValueError('Invalid file policy')
         roots = result.get('roots')
         files = result.get('files', ())
-        watch_delete, watch_modify, threshold = (result.get(key) for key in ('watch_delete', 'watch_modify', 'threshold'))
+        watch_delete, watch_modify = result.get('watch_delete'), result.get('watch_modify')
+        threshold = result.get('threshold', 5)
+        modify_threshold = result.get('modify_threshold', 10)
+        window_seconds = result.get('window_seconds', 1)
         if (not isinstance(roots, (list, tuple)) or len(roots) > _MAX_POLICY_ROOTS
                 or not isinstance(files, (list, tuple)) or len(roots) + len(files) > _MAX_POLICY_ROOTS
                 or not all(isinstance(root, str) and root for root in (*roots, *files))
-                or type(watch_delete) is not bool or type(watch_modify) is not bool or type(threshold) is not int):
+                or type(watch_delete) is not bool or type(watch_modify) is not bool
+                or any(type(n) is not int or not 1 <= n <= _MAX_BATCH_THRESHOLD for n in (threshold, modify_threshold))
+                or type(window_seconds) is not int or not 1 <= window_seconds <= _MAX_BATCH_SECONDS):
             raise ValueError('Invalid file policy')
         self._policy_roots = list(roots)
         self._policy_files = list(files)
@@ -381,9 +395,13 @@ class DefensePage:
             self._policy_delete.set_value(watch_delete)
             self._policy_modify.set_value(watch_modify)
             self._policy_threshold.set_value(threshold)
+            self._policy_modify_threshold.set_value(modify_threshold)
+            self._policy_window_seconds.set_value(window_seconds)
         finally:
             self._policy_syncing = False
-        self._policy_saved = result
+        self._policy_saved = dict(roots=list(roots), files=list(files), watch_delete=watch_delete,
+                                  watch_modify=watch_modify, threshold=threshold,
+                                  modify_threshold=modify_threshold, window_seconds=window_seconds)
         self._show_policy_roots()
         self._policy_loaded = True
 
@@ -474,14 +492,19 @@ class DefensePage:
                 or not self._policy_loaded or self._policy_busy):
             return
         threshold = self._policy_threshold.value
+        modify_threshold = self._policy_modify_threshold.value
+        window_seconds = self._policy_window_seconds.value
         watch_delete, watch_modify = self._policy_delete.value, self._policy_modify.value
-        if (type(threshold) not in (int, float) or not 1 <= threshold <= _MAX_DELETE_THRESHOLD or threshold % 1 != 0
+        limits = ((threshold, _MAX_BATCH_THRESHOLD), (modify_threshold, _MAX_BATCH_THRESHOLD),
+                  (window_seconds, _MAX_BATCH_SECONDS))
+        if (any(type(n) not in (int, float) or not 1 <= n <= limit or n % 1 for n, limit in limits)
                 or type(watch_delete) is not bool or type(watch_modify) is not bool):
-            self._policy_status.set_text('请输入有效的整数阈值并检查活动选项。')
+            self._policy_status.set_text('删除和修改阈值须为 1–512 的整数，统计窗口须为 1–60 秒的整数。')
             return
         draft = dict(roots=list(self._policy_roots), files=list(self._policy_files),
-                     watch_delete=watch_delete, watch_modify=watch_modify, threshold=int(threshold))
-        if self._policy_saved is not None and draft == {**self._policy_saved, 'files': list(self._policy_saved.get('files', ()))}:
+                     watch_delete=watch_delete, watch_modify=watch_modify, threshold=int(threshold),
+                     modify_threshold=int(modify_threshold), window_seconds=int(window_seconds))
+        if draft == self._policy_saved:
             self._policy_status.set_text('已保存文件策略。')
             return
         self._policy_busy = True

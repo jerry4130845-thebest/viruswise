@@ -15,6 +15,8 @@ _IDS = (13, 14, 24, 26)  # Cleanup, Close, OperationEnd, DeletePath
 # OperationEnd: FILEIO | OP_END; DeletePath: DELETE_PATH. The channel
 # keyword (bit 63) is shared by unrelated events and is not requested.
 _KEYWORDS = 0x20 | 0x40 | 0x400
+_WRITE_IDS = (12, 13, 14, 16)  # Create, Cleanup, Close, Write
+_WRITE_KEYWORDS = 0x20 | 0x80 | 0x200
 _EVENT_FILTER_TYPE_EVENT_ID = 0x80000200
 _INVALID_TRACE = _U64(-1).value
 
@@ -106,7 +108,7 @@ def _api():
 
 
 @contextmanager
-def capture(callback, *, flush_ms=0):
+def capture(callback, *, flush_ms=0, writes=False, delete_only=False):
     """Yield counters, final after exit. The consumer thread calls callback
     with (event_id, version, pid, tid, raw_qpc, payload_bytes); keep it fast.
     Startup errors raise OSError. Callback failures are counted, not retried.
@@ -120,8 +122,14 @@ def capture(callback, *, flush_ms=0):
     stats = dict(events_lost=0, buffers_lost=0, errors=0)
     name = 'VirusWise-' + uuid.uuid4().hex
     provider = _GUID.from_buffer_copy(_PROVIDER)
-    ids = _EventIds(1, 0, len(_IDS), _IDS)
-    desc = _Filter(C.addressof(ids), C.sizeof(ids), _EVENT_FILTER_TYPE_EVENT_ID)
+    selected, keywords = (_WRITE_IDS, _WRITE_KEYWORDS) if writes else (_IDS, _KEYWORDS)
+    if delete_only:
+        if writes:
+            raise ValueError('incompatible event filters')
+        selected, keywords = (26,), 0x400
+    ids = _EventIds(1, 0, len(selected), selected)
+    size = _EventIds.Events.offset + C.sizeof(_U16) * len(selected)
+    desc = _Filter(C.addressof(ids), size, _EVENT_FILTER_TYPE_EVENT_ID)
     params = _EnableParams(Version=2, EnableFilterDesc=C.pointer(desc), FilterDescCount=1)
     storage = _SessionBuffer()
     props = storage.props
@@ -137,7 +145,7 @@ def capture(callback, *, flush_ms=0):
         try:
             record = ptr.contents
             header = record.EventHeader
-            if header.Id not in _IDS or bytes(header.ProviderId) != _PROVIDER:
+            if header.Id not in selected or bytes(header.ProviderId) != _PROVIDER:
                 return
             if header.Flags & 0x20:  # EVENT_HEADER_FLAG_32_BIT_HEADER
                 raise ValueError('unexpected 32-bit payload')
@@ -174,7 +182,7 @@ def capture(callback, *, flush_ms=0):
         if consumer.value == _INVALID_TRACE:
             raise C.WinError(C.get_last_error())
         worker.start()
-        status = api.EnableTraceEx2(session, C.byref(provider), 1, 5, _KEYWORDS,
+        status = api.EnableTraceEx2(session, C.byref(provider), 1, 5, keywords,
                                     0, 5000, C.byref(params))
         if status:
             raise C.WinError(status)
