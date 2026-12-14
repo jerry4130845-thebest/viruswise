@@ -85,6 +85,7 @@ class _SetupTask:
     cancel: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     progress: str = ''
+    resume: tuple | None = None
 
     def report(self, message):
         with self.lock:
@@ -95,7 +96,9 @@ def _run_startup_probe(cancel):
     if cancel.is_set():
         return None
     try:
-        return probe_local_clamav(clamav_paths(load_config(strict=True)), cancel_event=cancel)
+        saved = clamav_paths(load_config(strict=True))
+        result = probe_local_clamav(saved, cancel_event=cancel)
+        return dict(result, configured=bool(saved.get('engine_dir')))
     except Exception:
         return dict(status='failed', message='无法检查 ClamAV 本地文件；扫描时将重新检查。')
 
@@ -163,7 +166,8 @@ def _run_scan(task):
         if task.cancel.is_set() or info['status'] == 'cancelled':
             return dict(status='cancelled', message='扫描已取消。')
         if info['status'] != 'ready':
-            return dict(status='unavailable', message=info.get('message') or '未找到可用的 ClamAV。')
+            return dict(status='unavailable', initialization=info['status'],
+                        message=info.get('message') or '未找到可用的 ClamAV。')
 
         scope = task.mode if task.mode in ('full', 'custom') else None
         timeout = 43200 if scope else 7200
@@ -321,6 +325,8 @@ class ScanPage:
                 with ui.row().classes('items-center'):
                     self._custom_paths = ui.button('设置引擎与病毒库位置', icon='settings',
                                                    on_click=self._configure_paths).props('outline')
+                    self._offer_setup = False
+                    self._resume_scan = None
                     self._deploy = ui.button('部署 ClamAV', icon='download', on_click=self._request_deploy)
                     self._setup_stop = ui.button('取消 ClamAV 准备', on_click=self._cancel_setup).props('flat')
                 self._custom_paths.set_visibility(self._restricted_reason is None)
@@ -362,11 +368,11 @@ class ScanPage:
                     ui.button('返回', on_click=self._full_dialog.close).props('flat')
                     ui.button('确认全盘扫描', on_click=self._confirm_full)
             with ui.dialog().props('persistent') as self._deploy_dialog, ui.card().classes('vw-card'):
-                ui.label('确认部署 ClamAV').classes('text-lg font-medium')
+                self._deploy_title = ui.label('确认部署 ClamAV').classes('text-lg font-medium')
                 ui.label('优先验证现有安装和本机缓存；缺失时可能联网获取官方引擎和病毒库。'
                          '只发布通过检查的组件，不覆盖现有文件，也不上传扫描目标。')
                 with ui.row().classes('w-full justify-end'):
-                    ui.button('返回', on_click=self._deploy_dialog.close).props('flat')
+                    ui.button('不安装', on_click=self._decline_deploy).props('flat')
                     ui.button('确认部署', on_click=self._confirm_deploy)
             with ui.dialog() as self._details_dialog, ui.card().classes('vw-card w-full max-w-2xl'):
                 ui.label('ClamAV 扫描详情').classes('text-lg font-medium')
@@ -400,6 +406,7 @@ class ScanPage:
         result = await asyncio.to_thread(_run_startup_probe, cancel)
         if result and not self._closing and not cancel.is_set() and client.has_socket_connection:
             self._engine_status = result['status']
+            self._offer_setup = result['status'] == 'missing' and not result.get('configured')
             self._engine.set_text(result['message'])
             self._controls()
 
@@ -418,7 +425,7 @@ class ScanPage:
         idle = not (self._closing or self._picking or self.busy)
         available = self._can_start()
         self._custom_paths.set_enabled(available)
-        self._deploy.set_visibility(self._restricted_reason is None and self._engine_status != 'ready')
+        self._deploy.set_visibility(self._restricted_reason is None and self._offer_setup and not self.busy)
         self._deploy.set_text('准备病毒库' if self._engine_status == 'database_missing' else '部署 ClamAV')
         self._deploy.set_enabled(available)
         self._setup_stop.set_visibility(self._setup_task is not None)
@@ -539,23 +546,31 @@ class ScanPage:
         self._begin_setup((engine[0], database[0]))
 
     def _request_deploy(self):
-        if self._can_start() and self._engine_status != 'ready':
+        if self._can_start() and self._offer_setup:
+            self._deploy_title.set_text('确认部署 ClamAV')
             self._deploy_dialog.open()
+
+    def _decline_deploy(self):
+        self._resume_scan = None
+        self._deploy_dialog.close()
+        self._offer_setup = True
+        self._controls()
 
     def _confirm_deploy(self):
         if not self._deploy_dialog.value:
             return
         self._deploy_dialog.close()
+        resume, self._resume_scan = self._resume_scan, None
         if self._engine_status != 'ready':
-            self._begin_setup()
+            self._begin_setup(resume=resume)
 
-    def _begin_setup(self, paths=None):
+    def _begin_setup(self, paths=None, *, resume=None):
         if not self._can_start():
             return
         self._cancel_startup_probe()
         self._engine_status = None
         self._full_dialog.close()
-        self._setup_task = task = _SetupTask(paths)
+        self._setup_task = task = _SetupTask(paths, resume=resume)
         self._engine.set_text('正在准备 ClamAV…' if paths is None else '正在离线验证引擎和病毒库…')
         self._setup_worker = asyncio.create_task(asyncio.to_thread(_run_setup, task))
         self._controls()
@@ -578,7 +593,11 @@ class ScanPage:
                 self._engine.set_text(f"{result['message']} · 引擎：{result['engine_dir']} · 病毒库：{result['database_dir']}")
             else:
                 self._engine.set_text(result.get('message') or '未能准备 ClamAV。')
+            if task.paths is None or self._engine_status == 'ready':
+                self._offer_setup = self._engine_status != 'ready'
             self._controls()
+            if task.resume and self._engine_status == 'ready' and not task.cancel.is_set():
+                self._begin(*task.resume)
             return
         if not task.cancel.is_set():
             with task.lock:
@@ -617,10 +636,11 @@ class ScanPage:
             return
         self._cancel_startup_probe()
         self._engine_status = None
+        self._resume_scan = None
         self._deploy_dialog.close()
         self._task = task = _ScanTask(mode, target, verify_signatures=bool(self._signature_option.value))
-        self._engine.set_text('正在检查现有 ClamAV 安装…')
-        self._phase.set_text('正在准备扫描')
+        self._engine.set_text('正在验证 ClamAV 引擎和病毒库…')
+        self._phase.set_text('正在初始化 ClamAV…')
         self._bar.set_value(0)
         self._bar.props('indeterminate')
         self._progress_counts.set_text('')
@@ -712,7 +732,18 @@ class ScanPage:
             self._timer.deactivate()
             self._task = self._worker = None
             self._close_archive()
-            self._finish(worker.result(), prediction=task.prediction, mode=task.mode)
+            outcome = worker.result()
+            missing = outcome.get('initialization')
+            prompt = missing in ('missing', 'database_missing') and not task.cancel.is_set()
+            if prompt or self._engine_status == 'ready':
+                self._offer_setup = False
+            self._finish(outcome, prediction=task.prediction, mode=task.mode)
+            if prompt:
+                self._engine_status = missing
+                self._resume_scan = (task.mode, task.target)
+                component = '病毒库' if missing == 'database_missing' else 'ClamAV 引擎'
+                self._deploy_title.set_text(f'未找到{component}，是否安装并继续扫描？')
+                self._deploy_dialog.open()
         elif request and not task.cancel.is_set() and time.monotonic() < request.deadline:
             self._show_archive(task.id, request)
 
