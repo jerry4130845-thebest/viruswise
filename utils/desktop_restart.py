@@ -35,17 +35,29 @@ def _create_standard(token, ticket):
                        ctypes.POINTER(_Startup), ctypes.POINTER(_Process)]
     create.restype = wintypes.BOOL
     target = Path(sys.executable).absolute()
-    command = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(target), '--desktop-standard']))
+    command = subprocess.list2cmdline([str(target), '--desktop-standard'])
     env = win32profile.CreateEnvironmentBlock(token, False)
     env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
     env['VIRUSWISE_STANDARD_HANDOFF'] = ticket
     block = ctypes.create_unicode_buffer(''.join(f'{k}={env[k]}\0' for k in sorted(env, key=str.upper)))
     startup = _Startup(cb=ctypes.sizeof(_Startup), desktop=r'winsta0\default')
     info = _Process()
-    if not create(int(token), 0, str(target), command,
-                  subprocess.CREATE_NO_WINDOW | win32con.CREATE_UNICODE_ENVIRONMENT,
-                  block, str(target.parent), ctypes.byref(startup), ctypes.byref(info)):
-        raise ctypes.WinError(ctypes.get_last_error())
+    def launch(directory):
+        # CreateProcessWithTokenW may modify its command-line buffer even on failure.
+        buffer = ctypes.create_unicode_buffer(command)
+        return create(int(token), 0, str(target), buffer,
+                      subprocess.CREATE_NO_WINDOW | win32con.CREATE_UNICODE_ENVIRONMENT,
+                      block, directory, ctypes.byref(startup), ctypes.byref(info))
+
+    if not launch(str(target.parent)):
+        error = ctypes.get_last_error()
+        if error != 267:  # ERROR_DIRECTORY
+            raise ctypes.WinError(error)
+        # Only change the starting directory. The installed desktop sets its own
+        # cwd before rendering; never fall back to a user-writable temp directory.
+        if not launch(win32api.GetSystemDirectory()):
+            error = ctypes.get_last_error()
+            raise ctypes.WinError(error, f'安装目录启动失败（267），系统目录重试失败：{ctypes.FormatError(error)}')
     win32api.CloseHandle(info.thread)
     return info.process
 

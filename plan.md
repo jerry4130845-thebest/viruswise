@@ -1,5 +1,7 @@
 # P3：3.0.3 Preview 验收包
 
+实测反馈：用户确认 taskkill 中断后能识别并回滚，升级完成。点击普通权限重启报 Windows 267，旧窗口保留。utils/desktop_restart.py 仅在创建进程返回 267 时改用系统工作目录重试一次。模拟首次成功、重试成功、连续 267 和拒绝访问均通过，未打包，实际根因仍待确认。
+
 202c415 + 版本号 3.0.3 preview。installer/viruswise_installer_v3.0.3_preview.exe，69,915,448 字节，SHA-256 caa8d739b4b12fd412595b079ea769ff9bdb701dd6242f0913eacad121890128。归档含 restart_standard，和 3.0.2 构建目录相比路径增删均为零。沿用上版四项隐藏导入警告。待实测覆盖、服务恢复和普通权限重启，未安装或发布。
 
 # P3：3.0.2 Preview 首轮实测
