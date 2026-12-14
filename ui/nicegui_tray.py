@@ -6,7 +6,34 @@ import sys
 
 _LOG = logging.getLogger(__name__)
 _UNAVAILABLE = '无法收进系统托盘，主窗口将保持打开。可在设置中选择「直接退出」。'
-__all__ = ['install_tray']
+__all__ = ['install_tray', 'notify_changes']
+
+
+def notify_changes(message, stop):
+    """A transient Shell icon also works when the native form has no tray icon."""
+    from threading import Thread
+
+    def show():
+        try:
+            import win32con
+            import win32gui as gui
+            # Message-only window owned by this worker, independent of the native form.
+            hwnd = gui.CreateWindow('STATIC', 'VirusWise', 0, 0, 0, 0, 0, -3, 0, 0, None)
+            try:
+                icon = gui.LoadIcon(0, win32con.IDI_INFORMATION)
+                gui.Shell_NotifyIcon(gui.NIM_ADD, (hwnd, 1, gui.NIF_ICON | gui.NIF_TIP, 0, icon, 'VirusWise'))
+                try:
+                    gui.Shell_NotifyIcon(gui.NIM_MODIFY, (hwnd, 1, gui.NIF_INFO, 0, icon, 'VirusWise',
+                                                         message[:125], 10000, 'VirusWise · 软件变更', 1))
+                    stop.wait(12)
+                finally:
+                    gui.Shell_NotifyIcon(gui.NIM_DELETE, (hwnd, 1))
+            finally:
+                gui.DestroyWindow(hwnd)
+        except Exception:
+            _LOG.exception('Software change notification unavailable')
+
+    Thread(target=show, daemon=True, name='software-notification').start()
 
 
 class TrayStartup:

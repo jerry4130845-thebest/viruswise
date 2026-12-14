@@ -147,7 +147,10 @@ def _watch_directories(roots, files):
 class FileObservation:
     """Fixed roots and files, bounded path-free history; no file contents or process actions."""
 
-    def __init__(self):
+    def __init__(self, *, etw_log=None):
+        self._etw_log = etw_log
+        self._etw = None
+        self._etw_failed = False
         self._lock = Lock()
         self._watches = []
         self._pins = ExitStack()
@@ -176,9 +179,37 @@ class FileObservation:
                                           on_observation=callback)
                 self._watches.append(watcher)
                 watcher.start()
+            if p['watch_delete'] and self._etw_log is not None:
+                self._start_etw(p)
         except Exception:
             self.close()
             self._state = 'failed'
+
+    def _log(self, message):
+        try:
+            self._etw_log('VirusWise: ' + message)
+        except Exception:
+            pass  # Event log failure must not interrupt the directory watchers.
+
+    def _start_etw(self, policy):
+        try:
+            from core.etw_observer import DeleteObserver
+
+            self._etw = DeleteObserver(tuple(policy['roots']), policy['window_seconds'],
+                                       policy['threshold'], self._log, files=tuple(policy['files']))
+            self._etw.start()
+        except Exception as exc:
+            self._etw_failed = True
+            self._stop_etw()
+            self._log(f'[ETW 观察] 无法启动：{type(exc).__name__}，保留目录观察')
+
+    def _stop_etw(self):
+        observer, self._etw = self._etw, None
+        if observer is not None:
+            try:
+                observer.stop()
+            except Exception:
+                self._log('[ETW 观察] 停止异常')
 
     def policy_current(self):
         try:
@@ -189,6 +220,7 @@ class FileObservation:
     def _observe(self, watch_root, roots, files, kind, path):
         if kind == 'monitor_error':
             self._record(kind)
+            self._forward_delete(None)
             return
         # Native callbacks are absolute names; never open or resolve them.
         if not isinstance(path, str):
@@ -199,7 +231,21 @@ class FileObservation:
             return
         path = ntpath.normcase(path)
         if _below(path, watch_root) and (path in files or any(_below(path, root) for root in roots)):
+            if kind == 'deleted':
+                self._forward_delete(path)
             self._record(kind, path)
+
+    def _forward_delete(self, path):
+        observer = self._etw
+        if observer is None or self._etw_failed:
+            return
+        try:
+            if path is None:
+                observer.lost()
+            else:
+                observer.removed(path)
+        except Exception:
+            self._etw_failed = True  # No retries on the native watcher thread.
 
     def _record(self, kind, path=None):
         with self._lock:
@@ -238,6 +284,19 @@ class FileObservation:
         with self._lock:
             return dict(file_state=self._state, events=[dict(row) for row in reversed(self._rows)], dropped=self._dropped)
 
+    def history(self):
+        # Preserve the authenticated history schema. Only expose a finite state,
+        # never process identities or arbitrary log text over the pause endpoint.
+        data = self.snapshot()
+        observer = self._etw
+        state = 'stopped'
+        if self._etw_failed or (observer and data['file_state'] == 'interrupted'):
+            state = 'degraded'
+        elif observer is not None:
+            state = observer.state()
+        data['file_state'] += '_etw_' + state
+        return data
+
     def close(self):
         with self._lock:
             self._state = 'closed'
@@ -250,4 +309,5 @@ class FileObservation:
             for watcher in self._watches:
                 watcher.stop()
         finally:
+            self._stop_etw()
             self._pins.close()

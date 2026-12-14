@@ -209,6 +209,9 @@ def capture(callback, *, flush_ms=0, writes=False, delete_only=False):
                     stats['flush_error'] = code
                     stats['errors'] += 1
                     return
+                # Expose cumulative loss before shutdown for long-lived sessions.
+                stats['events_lost'] = buf.props.EventsLost
+                stats['buffers_lost'] = buf.props.RealTimeBuffersLost + buf.props.LogBuffersLost
                 flush_ns += time.perf_counter_ns() - started
                 stats['flushes'] += 1
                 stats['mean_flush_ms'] = round(flush_ns / stats['flushes'] / 1e6, 3)

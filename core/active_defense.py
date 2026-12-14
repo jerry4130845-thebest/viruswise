@@ -1054,7 +1054,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             # machine policy that authorizes the endpoint's reader.
             if not self.is_running or not current_policy():
                 return None
-            snapshot = (file_observation.snapshot() if file_observation is not None
+            snapshot = (file_observation.history() if file_observation is not None
                         else dict(file_state='failed', events=[], dropped=0))
             # WMI and polling are independent process observation sources.
             monitoring = (pipeline.worker_thread.is_alive()
@@ -1134,7 +1134,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
             try:
                 from core.service_file_monitor import FileObservation
-                file_observation = FileObservation()
+                file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg)
                 file_observation.start()
                 servicemanager.LogInfoMsg('VirusWise: file observation ' + file_observation.snapshot()['file_state'])
             except Exception:

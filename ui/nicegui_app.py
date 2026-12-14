@@ -57,6 +57,12 @@ class Desktop:
         self._last_service_message = None
         self._service_timer = app.timer(5, self._poll_service_log)
         app.on_shutdown(self.shutdown)
+        from threading import Event, Thread
+        from core.software_changes import watch
+        from ui.nicegui_tray import notify_changes
+        self._software_stop = stop = Event()
+        Thread(target=watch, args=(stop, main_log, lambda msg: notify_changes(msg, stop)),
+               name='software-changes', daemon=True).start()
 
     async def _poll_service_log(self):
         if self._stopping:
@@ -108,6 +114,7 @@ class Desktop:
         if self._stopping:
             return
         self._stopping = True
+        self._software_stop.set()
         clear_event_sink(self._sink)
         self._pump.deactivate()
         self._service_timer.deactivate()

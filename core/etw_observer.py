@@ -1,0 +1,323 @@
+"""Observation only: correlate DeletePath with independent directory notifications."""
+
+import ctypes as C
+import hashlib
+import heapq
+import ntpath
+import queue
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+
+from core.etw_capture import capture
+
+
+_PAIR = .100
+_SETTLE = .020
+_HISTORY = .500
+_LIMIT = 16384
+
+
+def _windows(paths):
+    api = C.WinDLL('kernel32', use_last_error=True)
+    freq = C.c_longlong()
+    if not api.QueryPerformanceFrequency(C.byref(freq)) or not freq.value:
+        raise OSError('QPC')
+    devices = {}
+    buf = C.create_unicode_buffer(32768)
+    for drive in {ntpath.splitdrive(p)[0] for p in paths}:
+        if len(drive) != 2 or not api.QueryDosDeviceW(drive, buf, len(buf)):
+            raise OSError('drive mapping')
+        devices[drive] = ntpath.normcase(buf.value)
+
+    api.OpenProcess.restype = C.c_void_p
+
+    def identity(pid, stamp):
+        # One query-only handle for both values; reject post-event PID reuse.
+        handle = C.c_void_p(api.OpenProcess(0x1000, False, pid))
+        if not handle:
+            return None
+        try:
+            times = (C.c_ulonglong * 4)()
+            size = C.c_ulong(len(buf))
+            if not api.GetProcessTimes(handle, *(C.byref(times, i*8) for i in range(4))):
+                return None
+            utc = C.c_ulonglong()
+            api.GetSystemTimePreciseAsFileTime(C.byref(utc))
+            if not 0 < times[0] <= utc.value - (time.perf_counter() - stamp)*1e7:
+                return None
+            if api.QueryFullProcessImageNameW(handle, 0, buf, C.byref(size)) and size.value:
+                return pid, times[0], buf.value
+        finally:
+            api.CloseHandle(handle)
+
+    return freq.value, devices, identity
+
+
+def _normal(path):
+    path = ntpath.normcase(path)
+    if path.startswith(('\\\\?\\', '\\??\\')):
+        path = path[4:]
+    return ntpath.normpath(path)
+
+
+@dataclass(slots=True)
+class _Pair:
+    first: float
+    stamp: float = 0
+    pid: int = 0
+    removed: float = 0
+    conflict: bool = False
+    owner: tuple | None = None
+
+
+class _Matcher:
+    """Single writer. A path can have several non-overlapping lifetimes."""
+
+    def __init__(self, window, threshold, identity, log):
+        self.window, self.threshold = window, threshold
+        self.identity, self.log = identity, log
+        self.matched = self.conflicts = self.retracted = self.unknown = 0
+        self.delay = 0
+        self.reset()
+
+    def reset(self):
+        self.recent = {}
+        self.retire = deque()
+        self.pending = deque()
+        self.batches = {}
+        self.expiry = []
+        self.watermark = 0
+
+    def _forget(self, key, pair):
+        batch = self.batches.get(pair.owner)
+        if batch and batch.get(key) is pair:
+            del batch[key]
+            if not batch:
+                del self.batches[pair.owner]
+
+    def feed(self, key, stamp, pid, now):
+        # pid=None denotes REMOVED. An unverified issuer (0) still competes.
+        rows = self.recent.setdefault(key, [])
+        hits = [p for p in rows if abs(stamp - p.first) <= _PAIR
+                or (p.removed and abs(stamp - p.removed) <= _PAIR)
+                or (p.stamp and abs(stamp - p.stamp) <= _PAIR)]
+        if not hits:
+            if now - stamp > _PAIR:
+                if not rows:
+                    del self.recent[key]
+                return
+            if len(self.retire) >= _LIMIT:
+                raise OverflowError
+            pair = _Pair(stamp)
+            rows.append(pair)
+            self.retire.append((now + _HISTORY, key, pair))
+        else:
+            for pair in hits:
+                repeated = pair.removed if pid is None else bool(pair.stamp)
+                if (repeated or len(hits) > 1) and not pair.conflict:
+                    pair.conflict = True
+                    self.conflicts += 1
+                    if pair.owner:
+                        self._forget(key, pair)
+                        self.retracted += 1
+                        self.log(f'迟到冲突，更正：撤销 PID {pair.pid} 的一条删除归因')
+            if pair.conflict or now - stamp > _PAIR:
+                return
+        if pid is None:
+            pair.removed = stamp
+        else:
+            pair.stamp, pair.pid = stamp, pid
+        if pair.removed and pair.stamp:
+            self.pending.append((now + _SETTLE, key, pair))
+
+    def tick(self, now, interrupted=None):
+        while self.retire and self.retire[0][0] <= now:
+            _, key, pair = self.retire.popleft()
+            rows = self.recent[key]
+            rows.remove(pair)
+            if not rows:
+                del self.recent[key]
+        while self.pending and self.pending[0][0] <= now:
+            if interrupted and interrupted():
+                return
+            _, key, pair = self.pending.popleft()
+            if pair.conflict or now - pair.stamp > _HISTORY:
+                continue
+            owner = pair.pid and self.identity(pair.pid, pair.stamp)
+            if not owner:
+                self.unknown += 1
+                continue
+            self.watermark = max(self.watermark, pair.stamp)
+            cutoff = self.watermark - self.window
+            while self.expiry and self.expiry[0][0] <= cutoff:
+                _, _, old_key, old = heapq.heappop(self.expiry)
+                self._forget(old_key, old)
+            if pair.stamp <= cutoff:
+                continue
+            if len(self.expiry) >= _LIMIT:
+                raise OverflowError
+            pair.owner = owner
+            self.matched += 1
+            self.delay = (now - pair.stamp)*1000
+            batch = self.batches.setdefault(owner, {})
+            before = len(batch)
+            if key not in batch or batch[key].stamp < pair.stamp:
+                batch[key] = pair
+                heapq.heappush(self.expiry, (pair.stamp, self.matched, key, pair))
+            if before < self.threshold <= len(batch):
+                name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:120]
+                self.log(f'{name}（PID {pair.pid}）{self.window:g} 秒内删除 {len(batch)} 个不同路径，'
+                         f'达到批量阈值，观察延迟 {self.delay:.1f} ms')
+
+
+class DeleteObserver:
+    def __init__(self, roots, window_seconds, threshold, log, *, files=()):
+        self._roots = tuple(map(_normal, roots))
+        self._files = tuple(map(_normal, files))
+        self._window, self._threshold, self._log = window_seconds, threshold, log
+        self._lock = threading.Lock()
+        self._thread = self._inbox = None
+        self._stop = threading.Event()
+        self._snapshot = ('stopped', '已停止 配对 0，冲突 0，丢失 0')
+
+    def state(self):
+        return self._snapshot[0]
+
+    def status(self):
+        return self._snapshot[1]
+
+    def _report(self, text):
+        try:
+            self._log('[ETW 观察] ' + text)
+        except Exception:
+            pass  # Never fail the directory monitor because of its log sink.
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None or not (self._roots or self._files):
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name='ETW-observer', daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            thread = self._thread
+            if not thread:
+                return
+            self._stop.set()
+        if thread is not threading.current_thread():
+            thread.join()
+            with self._lock:
+                if self._thread is not thread:
+                    return
+                self._thread = None
+                self._snapshot = ('stopped', '已停止 ' + self.status().partition(' ')[2])
+                summary = self.status()
+            self._report(summary)
+
+    def removed(self, absolute_path):
+        inbox = self._inbox
+        if inbox:
+            inbox[0](absolute_path, time.perf_counter(), None)
+
+    def lost(self):
+        inbox = self._inbox
+        if inbox:
+            inbox[1].set()
+
+    def _run(self):
+        events = queue.Queue(maxsize=4096)
+        gap = threading.Event()
+        stats = {}
+        losses = 0
+        matcher = _Matcher(self._window, self._threshold, None, self._report)
+
+        def publish(reason=''):
+            failed = reason or losses or stats.get('errors')
+            title = '降级' if failed else '运行中'
+            text = (f'{title} {reason}配对 {matcher.matched}，冲突 {matcher.conflicts}，'
+                    f'撤销 {matcher.retracted}，身份未知 {matcher.unknown}，丢失 {losses}，'
+                    f'错误 {stats.get("errors", 0)}，最近延迟 {matcher.delay:.1f} ms')
+            self._snapshot = ('degraded' if failed else 'running', text)
+
+        try:
+            from core.etw_probe import decode
+            freq, devices, matcher.identity = _windows(self._roots + self._files)
+
+            def canonical(path):
+                drive, tail = ntpath.splitdrive(_normal(path))
+                return devices.get(drive, drive) + tail
+
+            roots = tuple(canonical(p).rstrip('\\') + '\\' for p in self._roots)
+            files = {canonical(p) for p in self._files}
+
+            def enqueue(path, stamp, pid):
+                path = canonical(path)
+                if path in files or path.startswith(roots):
+                    key = hashlib.blake2s(path.encode('utf-16-le'), digest_size=16).digest()
+                    try:
+                        events.put_nowait((key, stamp, pid))
+                    except queue.Full:
+                        gap.set()
+
+            def receive(event, version, pid, tid, stamp, payload):
+                if event != 26:
+                    return
+                row = decode(version, payload)
+                if not row:
+                    gap.set()
+                    return
+                issuer = pid if tid and row[1] == tid and pid != 0xffffffff else 0
+                enqueue(row[3], stamp / freq, issuer)
+
+            with capture(receive, flush_ms=5, delete_only=True) as stats:
+                def interrupted():
+                    return (self._stop.is_set() or gap.is_set() or not events.empty()
+                            or stats.get('errors') or previous != stats.get('events_lost', 0)
+                            + stats.get('buffers_lost', 0))
+
+                self._inbox = enqueue, gap
+                since = time.perf_counter()
+                previous = 0
+                publish()
+                while not self._stop.is_set():
+                    if stats.get('errors'):
+                        raise OSError('capture')
+                    total = stats.get('events_lost', 0) + stats.get('buffers_lost', 0)
+                    if gap.is_set() or total != previous:
+                        first_gap = not losses
+                        losses += int(gap.is_set()) + max(0, total - previous)
+                        previous = total
+                        gap.clear()
+                        since = time.perf_counter()
+                        matcher.reset()
+                        publish()
+                        if first_gap:
+                            self._report(self.status())
+                    try:
+                        item = events.get(timeout=0 if matcher.pending else .05)
+                    except queue.Empty:
+                        item = None
+                    try:
+                        now = time.perf_counter()
+                        if item and since <= item[1] <= now:
+                            matcher.feed(*item, now)
+                        if events.empty():
+                            matcher.tick(now, interrupted)
+                    except OverflowError:
+                        gap.set()
+                    publish()
+                    if not item and matcher.pending:
+                        time.sleep(.002)
+                self._inbox = None
+            losses += max(0, stats.get('events_lost', 0) + stats.get('buffers_lost', 0) - previous)
+            publish()
+        except Exception as exc:
+            code = getattr(exc, 'winerror', None) or type(exc).__name__
+            publish(f'采集不可用（{code}），')
+            self._report(self.status())
+        finally:
+            self._inbox = None

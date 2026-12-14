@@ -193,7 +193,12 @@ def _history_display(snapshot):
     summary += f' 服务报告丢弃 {dropped} 条事件。'
     if len(events) > _HISTORY_LIMIT:
         summary += f' 仅显示最近 {_HISTORY_LIMIT} 条。'
-    return _FILE_STATES.get(file_state, '未确认'), _PROCESS_STATES.get(process_state, '未确认'), rows, summary
+    base, _, observer = file_state.partition('_etw_')
+    label = _FILE_STATES.get(base, '未确认')
+    etw = {'running': '运行中', 'degraded': '降级', 'stopped': '已停止', 'starting': '启动中'}
+    if observer:
+        label += ' · ETW 删除观察：' + etw.get(observer, '未确认')
+    return label, _PROCESS_STATES.get(process_state, '未确认'), rows, summary
 
 
 def _heading(icon, title):
@@ -280,6 +285,8 @@ class DefensePage:
                 return
             ui.label('仅显示经授权服务通道提供的文件活动汇总；手动启动不提供此历史。'
                      '汇总不显示路径、不关联进程，也不表示已拦截。').classes(_TEXT_STYLE)
+            ui.label('ETW 仅观察批量删除，不触发挂起。命中详情见 Windows 事件查看器 → Windows 日志 → 应用程序，'
+                     '搜索“ETW 观察”。').classes(_TEXT_STYLE)
             self._history_summary = ui.label().props('role=status').classes(_TEXT_STYLE)
             columns = [dict(name=key, field=key, label=label, align='left') for key, label in (
                 ('time', '时间（UTC）'), ('kind', '文件活动'), ('count', '次数'))]
