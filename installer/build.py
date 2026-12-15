@@ -171,7 +171,7 @@ def generate(generated, onedir, expected_identity):
             files.append(entry + ' onlyifdoesntexist')
         else:
             files.append(entry + f"; Check: not IsManualOverwrite; BeforeInstall: ValidateFile('{item}')")
-            files.append(entry + ' onlyifdoesntexist; Check: IsManualOverwrite')
+            files.append(entry + ' onlyifdoesntexist; Check: CanCopyUpgradePayload')
             manual.append(f"  UpgradeEntry(Base, '{item}', '{incoming[item.lower()]}', Phase);")
         registry.append(
             f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '
@@ -197,7 +197,7 @@ def generate(generated, onedir, expected_identity):
                  f'DestName: "{marker_name}"; Flags: ignoreversion')
         files.append(entry + f"; Check: Is{mode}Mode and not IsManualOverwrite; BeforeInstall: ValidateFile('{marker_name}')")
         if mode != "Portable":
-            files.append(entry + f' onlyifdoesntexist; Check: Is{mode}Mode and IsManualOverwrite')
+            files.append(entry + f' onlyifdoesntexist; Check: Is{mode}Mode and CanCopyUpgradePayload')
             manual.append(f"  if Is{mode}Mode then UpgradeEntry(Base, '{marker_name}', '{sha256(marker)}', Phase);")
             registry.append(
                 f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '

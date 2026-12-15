@@ -50,6 +50,9 @@ hiddenimports = [
     'uvicorn.protocols.websockets.websockets_impl', 'uvicorn.lifespan.on',
 ]
 
+# Windows uses pywebview's WinForms/WebView2 backend. Don't let optional
+# bindings installed on a build machine change the shipped runtime.
+qt_excludes = ['PyQt5', 'PyQt6', 'PySide2', 'PySide6']
 launcher_source = str(ROOT / 'viruswise_launcher.py')
 
 analysis = Analysis(
@@ -61,7 +64,7 @@ analysis = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[launcher_source],
-    excludes=['browser_host_bootstrap'],
+    excludes=['browser_host_bootstrap', *qt_excludes],
     noarchive=False,
 )
 pyz = PYZ(analysis.pure)
@@ -83,7 +86,7 @@ exe = EXE(
     resources=release_resources,
     contents_directory='_internal',
 )
-launcher_analysis = Analysis([launcher_source], pathex=[str(ROOT)])
+launcher_analysis = Analysis([launcher_source], pathex=[str(ROOT)], excludes=qt_excludes)
 launcher_exe = EXE(
     PYZ(launcher_analysis.pure),
     launcher_analysis.scripts,

@@ -1,3 +1,9 @@
+# 精简 Qt 与旧版独有文件清理
+
+viruswise.spec 两个 Analysis 排除 PyQt5/6 和 PySide2/6，未改环境。实际旧/新 onedir 214200273 → 130613539 字节；旧版独有的 118 个文件全在 PyQt5 下，新增 win32job.pyd。双 EXE 内嵌 Qt 模块和新目录 Qt 文件均为 0，主程序保留 EdgeChromium。
+
+installer/build.py、installer/safety.iss：备份成功才允许升级复制；旧版已登记 _internal 独有项写入事务摘要，提交前保留，提交后核验移除，目录只删空目录，支持续清。未知或改动项拒绝。独立候选 Inno --syntax-only：临时中文 isl 缺失，改用内置 Default.isl 通过 11.594 s。未发布或操作安装环境。待隔离实测带 Qt 升级、同包重入及中断恢复。
+
 # 覆盖安装诊断：保留第一处异常
 
 93ff8d2 后复测报告 243:227、244:500；事后旧版清单 1814/1814，无回滚残留。installer/VirusWise.iss 开启 SetupLogging；installer/safety.iss 增加 [VW-UPGRADE] 阶段日志、备份完成检查、保留最终校验首错，提交失败不再直接报回滚失败。Inno --syntax-only 通过（11.062 秒），未运行实际安装。下一次从新提交构建，待安装器退出后收集 %TEMP% 的 Setup Log 最新文件中的 [VW-UPGRADE] 行，核实最初失败阶段。

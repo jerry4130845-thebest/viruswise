@@ -17,7 +17,7 @@ var
   UpgradePendingPath: String;
   UpgradeCommitted, UpgradeVerified, UpgradeBackupReady: Boolean;
   UpgradeFailure: String;
-  UpgradeAdditions: TStringList;
+  UpgradeAdditions, RetiredFiles, RetiredDirs, RetiredPins: TStringList;
   PortableMode: Boolean;
   UpgradePage: TOutputProgressWizardPage;
   UpgradeFileCount, UpgradeChecked: Integer;
@@ -79,6 +79,13 @@ end;
 function IsManualOverwrite: Boolean;
 begin
   Result := UpgradeApproved and IsInstalledMode;
+end;
+
+{ Inno may continue evaluating file entries after an ssInstall exception. }
+function CanCopyUpgradePayload: Boolean;
+begin
+  Result := IsManualOverwrite and UpgradeBackupReady and (UpgradeFailure = '') and
+    (UpgradeLock <> 0) and (UpgradePendingPath <> '');
 end;
 
 function RegistersUninstallFiles: Boolean;
@@ -483,6 +490,51 @@ end;
 #include GeneratedDir + "\payload-checks.iss"
 #include GeneratedDir + "\payload-inventory.iss"
 
+{ Retired files stay in place with their original registry values for the entire
+  reversible phase. Only a committed transaction may delete them. The pinned
+  journal contains authorization hashes, never paths supplied by the journal. }
+procedure ResetRetirement;
+begin
+  if RetiredFiles = nil then begin
+    RetiredFiles := TStringList.Create;
+    RetiredFiles.Sorted := True;
+    RetiredDirs := TStringList.Create;
+    RetiredDirs.Sorted := True;
+    RetiredPins := TStringList.Create;
+    RetiredPins.Sorted := True;
+  end;
+  RetiredFiles.Clear;
+  RetiredDirs.Clear;
+  RetiredPins.Clear;
+end;
+
+function RetirementPin(Base, Key, Name: String; Directory, AllowAbsent: Boolean): String;
+var
+  Path, Value: String;
+begin
+  MRManifestRequireLock;
+  Path := Base + '\' + Name;
+  MRCheckPathSyntax(Path);
+  if not MRSamePath(Copy(Name, 1, 10), '_internal\') or (Length(Path) >= 260) then
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Name]));
+  if Directory then begin
+    if not RegQueryStringValue(HKA, Key, Name, Value) or (Value <> '1') then
+      RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Name]));
+  end else Value := MRManifestRead(Name);
+  Result := 'R|' + GetSHA256OfUnicodeString(Key + '|' + Name + '|' + Value);
+  if not CheckedPath(Path, Directory) then begin
+    if AllowAbsent then Exit;
+    RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Name]));
+  end;
+  MRRequireProtected(ExtractFileDir(Path));
+  MRRequireProtected(Path);
+  if not Directory then begin
+    RequireWritableManagedFile(Path);
+    if CompareText(GetSHA256OfFile(Path), Value) <> 0 then
+      RaiseException(FmtMessage(CustomMessage('VWModifiedFile'), [Path]));
+  end;
+end;
+
 procedure CompareRecordedInventory(Key: String; Expected: TStringList; Base: String;
   Directory: Boolean; Additions: TStringList);
 var
@@ -501,8 +553,15 @@ begin
       if not Directory then
         UpgradeProgress('Checking the file inventory', '正在核对文件清单', I, GetArrayLength(Names));
       Path := Lowercase(Names[I]);
-      if Remaining.IndexOf(Path) < 0 then
-        RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Names[I]]));
+      if Remaining.IndexOf(Path) < 0 then begin
+        if Expected.IndexOf(Path) >= 0 then
+          RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Names[I]]));
+        RetiredPins.Add(RetirementPin(Base, Key, Names[I], Directory, False));
+        if Directory then RetiredDirs.Add(Names[I]) else RetiredFiles.Add(Names[I]);
+        { Include only verified old entries in the filesystem allowlist. }
+        Expected.Add(Path);
+        Continue;
+      end;
       Remaining.Delete(Remaining.IndexOf(Path));
       if not CheckedPath(Base + '\' + Names[I], Directory) then
         RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Names[I]]));
@@ -572,6 +631,7 @@ begin
   Dirs := TStringList.Create;
   Observed := TStringList.Create;
   try
+    ResetRetirement;
     Observed.Sorted := True;
     FillIncomingInventory(Files, Dirs);
     Files.Sorted := True;
@@ -583,6 +643,7 @@ begin
     CompareRecordedInventory(Manifest + '\Files', Files, Base, False, Additions);
     UpgradeProgress('Checking installed folders', '正在检查安装目录', 0, 0);
     CheckManagedTree(Base, '_internal', Files, Dirs, Observed);
+    TraceUpgrade('retire.planned files=' + IntToStr(RetiredFiles.Count) + ' dirs=' + IntToStr(RetiredDirs.Count));
   finally
     Observed.Free;
     Dirs.Free;
@@ -698,6 +759,66 @@ begin
   end;
 end;
 
+{ Reconstruct only entries still registered after an interrupted C cleanup.
+  Every leftover must match the original pin, including its old digest and kind. }
+procedure LoadRetiredNames(Base, Key: String; Directory: Boolean; Incoming, Pending: TStringList);
+var
+  Values: TArrayOfString;
+  I: Integer;
+  Name, Pin: String;
+begin
+  if not RegGetValueNames(HKA, Key, Values) then RaiseException('Cannot read old inventory');
+  for I := 0 to GetArrayLength(Values) - 1 do begin
+    Name := Values[I];
+    if (Incoming.IndexOf(Lowercase(Name)) < 0) and not MRSamePath(Name, '.viruswise-update.lock') then begin
+      Pin := RetirementPin(Base, Key, Name, Directory, True);
+      if RetiredPins.IndexOf(Pin) < 0 then RaiseException('Unrecognized retirement: ' + Name);
+      Pending.Add(Name);
+    end;
+  end;
+end;
+
+procedure CheckRetirementList(Base, Key: String; Directory, Apply: Boolean; Pending: TStringList);
+var
+  I: Integer;
+  Name, Path, Pin: String;
+begin
+  { Reverse name order puts children before their parent. Never recurse to delete. }
+  for I := Pending.Count - 1 downto 0 do begin
+    Name := Pending[I];
+    Path := Base + '\' + Name;
+    Pin := RetirementPin(Base, Key, Name, Directory, Apply);
+    if RetiredPins.IndexOf(Pin) < 0 then RaiseException('Retirement changed: ' + Name);
+    if Apply then begin
+      if CheckedPath(Path, Directory) then begin
+        if Directory then begin
+          if not RemoveDir(Path) then RaiseException('Cannot remove empty managed directory: ' + Name);
+        end else if not DeleteFile(Path) then RaiseException('Cannot remove managed file: ' + Name);
+      end;
+      { A crash between file and value removal is replayed from the same C pin. }
+      if (RetirementPin(Base, Key, Name, Directory, True) <> Pin) or CheckedPath(Path, Directory) or
+         not RegDeleteValue(HKA, Key, Name) or RegValueExists(HKA, Key, Name) then
+        RaiseException('Cannot finish retirement: ' + Name);
+    end;
+  end;
+end;
+
+procedure CheckRetirement(Base: String; Apply: Boolean);
+var Pin: String;
+begin
+  if RetiredPins.Count = 0 then Exit;
+  if Apply then begin
+    MRManifestRequireLock;
+    if not RegQueryStringValue(HKA, Manifest, MRAnchor, Pin) or (Pin <> 'C' + MRJournalHash) or
+       (GetSHA256OfFile(MRWork + MRIndexLeaf) <> MRJournalHash) then
+      RaiseException(CustomMessage('VWManualRecoveryRequired'));
+    TraceUpgrade('retire.begin');
+  end;
+  CheckRetirementList(Base, MRManifestFilesKey, False, Apply, RetiredFiles);
+  CheckRetirementList(Base, Manifest + '\Dirs', True, Apply, RetiredDirs);
+  if Apply then TraceUpgrade('retire.done');
+end;
+
 procedure ClearManualPending; forward;
 
 procedure MRPin(Phase: String);
@@ -737,6 +858,7 @@ begin
       Rows.Add(OldHash + '|' + MREntries[I].IncomingDigest + '|' +
         GetSHA256OfUnicodeString(Lowercase(MREntries[I].Target)));
     end;
+    for I := 0 to RetiredPins.Count - 1 do Rows.Add(RetiredPins[I]);
     Rows.SaveToFile(Path);
     MRRequireProtected(Path);
     RequirePlainUnlockedFile(Path);
@@ -793,6 +915,19 @@ begin
     if N <> Hashes.Count then RaiseException('Inventory mismatch');
     Rows.LoadFromFile(IndexPath);
     if GetSHA256OfFile(IndexPath) <> MRJournalHash then RaiseException('Journal changed while reading');
+    ResetRetirement;
+    while Rows.Count > N do begin
+      Name := Rows[Rows.Count - 1];
+      if Copy(Name, 1, 2) <> 'R|' then Break;
+      if not MRManifestValidHash(Copy(Name, 3, Length(Name))) or (RetiredPins.IndexOf(Name) >= 0) then
+        RaiseException('Invalid retirement journal');
+      RetiredPins.Add(Name);
+      Rows.Delete(Rows.Count - 1);
+    end;
+    if Committed and (RetiredPins.Count > 0) then begin
+      LoadRetiredNames(Base, MRManifestFilesKey, False, Names, RetiredFiles);
+      LoadRetiredNames(Base, Manifest + '\Dirs', True, Dirs, RetiredDirs);
+    end;
     { UpgradeAdditions is not in memory after a restart. Native metadata
       rows are present only when the original transaction had additions. }
     if Rows.Count > N then begin
@@ -877,6 +1012,7 @@ begin
         end;
       end;
     end;
+    if Committed then CheckRetirement(Base, True);
     ClearManualPending;
     if not MRCleanWorkspace then RaiseException(CustomMessage('VWManualRecoveryRequired'));
   finally
@@ -1086,9 +1222,17 @@ begin
       RaiseException(UpgradeFailure + #13#10 + UpgradeText(
         'Upgrade not committed. See the setup log:', '升级未提交。安装日志：') + #13#10 + ExpandConstant('{log}'));
     end;
+    CheckRetirement(FixedDirectory(''), False);
     MRPin('C');
     UpgradeCommitted := True;
     TraceUpgrade('commit.pinned');
+    try
+      CheckRetirement(FixedDirectory(''), True);
+    except
+      TraceUpgrade('retire.failed: ' + GetExceptionMessage);
+      RaiseException(UpgradeText('Upgrade committed; cleanup paused. Keep the recovery files and retry with this installer.',
+        '升级已提交，旧文件清理暂停。请保留恢复文件，使用本安装包重试。') + #13#10 + GetExceptionMessage);
+    end;
     ClearManualPending;
     CommitManualRollback;
     if CheckedPath(FixedDirectory('') + '\' + MRWorkLeaf, True) then
@@ -1129,6 +1273,9 @@ begin
   end;
   ReleaseUpgradeLock;
   TraceUpgrade('exit');
+  if RetiredFiles <> nil then RetiredFiles.Free;
+  if RetiredDirs <> nil then RetiredDirs.Free;
+  if RetiredPins <> nil then RetiredPins.Free;
   if UpgradeAdditions <> nil then begin
     UpgradeAdditions.Free;
     UpgradeAdditions := nil;
