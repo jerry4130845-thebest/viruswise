@@ -50,13 +50,9 @@ jobs:
           $dir = "dist/VirusWise-$version-$channel-windows-x64-local-candidate"
           python -B installer/build.py --onedir $dir --version $version --channel $channel --iscc $iscc --chinese-messages $lang
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $exe = Get-Item installer/viruswise_installer_v*.exe
-          "$( (Get-FileHash $exe.FullName).Hash )  $($exe.Name)" | Set-Content installer/SHA256SUMS.txt -Encoding ascii
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
-          name: VirusWise-Windows-x64
-          path: |
-            installer/viruswise_installer_v*.exe
-            installer/SHA256SUMS.txt
+          path: installer/viruswise_installer_v*.exe
+          archive: false
           if-no-files-found: error
           retention-days: 30

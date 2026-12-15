@@ -1,5 +1,8 @@
 const
   Manifest = '{#ManifestKey}';
+  PhaseBackup = 0;
+  PhaseVerify = 1;
+  PhasePublish = 2;
   ProductService = 'VirusWiseActiveDefense';
   ManualPendingPayload = '{"kind":"manual-overwrite"}';
   AttrDirectory = $10;
@@ -440,15 +443,20 @@ begin
   end;
 end;
 
-procedure VerifyAndPublishPayload(Base, RelativeName, Expected: String);
+procedure UpgradeEntry(Base, RelativeName, Expected: String; Phase: Integer);
 var Path: String;
 begin
+  if Phase = PhaseBackup then begin
+    BeforePayloadFile(RelativeName, Expected);
+    Exit;
+  end;
   Path := Base + '\' + RelativeName;
   if not CheckedPath(Path, False) then
     RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
   MRRequireProtected(Path);
   if CompareText(GetSHA256OfFile(Path), Expected) <> 0 then
     RaiseException(FmtMessage(CustomMessage('VWModifiedFile'), [Path]));
+  if Phase = PhaseVerify then Exit;
   if not MRManifestSet(RelativeName, Expected) then
     RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
 end;
@@ -1013,7 +1021,9 @@ procedure VerifyManualOverwrite;
 begin
   if not IsManualOverwrite or (UpgradePendingPath = '') or (UpgradeLock = 0) then
     RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
-  VerifyIncomingPayload(FixedDirectory(''));
+  { No registry writes until every incoming file has passed. Recheck at publication. }
+  ProcessUpgradePayload(FixedDirectory(''), PhaseVerify);
+  ProcessUpgradePayload(FixedDirectory(''), PhasePublish);
   UpgradeVerified := True;
 end;
 
@@ -1025,11 +1035,15 @@ begin
     if UpgradePage <> nil then UpgradePage.Show;
     try
       StartManualOverwrite;
+      { A [Files] expression failure can be dismissed. Move old payloads only
+        here, after the journal is pinned, before any new payload is extracted. }
+      ProcessUpgradePayload(FixedDirectory(''), PhaseBackup);
     finally
       if UpgradePage <> nil then UpgradePage.Hide;
     end;
   end;
-  if (CurStep = ssPostInstall) and UpgradeVerified then begin
+  if CurStep = ssPostInstall then begin
+    if not UpgradeVerified then RaiseException(CustomMessage('VWManualRecoveryRequired'));
     MRPin('C');
     UpgradeCommitted := True;
     ClearManualPending;

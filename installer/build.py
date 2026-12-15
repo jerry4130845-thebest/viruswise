@@ -149,7 +149,7 @@ def generate(generated, onedir, expected_identity):
     payload += [(license_file, ("LICENSE",)), (lock, (lock.name,))]
 
     files, registry = [], []
-    manual = ["procedure VerifyIncomingPayload(Base: String);", "begin"]
+    manual = ["procedure ProcessUpgradePayload(Base: String; Phase: Integer);", "begin"]
     checks = ["procedure ValidatePayload;", "begin"]
     incoming = {}
     dirs, seen = set(), set()
@@ -163,14 +163,16 @@ def generate(generated, onedir, expected_identity):
         dest = "{app}" + ("\\" + parent if parent else "")
         for stop in range(1, len(parts)):
             dirs.add("\\".join(parts[:stop]))
-        # The update lock must survive payload replacements as the same file.
-        flags = "ignoreversion onlyifdoesntexist" if parts == (lock.name,) else "ignoreversion"
-        files.append(
-            f'Source: "{safe_source(source)}"; DestDir: "{dest}"; '
-            f'DestName: "{parts[-1]}"; Flags: {flags}; BeforeInstall: BeforePayloadFile(\'{item}\', \'{sha256(source)}\')'
-        )
-        if parts != (lock.name,):
-            manual.append(f"  VerifyAndPublishPayload(Base, '{item}', '{sha256(source)}');")
+        # The upgrade journal vacates destinations before Inno starts copying.
+        # Fresh and portable installations keep their original path checks.
+        entry = (f'Source: "{safe_source(source)}"; DestDir: "{dest}"; '
+                 f'DestName: "{parts[-1]}"; Flags: ignoreversion')
+        if parts == (lock.name,):
+            files.append(entry + ' onlyifdoesntexist')
+        else:
+            files.append(entry + f"; Check: not IsManualOverwrite; BeforeInstall: ValidateFile('{item}')")
+            files.append(entry + ' onlyifdoesntexist; Check: IsManualOverwrite')
+            manual.append(f"  UpgradeEntry(Base, '{item}', '{incoming[item.lower()]}', Phase);")
         registry.append(
             f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '
             f'ValueName: "{item}"; ValueData: "{sha256(source)}"; '
@@ -191,13 +193,12 @@ def generate(generated, onedir, expected_identity):
     ):
         marker = generated / f"marker-{mode.lower()}.bin"
         marker.write_bytes(marker_bytes)
-        files.append(
-            f'Source: "{safe_source(marker)}"; DestDir: "{{app}}"; '
-            f'DestName: "{marker_name}"; Flags: ignoreversion; '
-            f"Check: Is{mode}Mode; BeforeInstall: BeforePayloadFile('{marker_name}', '{sha256(marker)}')"
-        )
+        entry = (f'Source: "{safe_source(marker)}"; DestDir: "{{app}}"; '
+                 f'DestName: "{marker_name}"; Flags: ignoreversion')
+        files.append(entry + f"; Check: Is{mode}Mode and not IsManualOverwrite; BeforeInstall: ValidateFile('{marker_name}')")
         if mode != "Portable":
-            manual.append(f"  if Is{mode}Mode then VerifyAndPublishPayload(Base, '{marker_name}', '{sha256(marker)}');")
+            files.append(entry + f' onlyifdoesntexist; Check: Is{mode}Mode and IsManualOverwrite')
+            manual.append(f"  if Is{mode}Mode then UpgradeEntry(Base, '{marker_name}', '{sha256(marker)}', Phase);")
             registry.append(
                 f'Root: HKA; Subkey: "{MANIFEST}\\Files"; ValueType: string; '
                 f'ValueName: "{marker_name}"; ValueData: "{sha256(marker)}"; '
