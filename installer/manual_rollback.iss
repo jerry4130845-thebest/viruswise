@@ -23,6 +23,7 @@ var
   MREntries: array of TMREntry;
   MRTargetOrder: TStringList;
   MRJournalHash: String;
+  MRNewDirs, MRDirIDs: TStringList;
 
 function MRCopyNew(Source, Dest: String; FailIfExists: BOOL): BOOL;
   external 'CopyFileW@kernel32.dll stdcall';
@@ -99,6 +100,22 @@ begin
       RaiseException('Manual rollback: cannot verify protected path: ' + Path);
 end;
 
+{ A missing parent is legal only for a file addition under an explicitly
+  planned directory. Climb to a real, protected ancestor; never create here. }
+procedure MRRequireParent(Base, Path: String; AllowPlanned: Boolean);
+var Parent, Name: String;
+begin
+  Parent := ExtractFileDir(Path);
+  while not CheckedPath(Parent, True) do begin
+    Name := Copy(Parent, Length(Base) + 2, Length(Parent));
+    if not AllowPlanned or (MRNewDirs = nil) or
+       not MRSamePath(Parent, Base + '\' + Name) or (MRNewDirs.IndexOf(Name) < 0) then
+      RaiseException('Missing unplanned parent: ' + Parent);
+    Parent := ExtractFileDir(Parent);
+  end;
+  MRRequireProtected(Parent);
+end;
+
 procedure PrepareManualRollback(Base: String);
 var
   Work: String;
@@ -166,7 +183,7 @@ begin
   if not CheckedPath(MRWork, True) then
     RaiseException('Manual rollback: workspace missing: ' + MRWork);
   MRRequireProtected(MRWork);
-  MRRequireProtected(ExtractFileDir(Path));
+  MRRequireParent(MRBase, Path, CheckSnapshot and (OldDigest = ''));
   N := GetArrayLength(MREntries);
   if CheckedPath(Path, False) then begin
     MRRequireProtected(Path);
@@ -219,6 +236,7 @@ procedure MRAuthorizePayloadWrite(Path, ExpectedDigest: String; IsAddition: Bool
 var I, J, Slot: Integer;
 begin
   MRCheckTarget(Path);
+  MRRequireParent(MRBase, Path, False);
   if (MRState <> mrRecording) or (Length(ExpectedDigest) <> 64) then
     RaiseException('Manual rollback: invalid new file declaration: ' + Path);
   for J := 1 to Length(ExpectedDigest) do
@@ -261,7 +279,7 @@ begin
   Backup := MREntries[I].Backup;
   MRCheckTarget(Path);
   MRRequireProtected(MRWork);
-  MRRequireProtected(ExtractFileDir(Path));
+  MRRequireParent(MRBase, Path, Backup = '');
   Exists := CheckedPath(Path, False);
   if Exists then begin
     MRRequireProtected(Path);

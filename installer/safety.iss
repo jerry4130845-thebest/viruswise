@@ -535,6 +535,16 @@ begin
   end;
 end;
 
+procedure ResetNewDirs;
+begin
+  if MRNewDirs = nil then begin
+    MRNewDirs := TStringList.Create;
+    MRDirIDs := TStringList.Create;
+  end;
+  MRNewDirs.Clear;
+  MRDirIDs.Clear;
+end;
+
 procedure CompareRecordedInventory(Key: String; Expected: TStringList; Base: String;
   Directory: Boolean; Additions: TStringList);
 var
@@ -568,13 +578,13 @@ begin
     end;
     for I := 0 to Remaining.Count - 1 do begin
       Path := Base + '\' + Remaining[I];
-      { Only new files in already tracked runtime directories; no new directories. }
-      if Directory or (Additions = nil) or (Pos('_internal\', Remaining[I]) <> 1) then
+      MRCheckPathSyntax(Path);
+      if (Pos('_internal\', Remaining[I]) <> 1) or (Length(Path) >= 260) or
+         CheckedPath(Path, Directory) or RegValueExists(HKA, Key, Remaining[I]) then
         RaiseException(FmtMessage(CustomMessage('VWIncomingInventoryAddition'), [Remaining[I]]));
-      if not CheckedPath(ExtractFileDir(Path), True) or CheckedPath(Path, False) then
-        RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [Remaining[I]]));
-      MRRequireProtected(ExtractFileDir(Path));
-      Additions.Add(Remaining[I]);
+      MRRequireParent(Base, Path, True);
+      if Directory then MRNewDirs.Add(Remaining[I])
+      else Additions.Add(Remaining[I]);
     end;
   finally
     Remaining.Free;
@@ -632,6 +642,7 @@ begin
   Observed := TStringList.Create;
   try
     ResetRetirement;
+    ResetNewDirs;
     Observed.Sorted := True;
     FillIncomingInventory(Files, Dirs);
     Files.Sorted := True;
@@ -643,6 +654,7 @@ begin
     CompareRecordedInventory(Manifest + '\Files', Files, Base, False, Additions);
     UpgradeProgress('Checking installed folders', '正在检查安装目录', 0, 0);
     CheckManagedTree(Base, '_internal', Files, Dirs, Observed);
+    TraceUpgrade('add.planned files=' + IntToStr(Additions.Count) + ' dirs=' + IntToStr(MRNewDirs.Count));
     TraceUpgrade('retire.planned files=' + IntToStr(RetiredFiles.Count) + ' dirs=' + IntToStr(RetiredDirs.Count));
   finally
     Observed.Free;
@@ -836,6 +848,128 @@ begin
      (Value <> Phase + MRJournalHash) then RaiseException(CustomMessage('VWManualRecoveryRequired'));
 end;
 
+{ Stage each new directory on the same volume before pinning P. Its Windows
+  identity survives rename, so restart never adopts an unrelated empty folder. }
+function DirectoryID(Path: String): String;
+var H: THandle; Info: TFileInformation;
+begin
+  if not CheckedPath(Path, True) then RaiseException('Missing directory: ' + Path);
+  MRRequireProtected(Path);
+  H := WinOpenFile(Path, $80, 7, 0, 3, $02200000, 0);
+  if H = THandle(-1) then RaiseException('Cannot open directory: ' + Path);
+  try
+    if not WinFileInformation(H, Info) then RaiseException('Cannot query directory: ' + Path);
+    if ((Info.Attributes and AttrDirectory) = 0) or ((Info.Attributes and AttrReparse) <> 0) or
+       ((Info.IndexHigh = 0) and (Info.IndexLow = 0)) then
+      RaiseException('Invalid directory identity: ' + Path);
+    Result := GetSHA256OfUnicodeString(IntToStr(Info.Volume) + ':' + IntToStr(Info.IndexHigh) + ':' +
+      IntToStr(Info.IndexLow) + ':' + IntToStr(Info.CreationHigh) + ':' + IntToStr(Info.CreationLow));
+  finally
+    WinCloseFile(H);
+  end;
+end;
+
+function StagedDirectory(I: Integer): String;
+begin
+  Result := MRWork + '\' + IntToStr(I) + '.dir';
+end;
+
+procedure StageDirectories(Rows: TStringList);
+var I: Integer; Path, Name: String;
+begin
+  for I := 0 to MRNewDirs.Count - 1 do begin
+    Name := MRNewDirs[I];
+    Path := StagedDirectory(I);
+    MRRequireProtected(MRWork);
+    if CheckedPath(MRBase + '\' + Name, True) or RegValueExists(HKA, Manifest + '\Dirs', Name) or
+       not CreateDir(Path) then RaiseException('Cannot stage directory: ' + Name);
+    MRDirIDs.Add(DirectoryID(Path));
+    Rows.Add('D|' + GetSHA256OfUnicodeString(Name) + '|' + MRDirIDs[I]);
+  end;
+end;
+
+procedure InstallDirectories;
+var I: Integer; Path, Temp: String;
+begin
+  MRManifestRequireLock;
+  for I := 0 to MRNewDirs.Count - 1 do begin
+    Path := MRBase + '\' + MRNewDirs[I];
+    Temp := StagedDirectory(I);
+    MRCheckTarget(Path);
+    MRRequireParent(MRBase, Path, False);
+    if CheckedPath(Path, True) or (DirectoryID(Temp) <> MRDirIDs[I]) then
+      RaiseException('Directory changed before install: ' + Path);
+    if not MRMove(Temp, Path, 8) then MRRaiseWinError('Cannot install directory', Path, DLLGetLastError);
+    if DirectoryID(Path) <> MRDirIDs[I] then
+      RaiseException('Cannot install directory: ' + Path);
+  end;
+end;
+
+function IsDirEmpty(Path: String): Boolean;
+var Data: TWinFindData; H: THandle;
+begin
+  Result := False;
+  H := WinFindFirst(Path + '\*', Data);
+  if H = THandle(-1) then begin
+    Result := (DLLGetLastError = 2) and CheckedPath(Path, True);
+    Exit;
+  end;
+  try
+    repeat
+      if not ((Data.Name[0] = 46) and ((Data.Name[1] = 0) or
+        ((Data.Name[1] = 46) and (Data.Name[2] = 0)))) then Exit;
+    until not WinFindNext(H, Data);
+    Result := DLLGetLastError = 18;
+  finally
+    WinFindClose(H);
+  end;
+end;
+
+procedure CheckDirectories(Committed, Undo: Boolean);
+var I: Integer; Name, Path, Stage, Value, Key: String; Present, Staged, Registered: Boolean;
+begin
+  MRManifestRequireLock;
+  Key := Manifest + '\Dirs';
+  for I := MRDirIDs.Count - 1 downto 0 do begin
+    Name := MRNewDirs[I];
+    Path := MRBase + '\' + Name;
+    Stage := StagedDirectory(I);
+    MRCheckTarget(Path);
+    MRRequireParent(MRBase, Path, not Committed);
+    Present := CheckedPath(Path, True);
+    Staged := CheckedPath(Stage, True);
+    Registered := RegValueExists(HKA, Key, Name);
+    if (Registered and not Present) or (Present and Staged) or
+       (Present and (DirectoryID(Path) <> MRDirIDs[I])) or
+       (Staged and (DirectoryID(Stage) <> MRDirIDs[I])) or
+       (Registered and (not RegQueryStringValue(HKA, Key, Name, Value) or (Value <> '1'))) or
+       (Committed and (not Present or not Registered)) then
+      RaiseException('Directory transaction conflict: ' + Name);
+    if Undo then begin
+      { Do not change registration or remove any directory if a foreign item
+        was placed there after extraction. Children have already been undone. }
+      if Present and not IsDirEmpty(Path) then RaiseException('Directory is not empty: ' + Name);
+      if Registered and (not RegDeleteValue(HKA, Key, Name) or RegValueExists(HKA, Key, Name)) then
+        RaiseException('Cannot undo directory registration: ' + Name);
+      if (Present and not RemoveDir(Path)) or (Staged and not RemoveDir(Stage)) then
+        RaiseException('Cannot remove nonempty or occupied directory: ' + Name);
+    end;
+  end;
+end;
+
+procedure RegisterDirectories;
+var I: Integer; Key, Name: String;
+begin
+  Key := Manifest + '\Dirs';
+  for I := 0 to MRNewDirs.Count - 1 do begin
+    Name := MRNewDirs[I];
+    if (DirectoryID(MRBase + '\' + Name) <> MRDirIDs[I]) or RegValueExists(HKA, Key, Name) or
+       not RegWriteStringValue(HKA, Key, Name, '1') then
+      RaiseException('Cannot register directory: ' + Name);
+  end;
+  CheckDirectories(True, False);
+end;
+
 procedure MRSaveJournal;
 var
   I: Integer;
@@ -858,6 +992,7 @@ begin
       Rows.Add(OldHash + '|' + MREntries[I].IncomingDigest + '|' +
         GetSHA256OfUnicodeString(Lowercase(MREntries[I].Target)));
     end;
+    StageDirectories(Rows);
     for I := 0 to RetiredPins.Count - 1 do Rows.Add(RetiredPins[I]);
     Rows.SaveToFile(Path);
     MRRequireProtected(Path);
@@ -924,6 +1059,22 @@ begin
       RetiredPins.Add(Name);
       Rows.Delete(Rows.Count - 1);
     end;
+    ResetNewDirs;
+    while Rows.Count > N do begin
+      Name := Rows[Rows.Count - 1];
+      if Copy(Name, 1, 2) <> 'D|' then Break;
+      if (Length(Name) <> 131) or (Copy(Name, 67, 1) <> '|') or
+         not MRManifestValidHash(Copy(Name, 68, 64)) then RaiseException('Invalid directory journal');
+      for I := 0 to Dirs.Count - 1 do
+        if GetSHA256OfUnicodeString(Dirs[I]) = Copy(Name, 3, 64) then Break;
+      if (I >= Dirs.Count) or (Pos('_internal\', Dirs[I]) <> 1) or
+         (GetSHA256OfUnicodeString(Dirs[I]) <> Copy(Name, 3, 64)) or (MRNewDirs.IndexOf(Dirs[I]) >= 0) then
+        RaiseException('Unexpected directory in journal');
+      MRNewDirs.Insert(0, Dirs[I]);
+      MRDirIDs.Insert(0, Copy(Name, 68, 64));
+      Rows.Delete(Rows.Count - 1);
+    end;
+    CheckDirectories(Committed, False);
     if Committed and (RetiredPins.Count > 0) then begin
       LoadRetiredNames(Base, MRManifestFilesKey, False, Names, RetiredFiles);
       LoadRetiredNames(Base, Manifest + '\Dirs', True, Dirs, RetiredDirs);
@@ -942,7 +1093,7 @@ begin
       Name := Names[I];
       Path := Base + '\' + Name;
       MRCheckTarget(Path);
-      MRRequireProtected(ExtractFileDir(Path));
+      MRRequireParent(Base, Path, not Committed and (Copy(Rows[I], 1, 2) = '-|'));
       OldHash := Copy(Rows[I], 1, 64);
       if Copy(Rows[I], 1, 2) = '-|' then OldHash := '-'
       else if not MRManifestValidHash(OldHash) then RaiseException('Bad snapshot hash');
@@ -1012,7 +1163,8 @@ begin
         end;
       end;
     end;
-    if Committed then CheckRetirement(Base, True);
+    if Committed then CheckRetirement(Base, True)
+    else CheckDirectories(False, True);
     ClearManualPending;
     if not MRCleanWorkspace then RaiseException(CustomMessage('VWManualRecoveryRequired'));
   finally
@@ -1182,6 +1334,7 @@ begin
     ProcessUpgradePayload(FixedDirectory(''), PhaseVerify);
     TraceUpgrade('publish.begin');
     ProcessUpgradePayload(FixedDirectory(''), PhasePublish);
+    RegisterDirectories;
     UpgradeVerified := True;
     TraceUpgrade('publish.verified');
   except
@@ -1202,6 +1355,7 @@ begin
       try
         StartManualOverwrite;
         TraceUpgrade('backup.journal-ready');
+        InstallDirectories;
         ProcessUpgradePayload(FixedDirectory(''), PhaseBackup);
         UpgradeBackupReady := True;
         TraceUpgrade('backup.ready');
@@ -1222,6 +1376,7 @@ begin
       RaiseException(UpgradeFailure + #13#10 + UpgradeText(
         'Upgrade not committed. See the setup log:', '升级未提交。安装日志：') + #13#10 + ExpandConstant('{log}'));
     end;
+    CheckDirectories(True, False);
     CheckRetirement(FixedDirectory(''), False);
     MRPin('C');
     UpgradeCommitted := True;
@@ -1260,6 +1415,7 @@ begin
       FilesOK := RestoreManualRollback;
       TraceUpgrade('rollback.result manifest=' + IntToStr(Ord(ManifestOK)) + ' files=' + IntToStr(Ord(FilesOK)));
       if ManifestOK and FilesOK then begin
+        if MRState = mrRollingBack then CheckDirectories(False, True);
         ClearManualPending;
         if MRState = mrRollingBack then
           if not MRCleanWorkspace then MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
@@ -1273,6 +1429,8 @@ begin
   end;
   ReleaseUpgradeLock;
   TraceUpgrade('exit');
+  if MRNewDirs <> nil then MRNewDirs.Free;
+  if MRDirIDs <> nil then MRDirIDs.Free;
   if RetiredFiles <> nil then RetiredFiles.Free;
   if RetiredDirs <> nil then RetiredDirs.Free;
   if RetiredPins <> nil then RetiredPins.Free;

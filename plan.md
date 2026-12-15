@@ -1,3 +1,9 @@
+# 覆盖升级允许清单内的新增目录
+
+修复 MarkupSafe 3.0.3 → 3.0.4 元数据目录变化被拒。installer/safety.iss、installer/manual_rollback.iss：限制在 _internal 下，暂存并记录目录身份，固定事务日志后按父子顺序移入，提交前校验登记；回滚只逆序移除本次创建且身份匹配的空目录。日志固定前中断的未验证工作区仍保守拒绝。
+
+临时清单模拟 PASS：新增 3 目录、退役 1 目录。无 Qt 候选 Default.isl --syntax-only 9.125 秒通过，未发布。未实际运行安装，待 GitHub 包升级及中断复测。
+
 # 精简 Qt 与旧版独有文件清理
 
 viruswise.spec 两个 Analysis 排除 PyQt5/6 和 PySide2/6，未改环境。实际旧/新 onedir 214200273 → 130613539 字节；旧版独有的 118 个文件全在 PyQt5 下，新增 win32job.pyd。双 EXE 内嵌 Qt 模块和新目录 Qt 文件均为 0，主程序保留 EdgeChromium。
