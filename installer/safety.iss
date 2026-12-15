@@ -15,7 +15,8 @@ var
   ServiceUpgrade, ServiceRestoreSelected, ServiceChangeStarted, ServiceRestoreFailed: Boolean;
   UpgradeLock: THandle;
   UpgradePendingPath: String;
-  UpgradeCommitted, UpgradeVerified: Boolean;
+  UpgradeCommitted, UpgradeVerified, UpgradeBackupReady: Boolean;
+  UpgradeFailure: String;
   UpgradeAdditions: TStringList;
   PortableMode: Boolean;
   UpgradePage: TOutputProgressWizardPage;
@@ -185,6 +186,15 @@ end;
 function UpgradeText(EnglishText, ChineseText: String): String;
 begin
   if ActiveLanguage = 'zhcn' then Result := ChineseText else Result := EnglishText;
+end;
+
+procedure TraceUpgrade(Stage: String);
+begin
+  Log('[VW-UPGRADE] ' + Stage +
+    ' approved=' + IntToStr(Ord(UpgradeApproved)) + ' portable=' + IntToStr(Ord(PortableMode)) +
+    ' lock=' + IntToStr(Ord(UpgradeLock <> 0)) + ' pending=' + IntToStr(Ord(UpgradePendingPath <> '')) +
+    ' backup=' + IntToStr(Ord(UpgradeBackupReady)) + ' verified=' + IntToStr(Ord(UpgradeVerified)) +
+    ' committed=' + IntToStr(Ord(UpgradeCommitted)) + ' service=' + IntToStr(Ord(ServiceUpgrade)));
 end;
 
 procedure UpgradeProgress(EnglishText, ChineseText: String; Done, Total: Integer);
@@ -885,6 +895,7 @@ var
   Existing, CurrentExists: Boolean;
 begin
   Result := '';
+  TraceUpgrade('prepare.enter');
   UpgradeApproved := False;
   ServiceUpgrade := False;
   ServiceRestoreSelected := False;
@@ -916,6 +927,7 @@ begin
       end;
       AcquireUpgradeLock(Base);
       UpgradeApproved := True;
+      TraceUpgrade('prepare.locked');
       if CheckedPath(Base + '\.viruswise-update.pending', False) or
          CheckedPath(Base + '\' + MRWorkLeaf, True) or RegValueExists(HKA, Manifest, MRAnchor) then
         MRRecoverInterrupted(Base);
@@ -938,8 +950,10 @@ begin
       if Existing and (UpgradePage <> nil) then UpgradePage.Hide;
     end;
     if ServiceUpgrade then ConfirmServiceUpgrade;
+    TraceUpgrade('prepare.ready');
   except
     Result := GetExceptionMessage;
+    TraceUpgrade('prepare.failed: ' + Result);
     UpgradeApproved := False;
     ReleaseUpgradeLock;
   end;
@@ -994,6 +1008,7 @@ begin
     Dirs.Free;
   end;
   MRSaveJournal;
+  TraceUpgrade('journal.pinned entries=' + IntToStr(GetArrayLength(MREntries)));
   { Backups take time. Recheck our own service before the first write. }
   CheckNamedService;
   TemporaryMarker := MRWork + '\pending.tmp';
@@ -1019,33 +1034,61 @@ end;
 
 procedure VerifyManualOverwrite;
 begin
-  if not IsManualOverwrite or (UpgradePendingPath = '') or (UpgradeLock = 0) then
-    RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
-  { No registry writes until every incoming file has passed. Recheck at publication. }
-  ProcessUpgradePayload(FixedDirectory(''), PhaseVerify);
-  ProcessUpgradePayload(FixedDirectory(''), PhasePublish);
-  UpgradeVerified := True;
+  { Do not throw through the [Files] expression evaluator. Latch failures so
+    ssPostInstall cannot commit or present a second, misleading rollback error. }
+  TraceUpgrade('finalizer.enter');
+  if UpgradeFailure <> '' then Exit;
+  try
+    if not IsManualOverwrite or not UpgradeBackupReady or UpgradeVerified or
+       (UpgradePendingPath = '') or (UpgradeLock = 0) or (MRState <> mrRecording) then
+      RaiseException(CustomMessage('VWInPlaceOverwriteBlocked'));
+    TraceUpgrade('verify.begin');
+    ProcessUpgradePayload(FixedDirectory(''), PhaseVerify);
+    TraceUpgrade('publish.begin');
+    ProcessUpgradePayload(FixedDirectory(''), PhasePublish);
+    UpgradeVerified := True;
+    TraceUpgrade('publish.verified');
+  except
+    UpgradeFailure := GetExceptionMessage;
+    TraceUpgrade('finalizer.failed: ' + UpgradeFailure);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var LaunchCode: Integer;
 begin
+  TraceUpgrade('step=' + IntToStr(Ord(CurStep)));
   if not UpgradeApproved then Exit;
   if CurStep = ssInstall then begin
+    TraceUpgrade('backup.begin');
     if UpgradePage <> nil then UpgradePage.Show;
     try
-      StartManualOverwrite;
-      { A [Files] expression failure can be dismissed. Move old payloads only
-        here, after the journal is pinned, before any new payload is extracted. }
-      ProcessUpgradePayload(FixedDirectory(''), PhaseBackup);
+      try
+        StartManualOverwrite;
+        TraceUpgrade('backup.journal-ready');
+        ProcessUpgradePayload(FixedDirectory(''), PhaseBackup);
+        UpgradeBackupReady := True;
+        TraceUpgrade('backup.ready');
+      except
+        UpgradeFailure := GetExceptionMessage;
+        TraceUpgrade('backup.failed: ' + UpgradeFailure);
+        RaiseException(UpgradeFailure);
+      end;
     finally
       if UpgradePage <> nil then UpgradePage.Hide;
     end;
   end;
   if CurStep = ssPostInstall then begin
-    if not UpgradeVerified then RaiseException(CustomMessage('VWManualRecoveryRequired'));
+    TraceUpgrade('commit.check');
+    if (UpgradeFailure <> '') or not UpgradeBackupReady or not UpgradeVerified then begin
+      if UpgradeFailure = '' then UpgradeFailure := CustomMessage('VWInPlaceOverwriteBlocked');
+      TraceUpgrade('commit.blocked: ' + UpgradeFailure);
+      RaiseException(UpgradeFailure + #13#10 + UpgradeText(
+        'Upgrade not committed. See the setup log:', '升级未提交。安装日志：') + #13#10 + ExpandConstant('{log}'));
+    end;
     MRPin('C');
     UpgradeCommitted := True;
+    TraceUpgrade('commit.pinned');
     ClearManualPending;
     CommitManualRollback;
     if CheckedPath(FixedDirectory('') + '\' + MRWorkLeaf, True) then
@@ -1068,8 +1111,10 @@ var ManifestOK, FilesOK: Boolean;
 begin
   try
     if UpgradeApproved and not UpgradeCommitted then begin
+      TraceUpgrade('rollback.begin');
       ManifestOK := MRManifestRestore;
       FilesOK := RestoreManualRollback;
+      TraceUpgrade('rollback.result manifest=' + IntToStr(Ord(ManifestOK)) + ' files=' + IntToStr(Ord(FilesOK)));
       if ManifestOK and FilesOK then begin
         ClearManualPending;
         if MRState = mrRollingBack then
@@ -1079,10 +1124,11 @@ begin
       else MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
     end;
   except
-    Log(GetExceptionMessage);
+    TraceUpgrade('rollback.failed: ' + GetExceptionMessage);
     MsgBox(CustomMessage('VWManualRecoveryRequired'), mbError, MB_OK);
   end;
   ReleaseUpgradeLock;
+  TraceUpgrade('exit');
   if UpgradeAdditions <> nil then begin
     UpgradeAdditions.Free;
     UpgradeAdditions := nil;

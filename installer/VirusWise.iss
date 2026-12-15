@@ -3,6 +3,7 @@
 #endif
 
 [Setup]
+SetupLogging=yes
 AppId={{80F161EE-6735-43D7-B559-316A090B8477}
 AppName=VirusWise
 AppVersion={#AppVersion}
