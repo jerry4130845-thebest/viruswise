@@ -196,12 +196,12 @@ class _Matcher:
 
 
 class DeleteObserver:
-    def __init__(self, roots, window_seconds, threshold, log, *, files=(), evidence=None):
+    def __init__(self, roots, window_seconds, threshold, log, *, files=(), evidence=None, trial_scope=None):
         self._roots = tuple(map(_normal, roots))
         self._files = tuple(map(_normal, files))
         self._window, self._threshold, self._log = window_seconds, threshold, log
-        # The caller must also authorize this exact root and executable.
-        self._evidence = evidence if len(self._roots) == 1 and not self._files else None
+        self._trial_scope = trial_scope
+        self._evidence = evidence if trial_scope or (len(self._roots) == 1 and not self._files) else None
         self._lock = threading.Lock()
         self._thread = self._inbox = self._gap = None
         self._stop = threading.Event()
@@ -278,13 +278,17 @@ class DeleteObserver:
                 invalidate()
                 return
             try:
-                sink(action, key, owner, count, stamp)
+                if self._trial_scope:
+                    sink(action, key, owner, count, stamp, scope=scope)
+                else:
+                    sink(action, key, owner, count, stamp)
             except Exception:
                 gap.set()
                 invalidate()
 
+        scope = trial = None
         matcher = _Matcher(self._window, self._threshold, None, self._report,
-                           evidence=evidence if sink is not None else None)
+                           evidence=evidence if sink and not self._trial_scope else None)
 
         def publish(reason=''):
             failed = reason or losses or stats.get('errors')
@@ -310,7 +314,9 @@ class DeleteObserver:
                 if path in files or path.startswith(roots):
                     key = hashlib.blake2s(path.encode('utf-16-le'), digest_size=16).digest()
                     try:
-                        events.put_nowait((key, stamp, pid))
+                        # Keep only the root index, not the deleted filename.
+                        index = next((i for i, prefix in enumerate(roots) if path.startswith(prefix)), -1)
+                        events.put_nowait((key, stamp, pid, index))
                     except queue.Full:
                         gap.set()
 
@@ -351,20 +357,33 @@ class DeleteObserver:
                         publish()
                         if first_gap:
                             self._report(self.status())
+                    # The general observer still aggregates across all protected paths.
+                    # Never combine its counters with the one authorized directory.
+                    selected = self._trial_scope() if sink and self._trial_scope else None
+                    if selected is not scope:
+                        scope, trial = selected, None
+                        if scope and scope.root in self._roots:
+                            selected_index = self._roots.index(scope.root)
+                            trial = _Matcher(self._window, self._threshold, matcher.identity,
+                                             lambda message: None, evidence=evidence)
                     try:
-                        item = events.get(timeout=0 if matcher.pending else .05)
+                        item = events.get(timeout=0 if matcher.pending or (trial and trial.pending) else .05)
                     except queue.Empty:
                         item = None
                     try:
                         now = time.perf_counter()
                         if item and since <= item[1] <= now:
-                            matcher.feed(*item, now)
+                            matcher.feed(*item[:3], now)
+                            if trial and item[3] == selected_index:
+                                trial.feed(*item[:3], now)
                         if events.empty():
+                            if trial:
+                                trial.tick(now, interrupted)
                             matcher.tick(now, interrupted)
                     except OverflowError:
                         gap.set()
                     publish()
-                    if not item and matcher.pending:
+                    if not item and (matcher.pending or (trial and trial.pending)):
                         time.sleep(.002)
                 self._inbox = None
                 invalidate()

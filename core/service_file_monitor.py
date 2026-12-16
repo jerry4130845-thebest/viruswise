@@ -204,7 +204,8 @@ class FileObservation:
                     self._log('[ETW 观察] 暂停试验初始化失败')
             self._etw = DeleteObserver(tuple(policy['roots']), policy['window_seconds'],
                                        policy['threshold'], self._log, files=tuple(policy['files']),
-                                       evidence=self._trial.evidence if self._trial else None)
+                                       evidence=self._trial.evidence if self._trial else None,
+                                       trial_scope=self._trial.current_scope if self._trial else None)
             self._etw.start()
             if self._trial:
                 try:
