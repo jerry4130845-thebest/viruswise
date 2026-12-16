@@ -10,7 +10,12 @@ permissions:
 
 jobs:
   installer:
-    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'build'
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'build' ||
+      (github.ref_name == github.event.repository.default_branch && startsWith(github.event.head_commit.message, 'releases v'))
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      exe: ${{ steps.release.outputs.exe }}
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
@@ -21,6 +26,33 @@ jobs:
         with:
           python-version: '3.11'
           architecture: x64
+      - name: Validate release title, version and update.txt
+        id: release
+        if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'releases v')
+        shell: python
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          import os, re, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from versions import CURRENT_VERSION, CURRENT_CHANNEL
+
+          match = re.fullmatch(r'releases v([0-9]{1,10}(?:[.][0-9]{1,10}){2})( pre)?', os.environ['MESSAGE'].splitlines()[0])
+          if not match:
+              sys.exit('Expected: releases vX.Y.Z or releases vX.Y.Z pre')
+          version, pre = match.groups()
+          if (version, 'preview' if pre else 'stable') != (CURRENT_VERSION, CURRENT_CHANNEL):
+              sys.exit('Release title does not match versions.py')
+          notes = Path('update.txt')
+          if not notes.is_file() or notes.is_symlink() or notes.stat().st_size > 65536:
+              sys.exit('Commit a regular update.txt of at most 64 KiB in the repository root')
+          text = notes.read_text(encoding='utf-8-sig')
+          if not text.strip() or any(ord(c) < 32 and c not in '\r\n\t' for c in text):
+              sys.exit('Expected readable, non-empty UTF-8 update.txt')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              print(f"tag=v{version}{'-preview' if pre else ''}", file=out)
+              print(f"exe=viruswise_installer_v{version}{'_preview' if pre else ''}.exe", file=out)
       - name: Install build dependencies
         run: >-
           python -m pip install setuptools==65.5.0 pyinstaller==6.20.0
@@ -56,3 +88,32 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 30
+
+  publish:
+    needs: installer
+    if: github.event_name == 'push' && needs.installer.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: update.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.installer.outputs.exe }}
+          path: dist
+          skip-decompress: true
+      - name: Publish installer and update notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.installer.outputs.tag }}
+          EXE: ${{ needs.installer.outputs.exe }}
+        shell: bash
+        run: |
+          flags=()
+          if [[ "$TAG" == *-preview ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$TAG" "dist/$EXE" update.txt --target "$GITHUB_SHA" \
+            --title "VirusWise $TAG" --notes-file update.txt "${flags[@]}"

@@ -26,6 +26,7 @@ class DeleteTrial:
         self.lock = threading.Lock()
         self.scope = self.grant = self.worker = self.key = None
         self.cancel = threading.Event()
+        self.monitor = self.source = None
         self.failure = ''
         self.result = '仅观察，尚未授权'
 
@@ -40,6 +41,8 @@ class DeleteTrial:
         self.disable('试验已关闭')
         if self.worker:
             self.worker.join(4)
+        if self.monitor:
+            self.monitor.join(7)
 
     def control(self, data, sid, session):
         if data == 'cancel':
@@ -53,9 +56,7 @@ class DeleteTrial:
             return self.failure
         if not self.authorized(sid):
             return '仅观察：服务名单、部署或账户未通过核验'
-        roots = self.policy['roots']
-        if not roots or not self.policy['watch_delete']:
-            return '仅观察：请保存保护目录、开启删除监控并重启服务'
+
         if not self.healthy():
             return '仅观察：策略变化或事件源未就绪'
         now = time.perf_counter()
@@ -69,21 +70,72 @@ class DeleteTrial:
                 if self.grant:
                     return f'已授权一次 · 剩余 {int(self.grant.expires-now)} 秒'
                 return self.result
-            if self.grant or (self.worker and self.worker.is_alive()):
+            if self.grant or (self.worker and self.worker.is_alive()) or (self.monitor and self.monitor.is_alive()):
                 return '已有试验，不能重复授权'
             if not isinstance(data, dict) or set(data) != {'root', 'image', 'digest'}:
                 return '无效试验请求'
             image, = _clean_paths([data['image']])
-            if data['root'] not in roots:
-                return '授权失败：所选目录不在服务的保护列表，请保存并重启服务'
+            root, = _clean_paths([data['root']])
             if (not image.endswith('.exe')
                     or not re.fullmatch('[0-9a-f]{64}', data['digest'])
                     or self.whitelist.allows_hash(data['digest']) is not False):
                 return '仅观察：保护范围不符或已在白名单'
-            wait = self.policy['window_seconds'] + 1
-            self.scope = self.grant = Grant(sid, session, data['root'], image, data['digest'],
-                                           now + wait, now + wait + 300)
-            return f'已授权一次，请等待 {wait} 秒，再从资源管理器启动样本（5 分钟内有效）'
+            self.scope = Grant(sid, session, root, image, data['digest'], now, now + 300)
+            self.result = '正在准备临时目录监控'
+            ready = threading.Event()
+            self.monitor = threading.Thread(target=self._watch, args=(self.scope, ready),
+                                            name='delete-trial-source', daemon=True)
+            self.monitor.start()
+        if not ready.wait(6):
+            self.control('cancel', sid, session)
+            return '授权失败：临时监控启动超时'
+        return self.result
+
+    def _watch(self, scope, ready):
+        from core.service_file_monitor import FileObservation
+        source = FileObservation(etw_log=self.log)
+
+        def deliver(action, *args):
+            if action == 'loss':
+                with self.lock:
+                    if self.scope is scope:
+                        self.grant = self.scope = None
+                        self.cancel.set()
+                        self.result = '试验已停止：临时目录或 ETW 证据中断'
+                return
+            self.evidence(action, *args, scope=scope)
+
+        try:
+            # Separate stream: saved roots and earlier batches cannot contribute.
+            temporary = dict(self.policy, roots=[scope.root], files=[], watch_delete=True, watch_modify=False)
+            source.start(temporary=temporary, evidence=deliver)
+            deadline = time.perf_counter() + 1.5
+            while not source.source_ready() and time.perf_counter() < deadline and self.scope is scope:
+                time.sleep(.025)
+            with self.lock:
+                if self.scope is not scope:
+                    return
+                if not source.source_ready() or not self.healthy():
+                    self.result = '授权失败：请检查本地目录、权限及 ETW 状态'
+                    return
+                self.source = source
+                self.grant = scope
+                self.result = '已授权一次，可退出主界面并从资源管理器启动测试程序（5 分钟有效）'
+            ready.set()
+            while self.current_scope() is scope and source.source_ready():
+                time.sleep(.1)
+        except Exception:
+            self.result = '授权失败：无法监控所选目录'
+        finally:
+            with self.lock:
+                if self.scope is scope:
+                    self.scope = self.grant = None
+                    self.cancel.set()
+                    if ready.is_set():
+                        self.result = '授权已过期或监控停止'
+                self.source = None
+            ready.set()
+            source.close()
 
     def current_scope(self):
         # Retain this scope during the lease for late conflict retractions.
@@ -134,7 +186,9 @@ class DeleteTrial:
                 self.disable('日志不可用，已停止试验')
 
         def valid():
-            return (not cancel.is_set() and self.authorized(grant.sid) and self.healthy()
+            source = self.source
+            return (source is not None and source.source_ready() and not cancel.is_set()
+                    and self.authorized(grant.sid) and self.healthy()
                     and self.whitelist.allows_hash(grant.digest) is False)
 
         try:

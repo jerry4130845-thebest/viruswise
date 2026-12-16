@@ -1,3 +1,15 @@
+# ETW 单次试验：先选 EXE，再选临时保护目录
+
+取代旧版“只选已登记目录”限制。ui/nicegui_defense.py 保留原生确认，core/delete_trial_channel.py 等待服务就绪，core/service_delete_guard.py 与 core/service_file_monitor.py 在服务内临时固定并观察一个本地目录树，不写长期策略。授权成功后可直接退出主界面，5 分钟一次，撤回、结束或到期清理。已有长期监控时试验额外使用一个临时 ETW 会话。
+
+内存模拟通过 EXE → 目录 → 确认 → 服务、未登记子目录、同名前缀排除、五项触发和清理。未运行真实服务、测试样本或打包，待实机验证。
+
+# 覆盖安装：原样保留相同文件
+
+installer/manual_rollback.iss、installer/safety.iss：已核验的旧文件与目标 SHA-256 相同时不移入备份，沿用 onlyifdoesntexist 跳过复制，保留最终哈希复验和清单一致性检查，跳过相同注册表摘要重写。backup.ready 输出 reused/replaced/added。
+
+旧版与精简版两份本地 3.0.3 onedir 比对：1690 项可复用（108671211 字节），3 项变更，1 项新增，118 项退役。Default.isl --syntax-only 通过 8.234 秒。未运行真实升级，速度、实际复用与中断恢复待测；未改安装包下载方式或空间估算。
+
 # ETW 试验：手选保护目录
 
 保留原生 MessageBox。先选已保存的保护目录本身，再选测试 EXE。每次授权独立匹配所选目录树，通用观察统计不作为试验触发依据。模拟双流：其他目录 6 项、单文件 1 项、选中目录 4 项不触发，选中目录第 5 项触发一次，迟到冲突撤回。未执行实机挂起。

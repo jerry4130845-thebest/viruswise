@@ -1,5 +1,5 @@
-{ Program payloads move to same-volume numbered .old files immediately
-  before each install callback. Inno's own uninstall metadata must remain
+{ Only changed payloads move to numbered .old files before extraction.
+  Identical files stay in place. Inno's own uninstall metadata must remain
   in place for the engine, so that small subset still uses copy snapshots.
   Recovery uses only names from the compiled inventory, never journal paths. }
 
@@ -14,11 +14,12 @@ type
   TMRState = (mrIdle, mrRecording, mrRollingBack, mrCommitted);
   TMREntry = record
     Target, Backup, Digest, IncomingDigest: String;
-    Armed, RestoreAllowed: Boolean;
+    Armed, RestoreAllowed, Reused: Boolean;
   end;
 
 var
   MRState: TMRState;
+  MRReuseCount, MRReplaceCount, MRAddCount: Integer;
   MRBase, MRWork: String;
   MREntries: array of TMREntry;
   MRTargetOrder: TStringList;
@@ -251,19 +252,31 @@ begin
     if (MREntries[I].IncomingDigest <> '') and
        (CompareText(MREntries[I].IncomingDigest, ExpectedDigest) <> 0) then
       RaiseException('Manual rollback: conflicting expected digest: ' + Path);
-    if (MRJournalHash = '') or (MREntries[I].IncomingDigest = '') or MREntries[I].RestoreAllowed then
+    if (MRJournalHash = '') or (MREntries[I].IncomingDigest = '') or
+       MREntries[I].RestoreAllowed or MREntries[I].Reused then
       RaiseException('Missing journal or duplicate payload write: ' + Path);
     if not IsAddition then begin
       MRRequireProtected(MRWork);
       MRRequireProtected(Path);
       RequireWritableManagedFile(Path);
+      { ValidateFile just checked this file against the registered old hash.
+        onlyifdoesntexist skips it; final verification still hashes it again. }
+      if CompareText(MREntries[I].Digest, ExpectedDigest) = 0 then begin
+        MREntries[I].Reused := True;
+        MRReuseCount := MRReuseCount + 1;
+        Exit;
+      end;
       if not MRMove(Path, MREntries[I].Backup, 8) then
         MRRaiseWinError('cannot rename old file', Path, DLLGetLastError);
       MREntries[I].RestoreAllowed := True;
       RequirePlainUnlockedFile(MREntries[I].Backup);
       if CompareText(GetSHA256OfFile(MREntries[I].Backup), MREntries[I].Digest) <> 0 then
         RaiseException('Moved file digest changed: ' + Path);
-    end else MREntries[I].RestoreAllowed := True;
+      MRReplaceCount := MRReplaceCount + 1;
+    end else begin
+      MREntries[I].RestoreAllowed := True;
+      MRAddCount := MRAddCount + 1;
+    end;
     Exit;
   end;
   RaiseException('Manual rollback: missing new file journal entry: ' + Path);

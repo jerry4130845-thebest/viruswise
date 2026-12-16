@@ -162,12 +162,13 @@ class FileObservation:
         self._policy = None
         self._batches = {'deleted': {}, 'modified': {}}
 
-    def start(self):
+    def start(self, *, temporary=None, evidence=None):
         try:
-            self._policy = p = read_file_policy()
+            self._policy = p = read_file_policy() if temporary is None else temporary
             roots, files = p['roots'], p['files']
             if not (roots or files) or not (p['watch_modify'] or p['watch_delete']):
                 self._state = 'disabled'
+                self._start_channel(p)
                 return
             from core.active_defense import _DirectoryWatch
             from core.clamav import _windows_path
@@ -182,7 +183,8 @@ class FileObservation:
                 self._watches.append(watcher)
                 watcher.start()
             if p['watch_delete'] and self._etw_log is not None:
-                self._start_etw(p)
+                self._start_etw(p, evidence)
+            self._start_channel(p)
         except Exception:
             self.close()
             self._state = 'failed'
@@ -193,35 +195,32 @@ class FileObservation:
         except Exception:
             pass  # Event log failure must not interrupt the directory watchers.
 
-    def _start_etw(self, policy):
+    def _start_channel(self, policy):
+        if self._trial_factory:
+            try:
+                from core.delete_trial_channel import TrialChannel
+                self._trial = self._trial_factory(policy, self.policy_current)
+                self._channel = TrialChannel(self._trial)
+            except Exception:
+                self._log('[ETW 观察] 暂停试验通道不可用')
+
+    def _start_etw(self, policy, evidence):
         try:
             from core.etw_observer import DeleteObserver
 
-            if self._trial_factory:
-                try:
-                    self._trial = self._trial_factory(policy, self._trial_healthy)
-                except Exception:
-                    self._log('[ETW 观察] 暂停试验初始化失败')
             self._etw = DeleteObserver(tuple(policy['roots']), policy['window_seconds'],
                                        policy['threshold'], self._log, files=tuple(policy['files']),
-                                       evidence=self._trial.evidence if self._trial else None,
-                                       trial_scope=self._trial.current_scope if self._trial else None)
+                                       evidence=evidence)
             self._etw.start()
-            if self._trial:
-                try:
-                    from core.delete_trial_channel import TrialChannel
-                    self._channel = TrialChannel(self._trial)
-                except Exception:
-                    self._trial.disable('授权通道不可用')
         except Exception as exc:
             self._etw_failed = True
             self._stop_etw()
             self._log(f'[ETW 观察] 无法启动：{type(exc).__name__}，保留目录观察')
 
-    def _trial_healthy(self):
+    def source_ready(self):
         observer = self._etw
         return (self._state == 'observing' and not self._etw_failed and observer is not None
-                and observer.state() == 'running' and self.policy_current())
+                and observer.state() == 'running')
 
     def _stop_etw(self):
         if self._trial:

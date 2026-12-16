@@ -23,7 +23,7 @@ def request(command):
     with closing(win32file.CreateFile(_PIPE, _PIPE_IO, 0, None, 3, 0x40110000, None)) as pipe:
         win32pipe.SetNamedPipeHandleState(pipe, win32pipe.PIPE_READMODE_MESSAGE, None, None)
         with _verified_service_peer(pipe, require_ready=False):
-            deadline = monotonic() + 2
+            deadline = monotonic() + 8
             _write(pipe, payload, deadline)
             reply = _read(pipe, 1024, deadline).decode()
             with suppress(OSError):
@@ -68,7 +68,7 @@ class TrialChannel:
                 while True:
                     _connect(pipe, self.stop)
                     try:
-                        deadline = monotonic() + 2
+                        deadline = monotonic() + 8
                         data = _read(pipe, 4096, deadline, self.stop)
                         sid, session = _client(pipe)
                         result = self.guard.control(json.loads(data), sid, session)

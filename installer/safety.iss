@@ -474,6 +474,8 @@ begin
   if CompareText(GetSHA256OfFile(Path), Expected) <> 0 then
     RaiseException(FmtMessage(CustomMessage('VWModifiedFile'), [Path]));
   if Phase = PhaseVerify then Exit;
+  { Recheck the snapshot even when no registry update is needed. }
+  if CompareText(MRManifestRequireCurrent(RelativeName), Expected) = 0 then Exit;
   if not MRManifestSet(RelativeName, Expected) then
     RaiseException(FmtMessage(CustomMessage('VWInventoryChanged'), [RelativeName]));
 end;
@@ -1356,9 +1358,13 @@ begin
         StartManualOverwrite;
         TraceUpgrade('backup.journal-ready');
         InstallDirectories;
+        MRReuseCount := 0;
+        MRReplaceCount := 0;
+        MRAddCount := 0;
         ProcessUpgradePayload(FixedDirectory(''), PhaseBackup);
         UpgradeBackupReady := True;
-        TraceUpgrade('backup.ready');
+        TraceUpgrade('backup.ready reused=' + IntToStr(MRReuseCount) +
+          ' replaced=' + IntToStr(MRReplaceCount) + ' added=' + IntToStr(MRAddCount));
       except
         UpgradeFailure := GetExceptionMessage;
         TraceUpgrade('backup.failed: ' + UpgradeFailure);
