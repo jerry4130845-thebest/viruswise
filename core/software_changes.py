@@ -1,4 +1,8 @@
-"""Read-only, desktop-lifetime software and startup change notifications."""
+"""Read-only, service-owned software and startup change notifications."""
+import ctypes
+from ctypes import wintypes as w
+from contextlib import closing
+from uuid import uuid4
 import os
 import re
 import threading
@@ -56,9 +60,9 @@ def _registry(root, path, view, kind, previous):
     return rows
 
 
-def _startup(folder):
+def _startup(folder, token, previous):
     from win32com.shell import shell
-    path = shell.SHGetFolderPath(0, folder, 0, 0)
+    path = shell.SHGetFolderPath(0, folder, token, 0)
     with os.scandir(path) as entries:
         return {e.name.casefold(): _text(e.name) for e in entries
                 if e.name.casefold() != 'desktop.ini' and e.is_file(follow_symlinks=False)}
@@ -213,10 +217,10 @@ def _messages(changes, since):
             yield f'新增软件安装登记：{label}'
         elif evidence[key]:
             source = evidence[key][1]
-            yield f'{label} 已安装' + (f' · MSI 发起进程：{source}' if source else '')
+            yield f'{label} 已安装' + (f'，MSI 发起进程：{source}' if source else '')
 
 
-def _collect(state, now, stop):
+def _collect(state, now, stop, *, sid=None, token=None):
     changes = []
 
     def sample(source, read, *args):
@@ -228,40 +232,134 @@ def _collect(state, now, stop):
             return  # Keep this source's last known state on transient errors.
         changes.extend(state.update(source, rows, now))
 
-    for root in (reg.HKEY_CURRENT_USER, reg.HKEY_LOCAL_MACHINE):
-        for view in (reg.KEY_WOW64_64KEY, reg.KEY_WOW64_32KEY):
-            for kind, suffix in ((_INSTALL, 'Uninstall'), ('Run', 'Run'), ('RunOnce', 'RunOnce')):
-                sample((kind, root, view), _registry, root, _CURRENT + suffix, view, kind)
-    sample(('自动服务',), _registry, reg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Services', 0, '自动服务')
-    for folder in (7, 24):  # CSIDL_STARTUP / CSIDL_COMMON_STARTUP
-        sample(('启动文件夹', folder), lambda f, _: _startup(f), folder)
-    sample(('开机或登录计划任务',), _tasks)
+    if sid is None:
+        root, prefix = reg.HKEY_LOCAL_MACHINE, ''
+        sample(('自动服务',), _registry, root, r'SYSTEM\CurrentControlSet\Services', 0, '自动服务')
+        sample(('启动文件夹',), _startup, 24, 0)  # CSIDL_COMMON_STARTUP
+        sample(('开机或登录计划任务',), _tasks)
+    else:
+        if not token:
+            return []
+        root, prefix = reg.HKEY_USERS, sid + '\\'
+        sample(('启动文件夹',), _startup, 7, token)  # CSIDL_STARTUP, never SYSTEM
+    for view in (reg.KEY_WOW64_64KEY, reg.KEY_WOW64_32KEY):
+        for kind, suffix in ((_INSTALL, 'Uninstall'), ('Run', 'Run'), ('RunOnce', 'RunOnce')):
+            sample((kind, view), _registry, root, prefix + _CURRENT + suffix, view, kind)
     return changes
 
 
-def _publish(lines, log, notify):
+def _active():
+    """Only a unique, verified interactive logon may receive a notification."""
+    import win32ts as wts
+    import win32security as security
+    from .process_pause import _token_identity
+
+    sessions = [row['SessionId'] for row in wts.WTSEnumerateSessions(wts.WTS_CURRENT_SERVER_HANDLE)
+                if row['State'] == wts.WTSActive and 0 < row['SessionId'] < 0xffffffff]
+    if len(sessions) != 1:
+        return None
+    with closing(wts.WTSQueryUserToken(sessions[0])) as token:
+        sid, session, auth = _token_identity(token, security)
+        if (session == sessions[0] and sid.startswith(('S-1-5-21-', 'S-1-12-1-'))
+                and type(auth) is int and auth not in (0, 0x3e4, 0x3e5, 0x3e7)):
+            return sid, session, auth
+    return None
+
+
+def _user_rows(identity, state, now, stop):
+    import win32ts as wts
+    import win32security as security
+    from .process_pause import _token_identity
+
+    with closing(wts.WTSQueryUserToken(identity[1])) as token:
+        if _token_identity(token, security) != identity:
+            return []
+        # Never resolve a user's redirected folders with the service's access rights.
+        security.ImpersonateLoggedOnUser(token)
+        try:
+            return _collect(state, now, stop, sid=identity[0], token=token)
+        finally:
+            try:
+                security.RevertToSelf()
+            except Exception as exc:
+                raise _IdentityLost from exc
+
+
+class _IdentityLost(RuntimeError):
+    pass
+
+
+def _notify(identity, text):
+    if not identity:
+        return '未通知：无唯一可核验的活动会话'
+    send = ctypes.WinDLL('wtsapi32', use_last_error=True).WTSSendMessageW
+    send.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD,
+                     w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL]
+    send.restype = w.BOOL
+    title = 'VirusWise · 软件变更'
+    response = w.DWORD()
+    if _active() != identity:
+        return '未通知：会话已变化'
+    if send(None, identity[1], title, len(title.encode('utf-16-le')), text, len(text.encode('utf-16-le')),
+            0x40, 8, ctypes.byref(response), False):
+        return '已提交 Windows 会话通知'
+    return f'通知失败（Windows {ctypes.get_last_error()}）'
+
+
+def _publish(lines, log, identity):
     lines = list(dict.fromkeys(lines))
     if not lines:
         return
-    for line in lines:
-        log('软件变更 · ' + line)
+    message = '\n'.join(lines[:3])
+    if len(lines) > 3:
+        message += f'\n共 {len(lines)} 项，详情见安全日志。'
     try:
-        notify(lines[0] if len(lines) == 1 else f'检测到 {len(lines)} 项软件或自启动变更，详情见主日志。')
+        result = _notify(identity, message)
     except Exception:
-        log('软件变更 · Windows 通知不可用，请查看主日志。')
+        result = '通知失败'
+    for line in lines:
+        log(f'VirusWise: [安全事件] id=software-{uuid4().hex} {line.replace("·", "・")} · 仅提醒，不拦截 · {result}')
 
 
-def watch(stop: threading.Event, log, notify):
+def _watch(stop, log):
     import pythoncom
     pythoncom.CoInitialize()
     try:
-        state = Changes()
+        machine, user, identity = Changes(), Changes(), None
         since = time.time()
         while not stop.is_set():
-            changes = _collect(state, time.time(), stop)
-            lines = list(_messages(changes, max(since, time.time() - 60)))
-            if not stop.is_set():
-                _publish(lines, log, notify)
+            now = time.time()
+            changes = _collect(machine, now, stop)
+            try:
+                current = _active()
+                if current != identity:
+                    identity, user = current, Changes()
+                if identity and not stop.is_set():
+                    changes.extend(_user_rows(identity, user, now, stop))
+            except _IdentityLost:
+                return  # Terminate the worker; do not run another operation as this user.
+            except Exception:
+                identity, user = None, Changes()
+            if changes and not stop.is_set():
+                lines = list(_messages(changes, max(since, now - 60)))
+                if not stop.is_set():
+                    _publish(lines, log, identity)
             stop.wait(8)
     finally:
         pythoncom.CoUninitialize()
+
+
+class _Monitor:
+    def __init__(self, log):
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=_watch, args=(self.stop, log),
+                                       name='service-software-changes', daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2)
+
+
+def start_service_changes(log):
+    return _Monitor(log)

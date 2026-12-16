@@ -36,15 +36,26 @@ def notify_changes(message, stop):
     Thread(target=show, daemon=True, name='software-notification').start()
 
 
+_hidden = None
+
+
+def tray_hidden():
+    return _hidden is not None and _hidden.is_set()
+
+
 class TrayStartup:
     """Keep the Event out of NiceGUI's pre-spawn pickle probe."""
 
-    def __init__(self, exit_requested):
+    def __init__(self, exit_requested, hidden=None):
+        global _hidden
+        from multiprocessing import Event
         self.exit_requested = exit_requested
+        _hidden = Event() if hidden is None and exit_requested is not None else hidden
+        self.hidden = _hidden
 
     def __reduce__(self):
         from multiprocessing.context import get_spawning_popen
-        return TrayStartup, (self.exit_requested if get_spawning_popen() is not None else None,)
+        return TrayStartup, ((self.exit_requested, self.hidden) if get_spawning_popen() is not None else (None, None))
 
     def __call__(self):
         install_tray(self.exit_requested)
@@ -198,6 +209,8 @@ def _bind(form, exit_requested=None) -> None:
                 if not registered.GetValue(icon):
                     raise RuntimeError('Windows Shell rejected the notification icon')
             form.Hide()
+            if _hidden is not None:
+                _hidden.set()
             args.Cancel = True
         except Exception:
             args.Cancel = True
@@ -209,6 +222,12 @@ def _bind(form, exit_requested=None) -> None:
 
     # A vetoed close (including a cancelled Windows session end) must leave
     # the icon intact. Dispose only once the form actually closes or is disposed.
+    def visibility(*_):
+        if form.Visible and _hidden is not None and _hidden.is_set():
+            _hidden.clear()
+            remove_icon()
+
+    form.VisibleChanged += visibility
     form.FormClosed += remove_icon
     form.Disposed += remove_icon
     form.FormClosing += on_closing

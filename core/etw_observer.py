@@ -1,4 +1,4 @@
-"""Correlate DeletePath with directory notifications; never act on a process here."""
+"""Correlate ETW file events with directory notifications; never act on a process here."""
 
 import ctypes as C
 import hashlib
@@ -76,7 +76,9 @@ class _Pair:
 class _Matcher:
     """Single writer. A path can have several non-overlapping lifetimes."""
 
-    def __init__(self, window, threshold, identity, log, *, evidence=None):
+    def __init__(self, window, threshold, identity, log, *, evidence=None, writes=False):
+        self.writes = writes
+        self.verb = '修改' if writes else '删除'
         self.evidence = evidence
         self.window, self.threshold = window, threshold
         self.identity, self.log = identity, log
@@ -102,7 +104,7 @@ class _Matcher:
                 del self.batches[pair.owner]
 
     def feed(self, key, stamp, pid, now):
-        # pid=None denotes REMOVED. An unverified issuer (0) still competes.
+        # pid=None denotes the directory notice. An unverified issuer (0) still competes.
         rows = self.recent.setdefault(key, [])
         hits = [p for p in rows if abs(stamp - p.first) <= _PAIR
                 or (p.removed and abs(stamp - p.removed) <= _PAIR)
@@ -118,6 +120,12 @@ class _Matcher:
             rows.append(pair)
             self.retire.append((now + _HISTORY, key, pair))
         else:
+            # Multiple writes / directory notifications from one owner are common.
+            # Neither a different writer nor an unknown issuer may be coalesced.
+            if self.writes and len(hits) == 1:
+                pair = hits[0]
+                if (pid is None and pair.removed) or (pid and pair.pid == pid):
+                    return
             for pair in hits:
                 repeated = pair.removed if pid is None else bool(pair.stamp)
                 if (repeated or len(hits) > 1) and not pair.conflict:
@@ -130,7 +138,7 @@ class _Matcher:
                         for token, (count, stamp) in self.hits.pop(pair.owner, {}).items():
                             self.evidence('retract', token, pair.owner, count, stamp)
                         self.retracted += 1
-                        self.log(f'迟到冲突，更正：撤销 PID {pair.pid} 的一条删除归因')
+                        self.log(f'迟到冲突，更正：撤销 PID {pair.pid} 的一条{self.verb}归因')
             if pair.conflict or now - stamp > _PAIR:
                 return
         if pid is None:
@@ -191,17 +199,19 @@ class _Matcher:
                     self.hit_expiry.append((now + _HISTORY, owner, token))
                     self.evidence('hit', token, owner, len(batch), stamp)
                 name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:120]
-                self.log(f'{name}（PID {pair.pid}）{self.window:g} 秒内删除 {len(batch)} 个不同路径，'
+                self.log(f'{name}（PID {pair.pid}）{self.window:g} 秒内{self.verb} {len(batch)} 个不同路径，'
                          f'达到批量阈值，观察延迟 {self.delay:.1f} ms')
 
 
-class DeleteObserver:
+class _Observer:
+    _writes = False
+
     def __init__(self, roots, window_seconds, threshold, log, *, files=(), evidence=None, trial_scope=None):
         self._roots = tuple(map(_normal, roots))
         self._files = tuple(map(_normal, files))
         self._window, self._threshold, self._log = window_seconds, threshold, log
         self._trial_scope = trial_scope
-        self._evidence = evidence if trial_scope or (len(self._roots) == 1 and not self._files) else None
+        self._evidence = evidence
         self._lock = threading.Lock()
         self._thread = self._inbox = self._gap = None
         self._stop = threading.Event()
@@ -244,10 +254,10 @@ class DeleteObserver:
                 summary = self.status()
             self._report(summary)
 
-    def removed(self, absolute_path):
+    def _notice(self, absolute_path, pid=None):
         inbox = self._inbox
         if inbox:
-            inbox(absolute_path, time.perf_counter(), None)
+            inbox(absolute_path, time.perf_counter(), pid)
 
     def lost(self):
         gap = self._gap
@@ -288,7 +298,8 @@ class DeleteObserver:
 
         scope = trial = None
         matcher = _Matcher(self._window, self._threshold, None, self._report,
-                           evidence=evidence if sink and not self._trial_scope else None)
+                           evidence=evidence if sink and not self._trial_scope else None,
+                           writes=self._writes)
 
         def publish(reason=''):
             failed = reason or losses or stats.get('errors')
@@ -299,7 +310,6 @@ class DeleteObserver:
             self._snapshot = ('degraded' if failed else 'running', text)
 
         try:
-            from core.etw_probe import decode
             freq, devices, matcher.identity = _windows(self._roots + self._files)
 
             def canonical(path):
@@ -309,28 +319,26 @@ class DeleteObserver:
             roots = tuple(canonical(p).rstrip('\\') + '\\' for p in self._roots)
             files = {canonical(p) for p in self._files}
 
-            def enqueue(path, stamp, pid):
+            def select(path):
                 path = canonical(path)
                 if path in files or path.startswith(roots):
                     key = hashlib.blake2s(path.encode('utf-16-le'), digest_size=16).digest()
-                    try:
-                        # Keep only the root index, not the deleted filename.
+                    index = -1
+                    if self._trial_scope:
                         index = next((i for i, prefix in enumerate(roots) if path.startswith(prefix)), -1)
-                        events.put_nowait((key, stamp, pid, index))
+                    return key, index
+
+            def submit(target, stamp, pid):
+                if target is not None:
+                    try:
+                        events.put_nowait((target[0], stamp, pid, target[1]))
                     except queue.Full:
                         gap.set()
 
-            def receive(event, version, pid, tid, stamp, payload):
-                if event != 26:
-                    return
-                row = decode(version, payload)
-                if not row:
-                    gap.set()
-                    return
-                issuer = pid if tid and row[1] == tid and pid != 0xffffffff else 0
-                enqueue(row[3], stamp / freq, issuer)
+            def enqueue(path, stamp, pid):
+                submit(select(path), stamp, pid)
 
-            with capture(receive, flush_ms=5, delete_only=True) as stats:
+            with self._capture(freq, select, submit, gap) as stats:
                 def interrupted():
                     return (self._stop.is_set() or gap.is_set() or not events.empty()
                             or stats.get('errors') or previous != stats.get('events_lost', 0)
@@ -397,3 +405,23 @@ class DeleteObserver:
         finally:
             self._inbox = None
             invalidate()
+
+
+class DeleteObserver(_Observer):
+    def removed(self, absolute_path):
+        self._notice(absolute_path)
+
+    def _capture(self, freq, select, submit, gap):
+        from core.etw_probe import decode
+
+        def receive(event, version, pid, tid, stamp, payload):
+            if event != 26:
+                return
+            row = decode(version, payload)
+            if not row:
+                gap.set()
+                return
+            issuer = pid if tid and row[1] == tid and pid != 0xffffffff else 0
+            submit(select(row[3]), stamp / freq, issuer)
+
+        return capture(receive, flush_ms=5, delete_only=True)

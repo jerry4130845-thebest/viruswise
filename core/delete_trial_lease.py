@@ -9,7 +9,7 @@ import time
 from .process_pause import ProcessPause
 
 
-def _prompt(session, label, deadline):
+def _prompt(session, label, deadline, kind='批量删除'):
     # Never fall back to the service desktop or another logged-in session.
     import win32ts
     server = win32ts.WTS_CURRENT_SERVER_HANDLE
@@ -19,9 +19,9 @@ def _prompt(session, label, deadline):
     send.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD,
                      w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL]
     send.restype = w.BOOL
-    title = 'VirusWise · 批量删除试验'
-    text = (f'{label} 因批量删除被暂停，最多 30 秒。是否提前放行？\n'
-            '恢复后程序可能继续删除文件。选择“否”将等待自动恢复。')
+    title = 'VirusWise · 主动防御'
+    text = (f'{label} 因{kind}被暂停，最多 30 秒。是否提前放行？\n'
+            '恢复后程序可能继续该操作。选择“否”将等待自动恢复。')
     response = w.DWORD()
     timeout = math.ceil(deadline - time.monotonic())
     if timeout <= 0:
@@ -32,15 +32,22 @@ def _prompt(session, label, deadline):
     return {6: '用户提前放行', 7: '用户选择等待', 32000: '提醒超时'}.get(response.value, '未确认用户选择')
 
 
-def _wait(pause, session, label, cancel, validate):
+def _wait(pause, session, label, cancel, validate, kind):
     # The blocking WTS call owns no process handles. Late replies cannot
     # release a later lease, even if the PID or session number is reused.
     answer = []
 
     def notify():
         try:
-            if pause.active and not cancel.is_set():
-                answer.append(_prompt(session, label, pause.deadline))
+            from core.delete_trial_channel import ask_desktop
+            def alive():
+                return pause.active and not cancel.is_set() and time.monotonic() < pause.deadline
+
+            reply = ask_desktop(session, f'{label} · {kind}', pause.deadline, alive)
+            if reply:
+                answer.append(reply)
+            elif alive():
+                answer.append(_prompt(session, label, pause.deadline, kind))
         except Exception as exc:
             answer.append(f'提醒失败（{type(exc).__name__}）')
 
@@ -77,7 +84,7 @@ def _release(pause):
     return f'{retry}已释放本次暂停；{state}'
 
 
-def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.Event, validate, report):
+def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.Event, validate, report, *, kind='批量删除'):
     """Called on a dedicated worker. validate() rechecks the caller's evidence."""
     if type(session) is not int or not 0 < session < 0xffffffff or cancel.is_set():
         report('final', '未暂停：无效目标会话或已撤回')
@@ -91,7 +98,7 @@ def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.
     reason = '处置中断'
     try:
         report('paused', '已暂停，最迟 30 秒释放本次暂停')
-        reason = _wait(pause, session, label, cancel, validate)
+        reason = _wait(pause, session, label, cancel, validate, kind)
     except Exception as exc:
         reason = f'处置中断（{type(exc).__name__}）'
     finally:

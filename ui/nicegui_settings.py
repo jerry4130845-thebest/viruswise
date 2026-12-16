@@ -18,6 +18,7 @@ AUTO_QUARANTINE_KEY = 'nicegui_auto_quarantine_v1'
 _SENSITIVE_KEY = 'sensitive'
 SAFE_BROWSING_KEY = 'safe_browsing_api_key'
 _PREVIEW_TYPES = {'defense': '主动防御', 'download': '下载扫描', 'manual': '手动扫描'}
+TRAY_ALERT_KEY = 'nicegui_tray_alerts'
 _CLOSE_ACTIONS = {'exit': '直接退出', 'tray': '收进系统托盘'}
 _AUTOSAVE_OPTIONS = {DESKTOP_LANGUAGE_KEY: LANGUAGE_NAMES, DESKTOP_THEME_KEY: THEME_LABELS,
                      DESKTOP_CLOSE_ACTION_KEY: _CLOSE_ACTIONS}
@@ -96,9 +97,11 @@ class SettingsPage:
             self._appearance_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with settings_card('关闭窗口时'), settings_card_body():
             self._close_action = ui.select(_CLOSE_ACTIONS, label='点击 × 时').classes('w-56')
+            self._prefer_alerts = ui.checkbox('收进托盘后优先使用 NiceGUI 弹窗')
+            ui.label('收进托盘后可唤回常驻的 WebView 窗口。管理员主窗口可见时优先使用 NiceGUI，普通权限、已退出或无法确认显示时使用 Windows 提醒。').classes('vw-muted text-sm')
             self._close_status = ui.label().props('role=status').classes('vw-muted text-sm')
         self._desktop_selects = {DESKTOP_LANGUAGE_KEY: self._language, DESKTOP_THEME_KEY: self._theme,
-                                 DESKTOP_CLOSE_ACTION_KEY: self._close_action}
+                                 DESKTOP_CLOSE_ACTION_KEY: self._close_action, TRAY_ALERT_KEY: self._prefer_alerts}
         for key, select in self._desktop_selects.items():
             select.on_value_change(partial(self._desktop_changed, key))
         with settings_card('扫描设置', icon='tune'), settings_card_body():
@@ -175,13 +178,15 @@ class SettingsPage:
 
     def _can_edit_desktop(self, key: str) -> bool:
         # The close action has always been available in restricted mode.
-        return self._prefs_loaded and (not self._restricted or key == DESKTOP_CLOSE_ACTION_KEY)
+        return self._prefs_loaded and (not self._restricted or key in (DESKTOP_CLOSE_ACTION_KEY, TRAY_ALERT_KEY))
 
     def _desktop_changed(self, key: str, event) -> None:
         if self._syncing_desktop:
             return
         value = event.value
-        if not self._can_edit_desktop(key) or not isinstance(value, str) or value not in _AUTOSAVE_OPTIONS[key]:
+        valid = (type(value) is bool if key == TRAY_ALERT_KEY else
+                 isinstance(value, str) and value in _AUTOSAVE_OPTIONS[key])
+        if not self._can_edit_desktop(key) or not valid:
             self._restore_desktop()
             return
         if value == self._saved_desktop[key]:
@@ -191,8 +196,9 @@ class SettingsPage:
         self._cancel_autosave()
         if self._pending_desktop:
             self._autosave_handle = asyncio.get_running_loop().call_later(_AUTOSAVE_DELAY, self._flush_desktop)
-        status = self._close_status if key == DESKTOP_CLOSE_ACTION_KEY else self._appearance_status
-        pending = any((field == DESKTOP_CLOSE_ACTION_KEY) == (key == DESKTOP_CLOSE_ACTION_KEY) for field in self._pending_desktop)
+        status = self._close_status if key in (DESKTOP_CLOSE_ACTION_KEY, TRAY_ALERT_KEY) else self._appearance_status
+        close_keys = (DESKTOP_CLOSE_ACTION_KEY, TRAY_ALERT_KEY)
+        pending = any((field in close_keys) == (key in close_keys) for field in self._pending_desktop)
         status.set_text(_text('正在保存…', 'Saving…') if pending else '')
 
     def _cancel_autosave(self) -> None:
@@ -226,7 +232,7 @@ class SettingsPage:
         if (DESKTOP_LANGUAGE_KEY in patch or DESKTOP_THEME_KEY in patch) and not self._appearance_status.is_deleted:
             self._appearance_status.set_text(_text('已保存，语言和主题将在下次启动时生效。',
                                                    'Saved. Language and theme apply after restarting.') if saved else failed)
-        if DESKTOP_CLOSE_ACTION_KEY in patch and not self._close_status.is_deleted:
+        if (DESKTOP_CLOSE_ACTION_KEY in patch or TRAY_ALERT_KEY in patch) and not self._close_status.is_deleted:
             self._close_status.set_text(_text('关闭行为已保存。', 'Close behavior saved.') if saved else failed)
 
     def _set_safe_browsing_status(self, config: Mapping[str, object] | None) -> None:
@@ -319,7 +325,8 @@ class SettingsPage:
         if config is not None or not self._saved_desktop:
             appearance = desktop_preferences_from_config(config or {})
             self._saved_desktop = {DESKTOP_LANGUAGE_KEY: appearance.locale, DESKTOP_THEME_KEY: appearance.theme,
-                                   DESKTOP_CLOSE_ACTION_KEY: desktop_close_action(config or {})}
+                                   DESKTOP_CLOSE_ACTION_KEY: desktop_close_action(config or {}),
+                                   TRAY_ALERT_KEY: str((config or {}).get(TRAY_ALERT_KEY, '')).lower() == 'true'}
         # Keep queued user edits across navigation and key saves, but never
         # turn a failed read or a programmatic refill into a write.
         self._pending_desktop = {key: value for key, value in self._pending_desktop.items()
@@ -331,9 +338,9 @@ class SettingsPage:
             select.set_enabled(self._can_edit_desktop(key))
         pending = _text('正在保存…', 'Saving…')
         unreadable = _text('无法读取设置，不能保存。', 'Could not read settings. Changes cannot be saved.')
-        appearance_pending = any(key != DESKTOP_CLOSE_ACTION_KEY for key in self._pending_desktop)
+        appearance_pending = any(key not in (DESKTOP_CLOSE_ACTION_KEY, TRAY_ALERT_KEY) for key in self._pending_desktop)
         self._appearance_status.set_text(unreadable if config is None else pending if appearance_pending else '')
-        self._close_status.set_text(unreadable if config is None else pending if DESKTOP_CLOSE_ACTION_KEY in self._pending_desktop else '')
+        self._close_status.set_text(unreadable if config is None else pending if {DESKTOP_CLOSE_ACTION_KEY, TRAY_ALERT_KEY} & self._pending_desktop.keys() else '')
 
     def _restore_switches(self) -> None:
         self._syncing_prefs = True

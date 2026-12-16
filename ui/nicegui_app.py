@@ -57,12 +57,7 @@ class Desktop:
         self._last_service_message = None
         self._service_timer = app.timer(5, self._poll_service_log)
         app.on_shutdown(self.shutdown)
-        from threading import Event, Thread
-        from core.software_changes import watch
-        from ui.nicegui_tray import notify_changes
-        self._software_stop = stop = Event()
-        Thread(target=watch, args=(stop, main_log, lambda msg: notify_changes(msg, stop)),
-               name='software-changes', daemon=True).start()
+        self._service_alerts = None
 
     async def _poll_service_log(self):
         if self._stopping:
@@ -114,7 +109,8 @@ class Desktop:
         if self._stopping:
             return
         self._stopping = True
-        self._software_stop.set()
+        if self._service_alerts is not None:
+            self._service_alerts.close()
         clear_event_sink(self._sink)
         self._pump.deactivate()
         self._service_timer.deactivate()
@@ -280,6 +276,12 @@ class Desktop:
 
         ui.timer(0.15, refresh_task_gate)
         self._client = ui.context.client
+        if self._defense_alert is not None:
+            from ui.nicegui_defense_alert import install_alerts
+            if self._service_alerts is not None:
+                self._service_alerts.close()
+            self._service_alerts = install_alerts(self._client)
+            self._client.on_disconnect(self._service_alerts.close)
         if self._defense_alert is not None:
             self._client.on_disconnect(self._defense_alert.close)
             self._defense_alert.start()

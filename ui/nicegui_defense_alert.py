@@ -83,54 +83,6 @@ class DefenseAlert:
             self._stopped.set()
 
 
-def _decision_window(root, behavior, item):
-    import tkinter as tk
-    from datetime import datetime
-    from time import monotonic
-    from math import ceil
-
-    window = tk.Toplevel(root)
-    window.title('VirusWise · 已暂时挂起进程')
-    window.attributes('-topmost', True)
-    window.configure(bg=ALERT_SURFACE)
-    kind = {'modify': '修改受保护文件', 'delete': '删除受保护文件', 'system_write': '改动系统关键路径',
-            'batch_delete': '批量删除达到阈值', 'batch_modify': '批量修改达到阈值'}[item.kind]
-    started = datetime.fromtimestamp(item.created).strftime('%H:%M:%S')
-    tk.Label(window, text=f'{item.score} 分 · {kind}', bg=ALERT_SURFACE, fg=ALERT_INK,
-             font=(ALERT_FONT, 14, 'bold')).pack(anchor='w', padx=18, pady=(16, 6))
-    tk.Label(window, text=f'{item.entry.path}\nPID {item.pid} · 启动于 {started}', wraplength=470,
-             justify='left', bg=ALERT_SURFACE, fg=ALERT_INK).pack(anchor='w', padx=18)
-    countdown = tk.Label(window, bg=ALERT_SURFACE, fg=ALERT_MUTED)
-    countdown.pack(anchor='w', padx=18, pady=10)
-    row = tk.Frame(window, bg=ALERT_SURFACE)
-    row.pack(padx=18, pady=(0, 16))
-
-    def choose(action):
-        behavior.decide(item.key, action)
-        window.destroy()
-
-    def confirm():
-        stop.configure(text='确认终止（未保存内容会丢失）', command=lambda: choose('terminate'))
-
-    resume = tk.Button(row, text='恢复运行', command=lambda: choose('resume'))
-    resume.pack(side='left', padx=4)
-    tk.Button(row, text='恢复并加入桌面白名单', command=lambda: choose('allow')).pack(side='left', padx=4)
-    stop = tk.Button(row, text='终止进程…', command=confirm)
-    stop.pack(side='left', padx=4)
-    window.protocol('WM_DELETE_WINDOW', lambda: choose('resume'))
-    window.bind('<Escape>', lambda _: choose('resume'))
-    resume.focus_set()
-
-    def tick():
-        if behavior.visible() is not item or monotonic() >= item.deadline:
-            window.destroy()
-            return
-        countdown.configure(text=f'{ceil(item.deadline - monotonic())} 秒后自动恢复，关闭窗口也会恢复。')
-        window.after(200, tick)
-
-    tick()
-
-
 def _run_window(stopped, notice, behavior):
     import tkinter as tk
     from tkinter import font
@@ -169,19 +121,14 @@ def _run_window(stopped, notice, behavior):
             button.bind('<ButtonPress-1>', capture)
             button.configure(command=dismiss)
 
-            shown = None
             behavior.start()
 
             def poll():
-                nonlocal current, metrics, shown
+                nonlocal current, metrics
                 if stopped.is_set():
                     root.quit()
                     return
                 try:
-                    item = behavior.visible()
-                    if item is not None and item.key != shown:
-                        _decision_window(root, behavior, item)
-                        shown = item.key
                     key = notice.visible()
                     if key is None:
                         if current is not None:
@@ -227,3 +174,123 @@ def _run_window(stopped, notice, behavior):
     finally:
         if previous:
             native.set_dpi(previous)
+
+
+class _ServiceAlerts:
+    """A render acknowledgement is required before accepting a decision."""
+
+    def __init__(self, client):
+        from nicegui import ui
+        self.client = client
+        self.closed = False
+        self.dialog = None
+        self.timer = ui.timer(.7, self.poll)
+
+    def dismiss(self):
+        if self.dialog is not None:
+            dialog, self.dialog = self.dialog, None
+            if not dialog.is_deleted:
+                dialog.close()
+                dialog.delete()
+
+    def close(self):
+        self.closed = True
+        self.timer.cancel()
+        self.dismiss()
+
+    async def request(self, action, token=None):
+        import asyncio
+        from core.delete_trial_channel import alert_request
+        body = {'action': action}
+        if token:
+            body['token'] = token
+        return await asyncio.to_thread(alert_request, body)
+
+    async def reveal(self):
+        from nicegui import app
+        from ui.nicegui_tray import tray_hidden
+        from ui.nicegui_settings import TRAY_ALERT_KEY
+        from utils.config import load_config
+        if tray_hidden():
+            if str(load_config(strict=True).get(TRAY_ALERT_KEY, '')).lower() != 'true':
+                return False
+            app.native.main_window.show()
+            app.native.main_window.restore()
+        return await self.client.run_javascript(
+            'new Promise(resolve => setTimeout(() => resolve(document.visibilityState === "visible"), 150))',
+            timeout=.6) is True and not tray_hidden()
+
+    async def poll(self):
+        import asyncio
+        from time import monotonic
+        if self.closed or not self.client.has_socket_connection:
+            return
+        token = None
+        try:
+            item = await self.request('poll')
+            if self.closed or not item:
+                return
+            token = item['token']
+            if (await self.reveal() and not self.closed and
+                    min(item['until'], item['deadline']) > monotonic() + .35):
+                action = await self.present(item)
+            else:
+                action = 'fallback'
+            self.dismiss()
+            if not self.closed:
+                await self.request(action, token)
+        except Exception:
+            # A missing heartbeat expires on the service even on abrupt exit.
+            self.dismiss()
+            if token and not self.closed:
+                try:
+                    await self.request('fallback', token)
+                except Exception:
+                    pass
+        finally:
+            self.dismiss()
+
+    async def present(self, item):
+        import asyncio
+        from math import ceil
+        from time import monotonic
+        from nicegui import ui
+        from ui.nicegui_tray import tray_hidden
+        choice = asyncio.get_running_loop().create_future()
+
+        def decide(action):
+            if not choice.done():
+                choice.set_result(action)
+
+        self.dialog = ui.dialog().props('persistent')
+        with self.dialog, ui.card().classes('vw-card'):
+            ui.label('主动防御已暂停程序').classes('text-lg font-bold vw-service-alert')
+            ui.label(item['message']).classes('break-all')
+            ui.label('恢复后程序可能继续原操作。')
+            counter = ui.label()
+            with ui.row():
+                ui.button('等待自动恢复', on_click=lambda: decide('wait')).props('flat autofocus')
+                ui.button('仅本次提前放行', on_click=lambda: decide('release'))
+        self.dialog.open()
+        while not self.closed and self.client.has_socket_connection and not tray_hidden():
+            remaining = item['deadline'] - monotonic()
+            if remaining <= 0:
+                break
+            counter.set_text(f'{ceil(remaining)} 秒后自动恢复')
+            visible = await self.client.run_javascript(
+                '''new Promise(resolve => requestAnimationFrame(() => {
+                    const node = document.querySelector('.vw-service-alert');
+                    resolve(document.visibilityState === 'visible' && !!node?.getClientRects().length);
+                }))''', timeout=.5)
+            if self.closed or visible is not True or tray_hidden():
+                break
+            if await self.request('shown', item['token']) is not True:
+                break
+            await asyncio.wait([choice], timeout=.5)
+            if choice.done():
+                return choice.result()
+        return 'fallback'
+
+
+def install_alerts(client):
+    return _ServiceAlerts(client)

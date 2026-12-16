@@ -1,4 +1,4 @@
-"""Fail-closed identity checks for a single service-authorized deletion trial."""
+"""Fail-closed identity checks for service-owned file behavior decisions."""
 from contextlib import contextmanager, ExitStack
 import ctypes
 from ctypes import wintypes as w
@@ -75,7 +75,7 @@ def claim(pid, creation):
 
 def _require(ok):
     if not ok:
-        raise PauseUnavailable('Unverified deletion trial identity')
+        raise PauseUnavailable('Unverified file behavior identity')
 
 
 def _timestamp(kernel, process):
@@ -87,30 +87,61 @@ def _timestamp(kernel, process):
     return (values[0].dwHighDateTime << 32) | values[0].dwLowDateTime
 
 
+_EXCLUDED = frozenset({
+    'viruswise.exe', 'viruswiselauncher.exe', 'explorer.exe', 'services.exe', 'svchost.exe',
+    'onedrive.exe', 'filesynchoop.exe', 'chrome.exe', 'chromium.exe', 'msedge.exe',
+    'msedgewebview2.exe', 'firefox.exe', 'brave.exe', 'opera.exe', 'opera_gx.exe',
+    'vivaldi.exe', 'iexplore.exe', '360se.exe', '360chrome.exe', '360chromex.exe',
+    'qqbrowser.exe', 'browser.exe', 'waterfox.exe', 'librewolf.exe', 'arc.exe', 'zen.exe',
+})
+
+
+def _interactive_only(process):
+    import win32security as security
+
+    token = security.OpenProcessToken(process, security.TOKEN_QUERY)
+    try:
+        groups = security.GetTokenInformation(token, security.TokenGroups)
+        entries = [(security.ConvertSidToStringSid(sid), flags) for sid, flags in groups]
+        return (any(sid == 'S-1-5-4' and flags & 4 for sid, flags in entries)
+                and not any(sid == 'S-1-5-6' or sid.startswith('S-1-5-80-') for sid, _ in entries))
+    finally:
+        token.Close()
+
+
 @contextmanager
 def pin(owner, sid, session, image, sha256, stop, *, whitelist=None):
-    """Yield a borrowed handle only while the authorized executable is pinned.
+    """Preserve the trial interface; optional digest never bypasses hashing."""
+    _require(type(session) is int and 0 < session < 0xffffffff and isinstance(image, str))
+    with _verified(owner, sid, session, image, sha256, stop, whitelist) as (handle, _, _):
+        yield handle
 
-    The caller supplies the active service whitelist snapshot, never the SYSTEM
-    profile. The caller separately verifies the monitored directory and policy.
-    """
+
+@contextmanager
+def pin_business(owner, sid, whitelist, stop):
+    """Borrow a verified target and the session from its checked interactive token."""
+    _require(type(owner) is tuple and len(owner) == 3)
+    with _verified(owner, sid, None, owner[2], None, stop, whitelist) as verified:
+        yield verified
+
+
+@contextmanager
+def _verified(owner, sid, session, image, sha256, stop, whitelist):
     from core import clamav
 
     _require(type(owner) is tuple and len(owner) == 3 and not stop.is_set())
     pid, stamp, exe = owner
     _require(type(pid) is int and 4 < pid < 0xffffffff and pid != os.getpid()
              and type(stamp) is int and _EPOCH < stamp < (1 << 63)
-             and type(session) is int and 0 < session < 0xffffffff
-             and isinstance(sid, str) and sid and isinstance(sha256, str)
-             and re.fullmatch('[0-9a-f]{64}', sha256) and whitelist is not None)
+             and isinstance(sid, str) and sid and whitelist is not None
+             and (sha256 is None or isinstance(sha256, str) and re.fullmatch('[0-9a-f]{64}', sha256)))
     path = clamav._path(image)
     name = ntpath.basename(path).casefold()
     _require(isinstance(exe, str) and ntpath.normcase(exe) == ntpath.normcase(path)
              and name.endswith('.exe') and name not in SYSTEM_PROCESSES
-             and name not in {'viruswise.exe', 'viruswiselauncher.exe', 'msedgewebview2.exe',
-                              'onedrive.exe', 'filesynchoop.exe', 'explorer.exe'})
+             and name not in _EXCLUDED)
     snapshot = whitelist.snapshot_id
-    _require(snapshot and whitelist.allows_hash(sha256) is False)
+    _require(snapshot and (sha256 is None or whitelist.allows_hash(sha256) is False))
     win = clamav._Windows()
     windows = ntpath.normcase(win.windows_dir()).rstrip('\\')
     _require(not ntpath.normcase(path).startswith(windows + '\\'))
@@ -122,7 +153,8 @@ def pin(owner, sid, session, image, sha256, stop, *, whitelist=None):
         critical = w.BOOL()
         _require(kernel.GetProcessId(handle) == pid and _timestamp(kernel, target) == stamp)
         logon = _checked_logon(target, sid)
-        _require(logon[:2] == (sid, session))
+        _require(logon[0] == sid and type(logon[1]) is int and 0 < logon[1] < 0xffffffff
+                 and (session is None or session == logon[1]) and _interactive_only(target))
         proc = psutil.Process(pid)
         parent = proc.parent()
         _require(parent and parent.pid > 4 and not any(p.pid == pid for p in psutil.Process().parents()))
@@ -134,11 +166,13 @@ def pin(owner, sid, session, image, sha256, stop, *, whitelist=None):
         _require(info.links == 1 and ntpath.normcase(canonical) == ntpath.normcase(path))
         version = win.identity(file, info)
         _require(version and all(0 < tick <= stamp for tick in version[1:4]))
-        _require(_pinned_image_digest(win, file) == sha256 and win.identity(file, win.info(file)) == version)
+        digest = _pinned_image_digest(win, file)
+        _require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest)
+                 and (sha256 is None or digest == sha256) and win.identity(file, win.info(file)) == version)
         _require(proc.is_running() and proc.ppid() == parent.pid and parent.is_running()
                  and _checked_logon(target, sid) == logon and _checked_logon(explorer, sid) == logon
                  and kernel.WaitForSingleObject(int(explorer), 0) == 258
                  and kernel.IsProcessCritical(handle, ctypes.byref(critical)) and not critical.value
                  and kernel.WaitForSingleObject(handle, 0) == 258 and not stop.is_set()
-                 and whitelist.snapshot_id == snapshot and whitelist.allows_hash(sha256) is False)
-        yield handle
+                 and whitelist.allows_hash(digest) is False and whitelist.snapshot_id == snapshot)
+        yield handle, logon[1], digest

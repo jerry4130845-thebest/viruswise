@@ -1,33 +1,21 @@
-"""Interactive, bounded decisions based on local, attributed file audit records."""
-from dataclasses import dataclass
+"""Read-only desktop reminders based on local, attributed file audit records."""
+from collections import OrderedDict
 import ntpath
 import os
 from queue import Empty, Full, Queue
-from threading import Lock, Thread
+from threading import Thread
 from time import monotonic, time
-from uuid import uuid4
 
 import psutil
 
 from core import desktop_whitelist as whitelist
 from core.behavior_window import BehaviorWindow
-from core.delete_trial_identity import claim
+from core.delete_trial_identity import _EXCLUDED
 from core.defense_control import status_for_ui
-from core.process_pause import ProcessPause, verified_pause_handle
+from core.process_pause import verified_pause_handle
 from core.service_file_monitor import _clean_paths, _below, read_file_policy
 from utils.logging import main_log
 from utils.risk import SYSTEM_PROCESSES
-
-
-@dataclass(frozen=True)
-class Notice:
-    key: str
-    pid: int
-    created: float
-    entry: whitelist.Entry
-    score: int
-    kind: str
-    deadline: float
 
 
 def _classify(event, policy, windows):
@@ -44,8 +32,7 @@ def _classify(event, policy, windows):
 def _candidate(event, windows):
     name = ntpath.basename(event.image).casefold()
     if (event.pid <= 4 or event.pid == os.getpid() or not name.endswith('.exe')
-            or name in SYSTEM_PROCESSES or name in {'viruswise.exe', 'viruswiselauncher.exe',
-                                                     'msedgewebview2.exe', 'onedrive.exe', 'filesynchoop.exe'}
+            or name in SYSTEM_PROCESSES or name in _EXCLUDED
             or _below(ntpath.normcase(event.image), windows)):
         return None
     proc = psutil.Process(event.pid)
@@ -69,12 +56,11 @@ def _service_id():
 
 
 class DesktopBehavior:
-    """One decision owner. Neither UI callbacks nor audit callbacks operate on PIDs."""
+    """Only the service may initiate a pause. The desktop reports audit thresholds."""
     def __init__(self, stopped):
         self.stop = stopped
         self.events = Queue(maxsize=256)
-        self.lock = Lock()
-        self.current = self.choice = None
+        self._unknown = OrderedDict()
         self.status = '行为积分：等待本部署的防御服务运行。'
         self.window = BehaviorWindow()
         self.windows = ''
@@ -84,17 +70,10 @@ class DesktopBehavior:
         self._worker.start()
 
     def visible(self):
-        with self.lock:
-            return self.current if not self.choice and not self.stop.is_set() else None
+        return None  # Legacy pollers must never receive a second decision.
 
     def decide(self, key, choice):
-        with self.lock:
-            if (self.current is not None and self.current.key == key and self.choice is None
-                    and choice in ('resume', 'terminate', 'allow') and not self.stop.is_set()
-                    and monotonic() < self.current.deadline):
-                self.choice = choice
-                return True
-            return False
+        return False
 
     def _enqueue(self, event):
         try:
@@ -141,7 +120,7 @@ class DesktopBehavior:
                             try:
                                 self.process(event, policy, service)
                             except Exception:
-                                self.status = '行为积分：无法验证本次事件或处置结果。'
+                                self.status = '行为积分：无法验证本次审核事件。'
             except Exception:
                 self.status = '行为积分不可用：未能核验服务、审核或保护范围。'
             finally:
@@ -159,7 +138,7 @@ class DesktopBehavior:
         created = _candidate(event, self.windows)
         if not created:
             return
-        with verified_pause_handle(event.pid, expected_creation=created, expected_image=event.image) as pinned:
+        with verified_pause_handle(event.pid, expected_creation=created, expected_image=event.image):
             result = self.window.record(event.pid, created, event.record_id, event.timestamp,
                                         kind, event.path, now=now, batch_kind=event.kind,
                                         limit=(policy.get('threshold', 5) if event.kind == 'delete'
@@ -174,53 +153,16 @@ class DesktopBehavior:
                 self.window.reset(event.pid, created)
                 return
             reason = ({'delete': '批量删除', 'modify': '批量修改'}[batch] if batch else
-                      {20: '提醒', 50: '高风险', 80: '达到积分暂停阈值'}[level])
-            main_log(f'主动防御 · {entry.name}（PID {event.pid}）{score} 分：{reason}')
-            if (not batch and level != 80) or self.stop.is_set() or service != _service_id() or read_file_policy() != policy:
+                      {20: '提醒', 50: '高风险', 80: '高分提醒'}[level])
+            if (self.stop.is_set() or service != _service_id() or read_file_policy() != policy
+                    or not 0 <= time() - event.timestamp <= 5 or _candidate(event, self.windows) != created):
                 return
-            if not 0 <= time() - event.timestamp <= 5 or _candidate(event, self.windows) != created:
-                return
-            notice = Notice(uuid4().hex, event.pid, created, entry, score,
-                            'batch_' + batch if batch else kind, monotonic() + 30)
-            try:
-                with claim(event.pid, created) as owned:
-                    if owned and not self.stop.is_set():
-                        self._pause(notice, pinned, service)
-            except Exception:
-                main_log('行为积分：未能确认暂停或处置结果，请检查进程状态。')
-                raise
-            finally:
-                self.window.reset(event.pid, created)
-
-    def _pause(self, notice, pinned, service):
-        choice = None
-        with ProcessPause(pinned, expected_pid=notice.pid) as pause:
-            try:
-                with self.lock:
-                    self.current, self.choice = notice, None
-                check_at = monotonic() + 1
-                while pause.active and monotonic() < notice.deadline and not self.stop.wait(0.1):
-                    with self.lock:
-                        choice = self.choice
-                    if choice:
-                        break
-                    if monotonic() >= check_at:
-                        if _service_id() != service:
-                            return
-                        check_at = monotonic() + 1
-                if self.stop.is_set() or not pause.active or monotonic() >= notice.deadline:
-                    return
-                if choice == 'terminate':
-                    if _service_id() != service or self.stop.is_set():
-                        return
-                    with verified_pause_handle(notice.pid, expected_creation=notice.created,
-                                               expected_image=notice.entry.path):
-                        done = pause.terminate_confirmed(pinned, pid=notice.pid, deadline=notice.deadline)
-                    main_log('已确认进程退出。' if done else '终止已请求，尚未确认退出。')
-            finally:
-                with self.lock:
-                    self.current = self.choice = None
-        if choice == 'allow' and not self.stop.is_set():
-            _, count, skipped = whitelist.add_entries((notice.entry,), self.stop)
-            main_log('已恢复，文件已变化或不可读，未加入白名单。' if skipped else
-                     '已恢复并加入桌面白名单。' if count else '已恢复，桌面白名单已有该文件。')
+            # Deduplicate discovery only. A repeated digest still gets all risk
+            # notices and must always be checked against the current whitelist.
+            first = entry.hash not in self._unknown
+            self._unknown[entry.hash] = None
+            self._unknown.move_to_end(entry.hash)
+            if len(self._unknown) > 1024:
+                self._unknown.popitem(last=False)
+            marker = ' · 首次发现未收录指纹' if first else ''
+            main_log(f'行为积分提醒 · {entry.name}（PID {event.pid}）{score} 分：{reason}{marker}')

@@ -50,7 +50,16 @@ def _clean_paths(paths):
     return sorted(clean)
 
 
-def _policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), modify_threshold=10, window_seconds=1):
+def _policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), modify_threshold=10, window_seconds=1,
+            enforce_delete=False, enforce_modify=False, enforce_sid=None):
+    if type(enforce_delete) is not bool or type(enforce_modify) is not bool:
+        raise ValueError('Invalid enforcement switches')
+    if enforce_delete or enforce_modify:
+        storage._account_sid(enforce_sid)
+        if (enforce_delete and not watch_delete) or (enforce_modify and not watch_modify) or not (roots or files):
+            raise ValueError('缺少保护范围或相应监控未开启')
+    elif enforce_sid is not None:
+        raise ValueError('Unexpected enforcement owner')
     if (not isinstance(roots, (list, tuple)) or not isinstance(files, (list, tuple))
             or len(roots) + len(files) > MAX_ROOTS
             or type(watch_delete) is not bool or type(watch_modify) is not bool
@@ -64,7 +73,30 @@ def _policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), modify_
     if set(roots).intersection(files) or any(_below(path, file) for file in files for path in roots + files):
         raise ValueError('A protected file cannot be used as a directory')
     return dict(roots=roots, files=files, watch_delete=watch_delete, watch_modify=watch_modify,
-                threshold=threshold, modify_threshold=modify_threshold, window_seconds=window_seconds)
+                threshold=threshold, modify_threshold=modify_threshold, window_seconds=window_seconds,
+                enforce_delete=enforce_delete, enforce_modify=enforce_modify, enforce_sid=enforce_sid)
+
+
+def account_sid():
+    import win32api
+    import win32security as sec
+    token = sec.OpenProcessToken(win32api.GetCurrentProcess(), sec.TOKEN_QUERY)
+    try:
+        sid = sec.GetTokenInformation(token, sec.TokenUser)[0]
+        return storage._account_sid(sec.ConvertSidToStringSid(sid))
+    finally:
+        token.Close()
+
+
+def file_policy_exists():
+    try:
+        with _key() as (api, _, key):
+            api.RegQueryValueEx(key, _VALUE)
+            return True
+    except storage.BootBaselineError as exc:
+        if exc.code == 'baseline_missing':
+            return False
+        raise
 
 
 def read_file_policy():
@@ -79,7 +111,8 @@ def read_file_policy():
         return _policy([], True, True, 5)
     data = json.loads(blob)
     if (not isinstance(data, dict) or not _POLICY_FIELDS <= data.keys()
-            or data.keys() - _POLICY_FIELDS - {'files', 'modify_threshold', 'window_seconds'}):
+            or data.keys() - _POLICY_FIELDS - {'files', 'modify_threshold', 'window_seconds',
+                                            'enforce_delete', 'enforce_modify', 'enforce_sid'}):
         raise ValueError('Invalid file monitoring policy schema')
     return _policy(**data)
 
@@ -127,9 +160,13 @@ def _pin_policy(policy, stack, *, allow_missing_files=False):
 
 
 def save_file_policy(roots, watch_delete, watch_modify, threshold=5, *, files=(),
-                     modify_threshold=10, window_seconds=1):
+                     modify_threshold=10, window_seconds=1, enforce_delete=False, enforce_modify=False):
+    sid = account_sid() if enforce_delete or enforce_modify else None
+    if sid and read_file_policy()['enforce_sid'] not in (None, sid):
+        raise ValueError('请先关闭原账号的处置授权并保存')
     policy = _policy(roots, watch_delete, watch_modify, threshold, files=files,
-                     modify_threshold=modify_threshold, window_seconds=window_seconds)
+                     modify_threshold=modify_threshold, window_seconds=window_seconds,
+                     enforce_delete=enforce_delete, enforce_modify=enforce_modify, enforce_sid=sid)
     with ExitStack() as stack:
         with _key(write=True, validate=lambda: _pin_policy(policy, stack)) as (api, con, key):
             blob = json.dumps(policy, ensure_ascii=False).encode('utf-8')
@@ -147,12 +184,12 @@ def _watch_directories(roots, files):
 class FileObservation:
     """Fixed roots and files, bounded path-free history; no file contents or process actions."""
 
-    def __init__(self, *, etw_log=None, trial_factory=None):
-        self._trial_factory = trial_factory
-        self._trial = self._channel = None
+    def __init__(self, *, etw_log=None, guard_factory=None):
+        self._guard_factory = guard_factory
+        self._guard = None
         self._etw_log = etw_log
-        self._etw = None
-        self._etw_failed = False
+        self._sources = {}
+        self._failed = set()
         self._lock = Lock()
         self._watches = []
         self._pins = ExitStack()
@@ -162,13 +199,12 @@ class FileObservation:
         self._policy = None
         self._batches = {'deleted': {}, 'modified': {}}
 
-    def start(self, *, temporary=None, evidence=None):
+    def start(self):
         try:
-            self._policy = p = read_file_policy() if temporary is None else temporary
+            self._policy = p = read_file_policy()
             roots, files = p['roots'], p['files']
             if not (roots or files) or not (p['watch_modify'] or p['watch_delete']):
                 self._state = 'disabled'
-                self._start_channel(p)
                 return
             from core.active_defense import _DirectoryWatch
             from core.clamav import _windows_path
@@ -182,9 +218,11 @@ class FileObservation:
                                           on_observation=callback)
                 self._watches.append(watcher)
                 watcher.start()
-            if p['watch_delete'] and self._etw_log is not None:
-                self._start_etw(p, evidence)
-            self._start_channel(p)
+            if self._guard_factory:
+                self._guard = self._guard_factory(p, self.source_ready)
+            for kind in ('delete', 'modify'):
+                if p['watch_' + kind] and self._etw_log is not None:
+                    self._start_etw(p, kind)
         except Exception:
             self.close()
             self._state = 'failed'
@@ -195,46 +233,34 @@ class FileObservation:
         except Exception:
             pass  # Event log failure must not interrupt the directory watchers.
 
-    def _start_channel(self, policy):
-        if self._trial_factory:
-            try:
-                from core.delete_trial_channel import TrialChannel
-                self._trial = self._trial_factory(policy, self.policy_current)
-                self._channel = TrialChannel(self._trial)
-            except Exception:
-                self._log('[ETW 观察] 暂停试验通道不可用')
-
-    def _start_etw(self, policy, evidence):
+    def _start_etw(self, policy, kind):
         try:
-            from core.etw_observer import DeleteObserver
-
-            self._etw = DeleteObserver(tuple(policy['roots']), policy['window_seconds'],
-                                       policy['threshold'], self._log, files=tuple(policy['files']),
-                                       evidence=evidence)
-            self._etw.start()
+            if kind == 'delete':
+                from core.etw_observer import DeleteObserver as Observer
+            else:
+                from core.etw_modify_observer import ModifyObserver as Observer
+            threshold = policy['threshold' if kind == 'delete' else 'modify_threshold']
+            callback = partial(self._guard.evidence, kind) if self._guard else None
+            source = Observer(tuple(policy['roots']), policy['window_seconds'], threshold,
+                              self._log, files=tuple(policy['files']), evidence=callback)
+            self._sources[kind] = source
+            source.start()
         except Exception as exc:
-            self._etw_failed = True
-            self._stop_etw()
-            self._log(f'[ETW 观察] 无法启动：{type(exc).__name__}，保留目录观察')
+            self._failed.add(kind)
+            self._log(f'[ETW 观察] {kind} 无法启动：{type(exc).__name__}，保留目录观察')
 
-    def source_ready(self):
-        observer = self._etw
-        return (self._state == 'observing' and not self._etw_failed and observer is not None
-                and observer.state() == 'running')
+    def source_ready(self, kind):
+        source = self._sources.get(kind)
+        return (self._state == 'observing' and kind not in self._failed and source is not None
+                and source.state() == 'running' and self.policy_current())
 
     def _stop_etw(self):
-        if self._trial:
-            self._trial.close()
-            self._trial = None
-        if self._channel:
-            self._channel.close()
-            self._channel = None
-        observer, self._etw = self._etw, None
-        if observer is not None:
+        for source in self._sources.values():
             try:
-                observer.stop()
+                source.stop()
             except Exception:
                 self._log('[ETW 观察] 停止异常')
+        self._sources.clear()
 
     def policy_current(self):
         try:
@@ -245,7 +271,7 @@ class FileObservation:
     def _observe(self, watch_root, roots, files, kind, path):
         if kind == 'monitor_error':
             self._record(kind)
-            self._forward_delete(None)
+            self._forward(kind, None)
             return
         # Native callbacks are absolute names; never open or resolve them.
         if not isinstance(path, str):
@@ -256,21 +282,28 @@ class FileObservation:
             return
         path = ntpath.normcase(path)
         if _below(path, watch_root) and (path in files or any(_below(path, root) for root in roots)):
-            if kind == 'deleted':
-                self._forward_delete(path)
+            self._forward(kind, path)
             self._record(kind, path)
 
-    def _forward_delete(self, path):
-        observer = self._etw
-        if observer is None or self._etw_failed:
-            return
-        try:
-            if path is None:
-                observer.lost()
-            else:
-                observer.removed(path)
-        except Exception:
-            self._etw_failed = True  # No retries on the native watcher thread.
+    def _forward(self, kind, path):
+        for channel in ('delete', 'modify'):
+            source = self._sources.get(channel)
+            if not source or channel in self._failed:
+                continue
+            try:
+                if kind == 'monitor_error':
+                    source.lost()
+                elif channel == 'modify':
+                    if kind == 'modified':
+                        source.modified(path)
+                    else:
+                        source.invalidated(path)
+                elif kind == 'deleted':
+                    source.removed(path)
+            except Exception:
+                self._failed.add(channel)
+                if self._guard:
+                    self._guard.evidence(channel, 'loss', None, None, None, None)
 
     def _record(self, kind, path=None):
         with self._lock:
@@ -313,13 +346,13 @@ class FileObservation:
         # Preserve the authenticated history schema. Only expose a finite state,
         # never process identities or arbitrary log text over the pause endpoint.
         data = self.snapshot()
-        observer = self._etw
-        state = 'stopped'
-        if self._etw_failed or (observer and data['file_state'] == 'interrupted'):
+        states = {source.state() for source in self._sources.values()}
+        if self._failed or 'degraded' in states or self._state == 'interrupted':
             state = 'degraded'
-        elif observer is not None:
-            state = observer.state()
-        data['file_state'] += '_etw_' + state
+        else:
+            state = 'running' if 'running' in states else 'stopped'
+        flags = ''.join(k[0] for k in ('delete', 'modify') if self._guard and self._guard.eligible(k))
+        data['file_state'] += '_etw_' + state + ('_' + flags if flags else '')
         return data
 
     def close(self):
@@ -328,8 +361,8 @@ class FileObservation:
             self._rows.clear()
             for batch in self._batches.values():
                 batch.clear()
-        if self._trial:
-            self._trial.disable('目录监控关闭')
+        if self._guard:
+            self._guard.close()
         for watcher in self._watches:
             watcher.stop_event.set()
         try:

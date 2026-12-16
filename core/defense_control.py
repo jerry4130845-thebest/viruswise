@@ -837,7 +837,9 @@ def _desktop_handoff():
         raise DefenseControlError('desktop_baseline_empty', 'Desktop whitelist contains no entries')
     identity = snapshot_identity(entries)
     # Freshness of this immutable SCM handoff, not a legacy recording timestamp.
-    payload = json.dumps(dict(version=1, entries=entries, snapshot_id=identity, recorded_at=time.time()),
+    from core.service_file_monitor import account_sid
+    payload = json.dumps(dict(version=1, entries=entries, snapshot_id=identity,
+                              desktop_sid=account_sid(), recorded_at=time.time()),
                          sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
     if len(payload.encode('utf-8')) > MAX_HANDOFF_BYTES:
         raise DefenseControlError('baseline_too_large', 'Desktop whitelist exceeds the bounded SCM handoff size')

@@ -1,7 +1,5 @@
-"""Audit a narrow curl rule associated with a recorded CMD parent.
-
-WMI parentage is not actual-creator evidence. This observer never pauses
-anything and requires no process mutation rights.
+"""CMD is context, not creator evidence. Only the independently verified
+curl child may receive a short reversible lease for an explicit origin rule.
 """
 
 import ctypes
@@ -91,7 +89,7 @@ class ServiceCmdAudit:
     Polling is not admitted. No command text from the event is used.
     """
 
-    def __init__(self, *, user_sid, sources, notify):
+    def __init__(self, *, user_sid, sources, notify, whitelist=None, can_enforce=None):
         if (not isinstance(user_sid, str) or not re.fullmatch(r'S-1-(?:[0-9]+-)*[0-9]+', user_sid)
                 or user_sid in {'S-1-5-18', 'S-1-5-19', 'S-1-5-20'}):
             raise ValueError('A baseline-authorized ordinary user SID is required')
@@ -100,6 +98,11 @@ class ServiceCmdAudit:
         self._policy = CommandProtection(sources)
         self._user_sid = user_sid
         self._notify = notify
+        self._whitelist = whitelist
+        self._can_enforce = can_enforce
+        self._cancel = threading.Event()
+        self._worker = None
+        self._next_alert = 0.0
         self._started = _filetime_now()
         self._lock = threading.RLock()
         self._closed = False
@@ -109,6 +112,10 @@ class ServiceCmdAudit:
         with self._lock:
             self._closed = True
             self._seen.clear()
+            self._cancel.set()
+            worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2)
 
     def _fresh(self, stamp, now):
         return self._started <= stamp <= now and now - stamp <= _MAX_AGE * _TICKS_PER_SECOND
@@ -145,8 +152,8 @@ class ServiceCmdAudit:
                 parent, parent_time = query.open_image(ppid, cmd, handles, limited=True)
                 if not _FILETIME_EPOCH < parent_time < child_time:
                     return None
-                for image in (curl, cmd):
-                    CommandObserver._pin_image(win, image, handles)
+                image = CommandObserver._pin_image(win, curl, handles)
+                CommandObserver._pin_image(win, cmd, handles)
                 logon = _checked_logon(child, self._user_sid)
                 if logon != _checked_logon(parent, self._user_sid):
                     return None
@@ -156,13 +163,16 @@ class ServiceCmdAudit:
                 if (decision.status != 'match' or decision.rule_id != _RULE
                         or not query.live(child) or not query.live(parent)):
                     return None
-                return self._report(pid, child_time, stamp)
+                if not self._reserve(pid, child_time, stamp):
+                    return None
+                return self._dispatch(handles, pid, child_time, child, parent, logon,
+                                      query, win, image, curl, argv, ppid)
         except Exception:
             # A process can exit or become unverifiable at any point. Log
             # neither failed candidates nor exception text containing evidence.
             return None
 
-    def _report(self, pid, child_time, stamp):
+    def _reserve(self, pid, child_time, stamp):
         with self._lock:
             now = _filetime_now()
             if self._closed or not self._fresh(child_time, now) or not self._fresh(stamp, now):
@@ -172,11 +182,138 @@ class ServiceCmdAudit:
             if key in self._seen or len(self._seen) >= _MAX_SEEN:
                 return None
             self._seen.add(key)
-            event = dict(pid=pid, status='audit', reason='creator_unverified',
-                         rule_id=_RULE, pause_seconds=None)
-            try:
-                if self._notify(event.copy()) is False:
-                    return None
-            except Exception:
+            return True
+
+    def _emit(self, pid, stamp, status, reason, action, result):
+        event = dict(pid=pid, status=status, reason=reason, rule_id=_RULE,
+                     event_id=f'cmd.{pid}.{stamp}', pause_seconds=30 if status == 'paused' else None,
+                     summary=f'CMD 关联的 curl.exe（PID {pid}）命中指定来源静默下载规则 · {action} · {result}')
+        try:
+            if self._notify(event.copy()) is not False:
+                return event
+        except Exception:
+            pass
+        return None
+
+    def _audit(self, pid, stamp, child, logon, result):
+        alert = '未发送提醒'
+        try:
+            if not self._cancel.is_set() and _checked_logon(child, self._user_sid) == logon:
+                with self._lock:
+                    now = time.monotonic()
+                    send = now >= self._next_alert
+                    if send:
+                        self._next_alert = now + 10
+                if not send:
+                    alert = '已合并近期提醒'
+                elif _warn(logon[1]):
+                    alert = '已提交会话提醒'
+        except Exception:
+            pass
+        return self._emit(pid, stamp, 'audit', 'creator_unverified', '仅观察', f'{result}；{alert}')
+
+    def _dispatch(self, handles, pid, stamp, child, parent, logon, query, win, image, curl, argv, ppid):
+        # Only a narrow executable/script output subset qualifies for a lease.
+        # Other exact rule matches remain visible without affecting execution.
+        def audit(reason):
+            return self._audit(pid, stamp, child, logon, reason)
+
+        if (self._whitelist is None or not callable(self._can_enforce)
+                or not argv[4].lower().endswith(('.exe', '.msi', '.cmd', '.bat', '.ps1', '.vbs', '.js'))):
+            return audit('未启用处置或不属于高风险输出')
+
+        def work():
+            with owned:
+                paused = finished = False
+
+                def report(stage, text):
+                    nonlocal paused, finished
+                    if stage == 'paused':
+                        paused = True
+                    else:
+                        finished = True
+                        if not paused:
+                            return audit(text)
+                    return self._emit(pid, stamp, stage, 'cmd_download', '临时暂停', text)
+
+                try:
+                    self._lease(pid, stamp, child, parent, logon, query, win, image,
+                                curl, argv, ppid, report, lambda: paused)
+                except Exception:
+                    pass  # Never log exception text, argv, URLs or output paths.
+                if not finished:
+                    report('final', '暂停结果待核实' if paused else '处置条件未通过，未暂停')
+
+        with self._lock:
+            if self._closed:
                 return None
-            return event
+            if self._worker is None or not self._worker.is_alive():
+                owned = handles.pop_all()
+                try:
+                    worker = threading.Thread(target=work, name='VirusWise CMD lease', daemon=True)
+                    worker.start()
+                    self._worker = worker
+                    return None  # asynchronous results go to notify()
+                except Exception:
+                    handles.enter_context(owned)
+        return audit('处置线程不可用，未暂停')
+
+    def _lease(self, pid, stamp, child, parent, logon, query, win, image, curl, argv,
+               ppid, report, paused):
+        import psutil
+        from core.delete_trial_identity import claim, _timestamp
+        from core.delete_trial_lease import run_lease
+        from core.process_pause import _api, _open_process_instance
+        from core.service_command_guard import _pinned_image_digest
+
+        whitelist = self._whitelist
+        snapshot = whitelist.snapshot_id
+        if not snapshot or self._can_enforce() is not True or self._cancel.is_set():
+            return
+        version = win.identity(image, win.info(image))
+        if not version or not all(0 < tick <= stamp for tick in version[1:4]):
+            return
+        digest = _pinned_image_digest(win, image)
+        if whitelist.allows_hash(digest) is not False:
+            return report('final', '白名单已信任或状态不明，未暂停')
+        creation = psutil.Process(pid).create_time()
+        if not abs(creation - (stamp - _FILETIME_EPOCH) / _TICKS_PER_SECOND) <= 0.000004:
+            return
+        kernel, _, _, w = _api()
+        with ExitStack() as stack:
+            if stack.enter_context(claim(pid, creation)) is not True:
+                return report('final', '未取得独占处置权，本规则未暂停')
+            target = stack.enter_context(_open_process_instance(
+                pid, expected_creation=creation, expected_image=curl))
+            handle = int(target)
+
+            def validate():
+                critical = w.BOOL()
+                return (not self._cancel.is_set() and self._can_enforce() is True
+                        and _timestamp(kernel, target) == stamp and kernel.GetProcessId(handle) == pid
+                        and _checked_logon(target, self._user_sid) == logon
+                        and _checked_logon(parent, self._user_sid) == logon
+                        and query.recorded_parent(child, pid) == ppid
+                        and win.identity(image, win.info(image)) == version
+                        and whitelist.snapshot_id == snapshot and whitelist.allows_hash(digest) is False
+                        and read_handle_arguments(int(child)) == argv
+                        and query.live(child) and query.live(parent) and query.live(target)
+                        and kernel.IsProcessCritical(handle, ctypes.byref(critical)) and not critical.value
+                        and (paused() or self._fresh(stamp, _filetime_now()))
+                        and not self._cancel.is_set())
+
+            if validate() is True:
+                run_lease(handle, pid, logon[1], 'curl.exe', self._cancel, validate, report, kind='CMD 下载')
+
+
+def _warn(session):
+    """Nonblocking notification only; no response can affect a process."""
+    from ctypes import wintypes as w
+    send = ctypes.WinDLL('wtsapi32', use_last_error=True).WTSSendMessageW
+    send.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD,
+                     w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL]
+    send.restype = w.BOOL
+    title = 'VirusWise 安全提醒'
+    text = 'CMD 关联的 curl.exe 命中指定来源静默下载规则。本规则未暂停进程，请核查下载来源。'
+    return bool(send(None, session, title, len(title.encode('utf-16-le')), text,
+                     len(text.encode('utf-16-le')), 0x30, 15, ctypes.byref(w.DWORD()), False))

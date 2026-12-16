@@ -120,7 +120,12 @@ def _baseline_from_service_args(args):
     expected = payload.get('snapshot_id')
     if not isinstance(expected, str) or not hmac.compare_digest(identity, expected):
         raise ValueError('Whitelist handoff identity mismatch')
-    return WhitelistGuard(entries)
+    result = WhitelistGuard(entries)
+    # CLI payloads without a verified desktop owner remain observation-only.
+    if 'desktop_sid' in payload:
+        from core.service_baseline import _account_sid
+        result.desktop_sid = _account_sid(payload['desktop_sid'])
+    return result
 
 
 # 说明：下面名为 observe process creation 的函数负责实现本模块中的一项具体功能。
@@ -179,6 +184,10 @@ class _DirectoryWatch:
             self.actions[self._REMOVED] = "deleted"
             self.mask |= win32con.FILE_NOTIFY_CHANGE_FILE_NAME
         if watch_modify:
+            if on_observation is not None:
+                self.mask |= win32con.FILE_NOTIFY_CHANGE_FILE_NAME
+                for action in (1, 2, 4, 5):
+                    self.actions.setdefault(action, 'invalidated')
             self.actions[self._MODIFIED] = "modified"
             self.mask |= win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_SIZE
         self.stop_event = threading.Event()
@@ -913,31 +922,7 @@ class ScoringEngine:
         elif score < 80:
             log_block(f"动作 [50-80]: 高优告警 + 标记进程。")
         else:
-            log_block(f"动作 [80+]: 触顶阻断！挂起/终止进程，并持久化阻断规则。")
-            self.enforce_block(proc_info, fingerprint)
-
-    # 说明：下面名为 enforce block 的函数负责实现本模块中的一项具体功能。
-    def enforce_block(self, proc_info, fingerprint):
-        if self.whitelist is None:
-            raise RuntimeError("No whitelist loaded; enforcement is disabled")
-        if self.whitelist.allows(proc_info):
-            return
-        pid = proc_info.get("pid")
-        try:
-            p = psutil.Process(pid)
-            if p.create_time() != proc_info.get('create_time'):
-                return
-            p.suspend()
-            log_block(f"成功挂起进程 PID {pid}")
-        except Exception as e:
-            log_block(f"挂起进程 PID {pid} 失败: {e}，执行持久化阻断规则。")
-        
-        with self.lock:
-            cursor = self.conn.cursor()
-            cursor.execute("INSERT OR REPLACE INTO block_rules (fingerprint, reason, created_at) VALUES (?, ?, ?)",
-                           (fingerprint, "Score exceeded 80", datetime.now()))
-            self.conn.commit()
-
+            log_block('动作 [80+]: 高风险提醒；普通文件积分不触发处置。')
 
 
 # 说明：下面名为 VirusWiseService 的类负责实现本模块中的一项具体功能。
@@ -1028,6 +1013,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         monitor = pipeline = guard = publisher = baseline = None
         published_at = None
         cmd_audit = pause_endpoint = file_observation = None
+        software = alerts = account = None
+
+        def file_authorized():
+            return bool(self.is_running and account and self.whitelist and
+                        (current_policy() if baseline is not None else len(self.baseline_args) > 1))
 
         def current_policy():
             try:
@@ -1052,19 +1042,22 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         def history():
             # History is independent of enforcement readiness, but not of the
             # machine policy that authorizes the endpoint's reader.
-            if not self.is_running or not current_policy():
+            if not file_authorized():
                 return None
             snapshot = (file_observation.history() if file_observation is not None
                         else dict(file_state='failed', events=[], dropped=0))
             # WMI and polling are independent process observation sources.
             monitoring = (pipeline.worker_thread.is_alive()
                           and (monitor.wmi_thread.is_alive() or monitor.fallback_thread.is_alive()))
-            if self.is_running and current_policy():
+            if file_authorized():
                 return dict(snapshot, process_state='monitoring' if monitoring else 'failed')
             return None
 
         def audit(event):
-            # Keep command events in the existing audit log, not file history.
+            if event.get('summary') and event.get('event_id'):
+                from core.security_history import log_event
+                log_event(f"VirusWise: [安全事件] id={event['event_id']} {event['summary']}")
+                return True
             servicemanager.LogInfoMsg('VirusWise command protection: ' + json.dumps(event, ensure_ascii=True))
             return True
 
@@ -1113,7 +1106,8 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                 if guard is not None:
                     try:
                         from core.service_cmd_audit import ServiceCmdAudit
-                        cmd_audit = ServiceCmdAudit(user_sid=baseline.user_sid, sources=baseline.sources, notify=audit)
+                        cmd_audit = ServiceCmdAudit(user_sid=baseline.user_sid, sources=baseline.sources,
+                                                    notify=audit, whitelist=self.whitelist, can_enforce=can_enforce)
                     except Exception:
                         servicemanager.LogInfoMsg('VirusWise: CMD audit unavailable.')
             else:
@@ -1127,6 +1121,24 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             if not self.is_running:
                 return
 
+            from core.security_history import log_event
+            account = baseline.user_sid if baseline else getattr(self.whitelist, 'desktop_sid', None)
+            try:
+                from core.delete_trial_channel import start_alerts
+                alerts = start_alerts()
+            except Exception:
+                servicemanager.LogInfoMsg('VirusWise: using lightweight alerts only.')
+            try:
+                from core.software_changes import start_service_changes
+                def software_log(message):
+                    try:
+                        log_event(message)
+                    except Exception:
+                        servicemanager.LogInfoMsg('VirusWise: software event log unavailable.')
+                software = start_service_changes(software_log)
+            except Exception:
+                servicemanager.LogInfoMsg('VirusWise: software change monitoring unavailable.')
+
             observation_start = time.time()
             pipeline = TwoTierPipeline(process_created)
             monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p))
@@ -1134,21 +1146,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
             try:
                 from core.service_file_monitor import FileObservation
-                def trial_factory(policy, source_ok):
-                    from core.service_delete_guard import DeleteTrial
+                def guard_factory(policy, source_ok):
+                    from core.service_delete_guard import FileGuard
+                    return FileGuard(policy, account, self.whitelist, file_authorized, source_ok, log_event)
 
-                    def authorized(sid):
-                        if not self.is_running or self.whitelist is None:
-                            return False
-                        # Manual: fresh SCM whitelist + live admin desktop authorization.
-                        # Boot: also require the original account and boot policy revision.
-                        if len(self.baseline_args) != 1:
-                            return True
-                        return bool(baseline and sid == baseline.user_sid and current_policy())
-
-                    return DeleteTrial(policy, self.whitelist, authorized, source_ok, servicemanager.LogInfoMsg)
-
-                file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg, trial_factory=trial_factory)
+                file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg, guard_factory=guard_factory)
                 file_observation.start()
                 servicemanager.LogInfoMsg('VirusWise: file observation ' + file_observation.snapshot()['file_state'])
             except Exception:
@@ -1157,10 +1159,10 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                     file_observation = None
                 servicemanager.LogInfoMsg('VirusWise: service file observation unavailable.')
 
-            if self.is_running and current_policy():
+            if file_authorized():
                 try:
                     from core.defense_pause_protocol import ServicePauseEndpoint
-                    pause_endpoint = ServicePauseEndpoint(baseline.user_sid, guard, history=history)
+                    pause_endpoint = ServicePauseEndpoint(account, guard, history=history)
                 except Exception:
                     servicemanager.LogInfoMsg('VirusWise: desktop pause control and file history unavailable.')
 
@@ -1171,7 +1173,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                     pause_endpoint.close()
                     pause_endpoint = None
                     servicemanager.LogInfoMsg('VirusWise: desktop pause control and file history unavailable.')
-                if (guard is not None or pause_endpoint is not None) and not current_policy():
+                if baseline is not None and (guard is not None or pause_endpoint is not None) and not current_policy():
                     clear_readiness()
                     if guard is not None:
                         guard.close()
@@ -1226,7 +1228,15 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                             if file_observation is not None:
                                 file_observation.close()
                         finally:
-                            _stop_workers((monitor, pipeline))
+                            try:
+                                if alerts is not None:
+                                    alerts.close()
+                            finally:
+                                try:
+                                    if software is not None:
+                                        software.close()
+                                finally:
+                                    _stop_workers((monitor, pipeline))
 
 
 # 说明：下面名为 run service host 的函数负责实现本模块中的一项具体功能。
