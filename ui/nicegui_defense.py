@@ -285,14 +285,66 @@ class DefensePage:
                 return
             ui.label('仅显示经授权服务通道提供的文件活动汇总；手动启动不提供此历史。'
                      '汇总不显示路径、不关联进程，也不表示已拦截。').classes(_TEXT_STYLE)
-            ui.label('ETW 仅观察批量删除，不触发挂起。命中详情见 Windows 事件查看器 → Windows 日志 → 应用程序，'
-                     '搜索“ETW 观察”。').classes(_TEXT_STYLE)
+            ui.label('ETW 默认仅观察。试验要求唯一保护目录名为 ad_test，开启删除监控，且不包含单独文件。'
+                     '先保存并重启服务，再从管理员桌面授权一个测试程序。仅下一次命中有效，30 秒无人响应自动恢复。'
+                     '事件查看器 → Windows 日志 → 应用程序：搜索“安全事件”或“ETW 观察”。').classes(_TEXT_STYLE)
+            self._trial_status = ui.label('试验状态未查询').classes(_TEXT_STYLE)
+            with ui.row():
+                ui.button('授权一次删除试验', on_click=self._arm_trial).set_enabled(_service_admin())
+                ui.button('撤销试验并释放暂停', on_click=self._cancel_trial).set_enabled(_service_admin())
             self._history_summary = ui.label().props('role=status').classes(_TEXT_STYLE)
             columns = [dict(name=key, field=key, label=label, align='left') for key, label in (
                 ('time', '时间（UTC）'), ('kind', '文件活动'), ('count', '次数'))]
             self._history_table = ui.table(columns=columns, rows=[], row_key='id', pagination=10
                                            ).classes('w-full min-w-0')
             self._history_table.set_visibility(False)
+
+    async def _trial_request(self, command):
+        if not self._session_available() or not _service_admin():
+            return
+        activation = self._activation
+        try:
+            from core.delete_trial_channel import request
+            text = await asyncio.to_thread(request, command)
+        except Exception:
+            text = '无法确认试验状态，请检查服务版本、删除监控和管理员权限。'
+        if self._session_available() and activation == self._activation:
+            self._trial_status.set_text('ETW 删除试验：' + text)
+            if command != 'status':
+                ui.notify(text)
+
+    async def _cancel_trial(self):
+        await self._trial_request('cancel')
+
+    async def _arm_trial(self):
+        if not self._session_available() or not _service_admin() or not app.native.main_window:
+            return
+        activation = self._activation
+        try:
+            from core.service_file_monitor import read_file_policy
+            policy = await asyncio.to_thread(read_file_policy)
+            roots = policy['roots']
+            if len(roots) != 1 or policy['files'] or not policy['watch_delete']:
+                ui.notify('请仅保护一个 ad_test 测试目录并开启删除监控。')
+                return
+            selected = await app.native.main_window.create_file_dialog(FileDialog.OPEN, allow_multiple=False)
+            if not selected or len(selected) != 1 or not self._session_available():
+                return
+            entry = await asyncio.to_thread(local_whitelist.fingerprint, selected[0], Event())
+            if not entry.path.lower().endswith('.exe') or not 0 < entry.size <= 16 * 1024 * 1024:
+                ui.notify('请选择不超过 16 MiB 的测试用 EXE。')
+                return
+            prompt = (f'仅允许对以下测试程序暂停一次：\n{entry.path}\nSHA-256: {entry.hash}\n'
+                      f'测试目录：{roots[0]}\n仅使用可丢弃样本。30 秒后会恢复，删除可能继续。是否授权？')
+            if not self._session_available() or self._activation != activation:
+                return
+            if await asyncio.to_thread(ctypes.windll.user32.MessageBoxW, 0, prompt,
+                                       'VirusWise · 受控删除试验', 0x134) != 6:
+                return
+            if self._session_available() and self._activation == activation:
+                await self._trial_request(dict(root=roots[0], image=entry.path, digest=entry.hash))
+        except Exception:
+            ui.notify('无法核验试验程序或当前保护目录。', type='negative')
 
     async def _refresh_history(self):
         if not self._session_available() or self._history_busy:
@@ -314,6 +366,7 @@ class DefensePage:
             self._history_table.rows = rows
             self._history_table.update()
             self._history_table.set_visibility(bool(rows))
+            await self._trial_request('status')
         finally:
             self._history_busy = False
 

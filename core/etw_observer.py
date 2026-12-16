@@ -1,4 +1,4 @@
-"""Observation only: correlate DeletePath with independent directory notifications."""
+"""Correlate DeletePath with directory notifications; never act on a process here."""
 
 import ctypes as C
 import hashlib
@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from uuid import uuid4
 
 from core.etw_capture import capture
 
@@ -75,7 +76,8 @@ class _Pair:
 class _Matcher:
     """Single writer. A path can have several non-overlapping lifetimes."""
 
-    def __init__(self, window, threshold, identity, log):
+    def __init__(self, window, threshold, identity, log, *, evidence=None):
+        self.evidence = evidence
         self.window, self.threshold = window, threshold
         self.identity, self.log = identity, log
         self.matched = self.conflicts = self.retracted = self.unknown = 0
@@ -89,6 +91,8 @@ class _Matcher:
         self.batches = {}
         self.expiry = []
         self.watermark = 0
+        self.hits = {}
+        self.hit_expiry = deque()
 
     def _forget(self, key, pair):
         batch = self.batches.get(pair.owner)
@@ -121,6 +125,10 @@ class _Matcher:
                     self.conflicts += 1
                     if pair.owner:
                         self._forget(key, pair)
+                        # Even if a path was refreshed or its batch expired, a late
+                        # conflict may invalidate an already dispatched crossing.
+                        for token, (count, stamp) in self.hits.pop(pair.owner, {}).items():
+                            self.evidence('retract', token, pair.owner, count, stamp)
                         self.retracted += 1
                         self.log(f'迟到冲突，更正：撤销 PID {pair.pid} 的一条删除归因')
             if pair.conflict or now - stamp > _PAIR:
@@ -139,6 +147,13 @@ class _Matcher:
             rows.remove(pair)
             if not rows:
                 del self.recent[key]
+        while self.hit_expiry and self.hit_expiry[0][0] <= now:
+            _, owner, token = self.hit_expiry.popleft()
+            active = self.hits.get(owner)
+            if active:
+                active.pop(token, None)
+                if not active:
+                    del self.hits[owner]
         while self.pending and self.pending[0][0] <= now:
             if interrupted and interrupted():
                 return
@@ -167,18 +182,28 @@ class _Matcher:
                 batch[key] = pair
                 heapq.heappush(self.expiry, (pair.stamp, self.matched, key, pair))
             if before < self.threshold <= len(batch):
+                if self.evidence:
+                    if len(self.hit_expiry) >= _LIMIT:
+                        raise OverflowError
+                    token = uuid4().hex
+                    stamp = max(item.stamp for item in batch.values())
+                    self.hits.setdefault(owner, {})[token] = (len(batch), stamp)
+                    self.hit_expiry.append((now + _HISTORY, owner, token))
+                    self.evidence('hit', token, owner, len(batch), stamp)
                 name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:120]
                 self.log(f'{name}（PID {pair.pid}）{self.window:g} 秒内删除 {len(batch)} 个不同路径，'
                          f'达到批量阈值，观察延迟 {self.delay:.1f} ms')
 
 
 class DeleteObserver:
-    def __init__(self, roots, window_seconds, threshold, log, *, files=()):
+    def __init__(self, roots, window_seconds, threshold, log, *, files=(), evidence=None):
         self._roots = tuple(map(_normal, roots))
         self._files = tuple(map(_normal, files))
         self._window, self._threshold, self._log = window_seconds, threshold, log
+        # The caller must also authorize this exact root and executable.
+        self._evidence = evidence if len(self._roots) == 1 and not self._files else None
         self._lock = threading.Lock()
-        self._thread = self._inbox = None
+        self._thread = self._inbox = self._gap = None
         self._stop = threading.Event()
         self._snapshot = ('stopped', '已停止 配对 0，冲突 0，丢失 0')
 
@@ -199,6 +224,7 @@ class DeleteObserver:
             if self._thread is not None or not (self._roots or self._files):
                 return
             self._stop.clear()
+            self._gap = threading.Event()
             self._thread = threading.Thread(target=self._run, name='ETW-observer', daemon=True)
             self._thread.start()
 
@@ -221,19 +247,44 @@ class DeleteObserver:
     def removed(self, absolute_path):
         inbox = self._inbox
         if inbox:
-            inbox[0](absolute_path, time.perf_counter(), None)
+            inbox(absolute_path, time.perf_counter(), None)
 
     def lost(self):
-        inbox = self._inbox
-        if inbox:
-            inbox[1].set()
+        gap = self._gap
+        if gap is not None:
+            gap.set()
 
     def _run(self):
         events = queue.Queue(maxsize=4096)
-        gap = threading.Event()
+        gap = self._gap
         stats = {}
         losses = 0
-        matcher = _Matcher(self._window, self._threshold, None, self._report)
+        sink = self._evidence
+
+        def invalidate():
+            nonlocal sink
+            callback, sink = sink, None  # Fail closed until the next start().
+            if callback is not None:
+                try:
+                    callback('loss', None, None, None, None)
+                except Exception:
+                    self._report('证据撤回通知失败')
+
+        def evidence(action, key, owner, count, stamp):
+            if sink is None:
+                return
+            if self._stop.is_set() or gap.is_set() or stats.get('errors') or (
+                    stats.get('events_lost') or stats.get('buffers_lost')):
+                invalidate()
+                return
+            try:
+                sink(action, key, owner, count, stamp)
+            except Exception:
+                gap.set()
+                invalidate()
+
+        matcher = _Matcher(self._window, self._threshold, None, self._report,
+                           evidence=evidence if sink is not None else None)
 
         def publish(reason=''):
             failed = reason or losses or stats.get('errors')
@@ -279,15 +330,18 @@ class DeleteObserver:
                             or stats.get('errors') or previous != stats.get('events_lost', 0)
                             + stats.get('buffers_lost', 0))
 
-                self._inbox = enqueue, gap
+                self._inbox = enqueue
                 since = time.perf_counter()
                 previous = 0
                 publish()
                 while not self._stop.is_set():
                     if stats.get('errors'):
+                        invalidate()
                         raise OSError('capture')
                     total = stats.get('events_lost', 0) + stats.get('buffers_lost', 0)
                     if gap.is_set() or total != previous:
+                        invalidate()
+                        matcher.evidence = None
                         first_gap = not losses
                         losses += int(gap.is_set()) + max(0, total - previous)
                         previous = total
@@ -313,11 +367,14 @@ class DeleteObserver:
                     if not item and matcher.pending:
                         time.sleep(.002)
                 self._inbox = None
+                invalidate()
             losses += max(0, stats.get('events_lost', 0) + stats.get('buffers_lost', 0) - previous)
             publish()
         except Exception as exc:
+            invalidate()
             code = getattr(exc, 'winerror', None) or type(exc).__name__
             publish(f'采集不可用（{code}），')
             self._report(self.status())
         finally:
             self._inbox = None
+            invalidate()

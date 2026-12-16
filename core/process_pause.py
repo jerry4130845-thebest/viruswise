@@ -10,6 +10,7 @@ import math
 import os
 import ntpath
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 
 DEFAULT_PAUSE_SECONDS = 30.0
@@ -191,7 +192,8 @@ def read_handle_arguments(verified_handle):
 class ProcessPause:
     """Own exactly one non-inheritable state handle; release it on timeout."""
 
-    def __init__(self, verified_handle, *, expected_pid, seconds=DEFAULT_PAUSE_SECONDS):
+    def __init__(self, verified_handle, *, expected_pid, seconds=DEFAULT_PAUSE_SECONDS,
+                 before_pause=None, cancel=None):
         if (type(verified_handle) is not int or verified_handle <= 0 or
                 type(expected_pid) is not int or expected_pid <= 4 or expected_pid == os.getpid()):
             raise ValueError('A verified external process handle is required')
@@ -209,20 +211,53 @@ class ProcessPause:
         self._expected_pid = expected_pid
         self._state = None
         self._lock = threading.Lock()
-        self._timer = threading.Timer(seconds, self.close)
-        self._timer.daemon = True
+        self._closed = threading.Event()
+        self._armed = threading.Event()
+        ready = threading.Event()
+        guard = threading.Thread(target=self._watch, args=(ready, cancel),
+                                 name='VirusWise pause deadline', daemon=True)
         try:
             status = create(ctypes.byref(state), 0x1, None, handle, 0)  # PROCESS_STATE_CHANGE_STATE
             if status != 0 or not state.value:
                 raise PauseUnavailable(f'Windows did not create a process state handle (NTSTATUS 0x{status & 0xffffffff:08x})')
             self._state = state.value
-            status = change(state, handle, 0, None, 0, 0)
-            if status != 0:
-                raise PauseUnavailable(f'Windows rejected suspension (NTSTATUS 0x{status & 0xffffffff:08x})')
-            self._timer.start()
+            guard.start()
+            if not ready.wait(1.0) or not guard.is_alive():
+                raise PauseUnavailable('Pause watchdog is unavailable')
+            if before_pause is not None and before_pause() is not True:
+                raise PauseUnavailable('Evidence withdrawn before pause')
+            with self._lock:
+                if (cancel is not None and cancel.is_set()) or k.WaitForSingleObject(handle, 0) != 258:
+                    raise PauseUnavailable('Pause cancelled or target exited')
+                self.deadline = time.monotonic() + seconds
+                self._armed.set()
+                status = change(state, handle, 0, None, 0, 0)
+                if status != 0:
+                    raise PauseUnavailable(f'Windows rejected suspension (NTSTATUS 0x{status & 0xffffffff:08x})')
         except BaseException:
             self.close()
             raise
+
+    def _watch(self, ready, cancel):
+        # Do not depend on the caller, event logger or notification worker.
+        ready.set()
+        self._armed.wait()
+        while not self._closed.is_set():
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0 or (cancel is not None and cancel.is_set()):
+                try:
+                    self.close()
+                except OSError:
+                    self._closed.wait(0.25)
+            else:
+                self._closed.wait(remaining if cancel is None else min(remaining, 0.05))
+
+    def target_exited(self):
+        """Only while the caller still holds the original process handle."""
+        result = self._kernel.WaitForSingleObject(self._verified_handle, 0)
+        if result not in (0, 258):
+            raise PauseUnavailable('Cannot verify process status')
+        return result == 0
 
     @property
     def active(self):
@@ -263,7 +298,8 @@ class ProcessPause:
             if not self._kernel.CloseHandle(self._state):
                 raise ctypes.WinError(ctypes.get_last_error())
             self._state = None
-            self._timer.cancel()
+            self._closed.set()
+            self._armed.set()
 
     def __enter__(self):
         return self

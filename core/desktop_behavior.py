@@ -11,6 +11,7 @@ import psutil
 
 from core import desktop_whitelist as whitelist
 from core.behavior_window import BehaviorWindow
+from core.delete_trial_identity import claim
 from core.defense_control import status_for_ui
 from core.process_pause import ProcessPause, verified_pause_handle
 from core.service_file_monitor import _clean_paths, _below, read_file_policy
@@ -182,7 +183,9 @@ class DesktopBehavior:
             notice = Notice(uuid4().hex, event.pid, created, entry, score,
                             'batch_' + batch if batch else kind, monotonic() + 30)
             try:
-                self._pause(notice, pinned, service)
+                with claim(event.pid, created) as owned:
+                    if owned and not self.stop.is_set():
+                        self._pause(notice, pinned, service)
             except Exception:
                 main_log('行为积分：未能确认暂停或处置结果，请检查进程状态。')
                 raise

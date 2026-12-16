@@ -147,7 +147,9 @@ def _watch_directories(roots, files):
 class FileObservation:
     """Fixed roots and files, bounded path-free history; no file contents or process actions."""
 
-    def __init__(self, *, etw_log=None):
+    def __init__(self, *, etw_log=None, trial_factory=None):
+        self._trial_factory = trial_factory
+        self._trial = self._channel = None
         self._etw_log = etw_log
         self._etw = None
         self._etw_failed = False
@@ -195,15 +197,38 @@ class FileObservation:
         try:
             from core.etw_observer import DeleteObserver
 
+            if self._trial_factory:
+                try:
+                    self._trial = self._trial_factory(policy, self._trial_healthy)
+                except Exception:
+                    self._log('[ETW 观察] 暂停试验初始化失败')
             self._etw = DeleteObserver(tuple(policy['roots']), policy['window_seconds'],
-                                       policy['threshold'], self._log, files=tuple(policy['files']))
+                                       policy['threshold'], self._log, files=tuple(policy['files']),
+                                       evidence=self._trial.evidence if self._trial else None)
             self._etw.start()
+            if self._trial:
+                try:
+                    from core.delete_trial_channel import TrialChannel
+                    self._channel = TrialChannel(self._trial)
+                except Exception:
+                    self._trial.disable('授权通道不可用')
         except Exception as exc:
             self._etw_failed = True
             self._stop_etw()
             self._log(f'[ETW 观察] 无法启动：{type(exc).__name__}，保留目录观察')
 
+    def _trial_healthy(self):
+        observer = self._etw
+        return (self._state == 'observing' and not self._etw_failed and observer is not None
+                and observer.state() == 'running' and self.policy_current())
+
     def _stop_etw(self):
+        if self._trial:
+            self._trial.close()
+            self._trial = None
+        if self._channel:
+            self._channel.close()
+            self._channel = None
         observer, self._etw = self._etw, None
         if observer is not None:
             try:
@@ -303,6 +328,8 @@ class FileObservation:
             self._rows.clear()
             for batch in self._batches.values():
                 batch.clear()
+        if self._trial:
+            self._trial.disable('目录监控关闭')
         for watcher in self._watches:
             watcher.stop_event.set()
         try:

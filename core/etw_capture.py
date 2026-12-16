@@ -217,9 +217,15 @@ def capture(callback, *, flush_ms=0, writes=False, delete_only=False):
                 stats['mean_flush_ms'] = round(flush_ns / stats['flushes'] / 1e6, 3)
                 stats['mean_cycle_ms'] = round((time.perf_counter_ns() - first) / stats['flushes'] / 1e6, 3)
 
+        def flush_worker():
+            try:
+                flush_loop()
+            except Exception:
+                stats['errors'] += 1  # A dead flusher invalidates live evidence.
+
         flusher = None
         if flush_ms:
-            flusher = threading.Thread(target=flush_loop, name=name + '-flush')
+            flusher = threading.Thread(target=flush_worker, name=name + '-flush')
             flusher.start()
         try:
             yield stats

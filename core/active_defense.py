@@ -1134,7 +1134,21 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
             try:
                 from core.service_file_monitor import FileObservation
-                file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg)
+                def trial_factory(policy, source_ok):
+                    from core.service_delete_guard import DeleteTrial
+
+                    def authorized(sid):
+                        if not self.is_running or self.whitelist is None:
+                            return False
+                        # Manual: fresh SCM whitelist + live admin desktop authorization.
+                        # Boot: also require the original account and boot policy revision.
+                        if len(self.baseline_args) != 1:
+                            return True
+                        return bool(baseline and sid == baseline.user_sid and current_policy())
+
+                    return DeleteTrial(policy, self.whitelist, authorized, source_ok, servicemanager.LogInfoMsg)
+
+                file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg, trial_factory=trial_factory)
                 file_observation.start()
                 servicemanager.LogInfoMsg('VirusWise: file observation ' + file_observation.snapshot()['file_state'])
             except Exception:
