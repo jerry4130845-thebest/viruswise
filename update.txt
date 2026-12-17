@@ -1,1 +1,1 @@
-Fixed bugs now ready to use
+inno setup bugs Fixed

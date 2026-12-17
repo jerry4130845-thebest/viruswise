@@ -45,14 +45,16 @@ procedure VWSCopy(var Value: Cardinal; Address, Bytes: Cardinal);
 function VWSWrite(Destination: Cardinal; Source: String; Capacity: Integer): Cardinal;
   external 'lstrcpynW@kernel32.dll stdcall';
 
-procedure VWSError(Code: Integer);
+procedure VWSError(Site: String; Code: Integer);
 begin
+  Log('[VW-UPGRADE] service.error site=' + Site + ' win32=' + IntToStr(Code));
   RaiseException(UpgradeText('VirusWise service migration failed. Windows error: ',
     'VirusWise 服务迁移失败，Windows 错误：') + IntToStr(Code));
 end;
 
-procedure VWSReject;
+procedure VWSReject(Site: String);
 begin
+  Log('[VW-UPGRADE] service.reject site=' + Site);
   RaiseException(UpgradeText('Service identity, policy or state is unsupported or has changed.',
     '服务归属、策略或状态不受支持，或已发生变化。'));
 end;
@@ -62,7 +64,7 @@ var Exe: String;
 begin
   Exe := AddBackslash(ExpandConstant('{app}')) + 'VirusWise.exe';
   if not IsMachineMode or not IsAdminInstallMode or (Pos('%', Exe) <> 0) or
-     (Pos('"', Exe) <> 0) or not FileExists(Exe) or not VerifyMachineUpgradePath(Exe, True) then VWSReject;
+     (Pos('"', Exe) <> 0) or not FileExists(Exe) or not VerifyMachineUpgradePath(Exe, True) then VWSReject('command.path');
   Result := '"' + Exe + '" --service';
 end;
 
@@ -79,7 +81,7 @@ begin
   Result := '';
   P := VWSField(Buffer, Offset);
   if P = 0 then Exit;
-  if (P < Buffer) or ((P mod 2) <> 0) then VWSReject;
+  if (P < Buffer) or ((P mod 2) <> 0) then VWSReject('text.pointer');
   while P <= Buffer + VWSBufferSize - 2 do begin
     Ch := 0;
     VWSCopy(Ch, P, 2);
@@ -87,30 +89,30 @@ begin
     Result := Result + Chr(Ch);
     P := P + 2;
   end;
-  VWSReject;
+  VWSReject('text.unterminated');
 end;
 
 procedure VWSCheckPolicy(Policy: String; Mode, Delayed: Cardinal);
 var Prefix, S: String; I: Integer;
 begin
-  if (Mode < 2) or (Mode > 4) or (Delayed > 1) or ((Delayed <> 0) and (Mode <> 2)) then VWSReject;
+  if (Mode < 2) or (Mode > 4) or (Delayed > 1) or ((Delayed <> 0) and (Mode <> 2)) then VWSReject('policy.mode');
   if Policy = '' then Exit;
   Prefix := 'VirusWise service policy v1; CLI=on';
   if Pos(Prefix, Policy) <> 1 then Prefix := 'VirusWise service policy v1; CLI=off';
   if Policy = Prefix then Exit;
   Prefix := Prefix + '; ProtectionDelaySeconds=';
-  if (Pos(Prefix, Policy) <> 1) or (Mode <> 2) or (Delayed <> 0) then VWSReject;
+  if (Pos(Prefix, Policy) <> 1) or (Mode <> 2) or (Delayed <> 0) then VWSReject('policy.format');
   S := Copy(Policy, Length(Prefix) + 1, Length(Policy));
-  if (Length(S) < 1) or (Length(S) > 4) then VWSReject;
-  for I := 1 to Length(S) do if Pos(S[I], '0123456789') = 0 then VWSReject;
-  if (S[1] = '0') or (StrToInt(S) > 3600) then VWSReject;
+  if (Length(S) < 1) or (Length(S) > 4) then VWSReject('policy.length');
+  for I := 1 to Length(S) do if Pos(S[I], '0123456789') = 0 then VWSReject('policy.digit');
+  if (S[1] = '0') or (StrToInt(S) > 3600) then VWSReject('policy.range');
 end;
 
 function VWSState(H: THandle): Cardinal;
 var Info: TVWSStatus;
 begin
-  if not VWSStatus(H, Info) then VWSError(DLLGetLastError);
-  if Info.Kind <> $10 then VWSReject;
+  if not VWSStatus(H, Info) then VWSError('status.query', DLLGetLastError);
+  if Info.Kind <> $10 then VWSReject('status.type');
   Result := Info.State;
 end;
 
@@ -118,22 +120,22 @@ procedure VWSReadSnapshot(H: THandle; var Snap: TVWSSnapshot);
 var B, Needed: Cardinal;
 begin
   B := VWSAlloc($40, VWSBufferSize);
-  if B = 0 then VWSError(8);
+  if B = 0 then VWSError('snapshot.alloc', 8);
   try
-    if not VWSQuery(H, B, VWSBufferSize, Needed) then VWSError(DLLGetLastError);
+    if not VWSQuery(H, B, VWSBufferSize, Needed) then VWSError('snapshot.config', DLLGetLastError);
     Snap.Command := VWSCommand;
     { QUERY_SERVICE_CONFIGW, 32-bit pointers. Reject extra args and custom dependencies. }
     if (VWSField(B, 0) <> $10) or (VWSField(B, 8) <> 1) or (VWSText(B, 12) <> Snap.Command) or
        (VWSText(B, 16) <> '') or (VWSField(B, 20) <> 0) or (VWSText(B, 24) <> '') or
-       (CompareText(VWSText(B, 28), 'LocalSystem') <> 0) or (VWSText(B, 32) <> ProductService) then VWSReject;
+       (CompareText(VWSText(B, 28), 'LocalSystem') <> 0) or (VWSText(B, 32) <> ProductService) then VWSReject('snapshot.identity');
     Snap.Mode := VWSField(B, 4);
-    if not VWSQuery2(H, 1, B, VWSBufferSize, Needed) then VWSError(DLLGetLastError);
+    if not VWSQuery2(H, 1, B, VWSBufferSize, Needed) then VWSError('snapshot.description', DLLGetLastError);
     Snap.Policy := VWSText(B, 0);
-    if not VWSQuery2(H, 3, B, VWSBufferSize, Needed) then VWSError(DLLGetLastError);
+    if not VWSQuery2(H, 3, B, VWSBufferSize, Needed) then VWSError('snapshot.delay', DLLGetLastError);
     Snap.Delayed := VWSField(B, 0);
     VWSCheckPolicy(Snap.Policy, Snap.Mode, Snap.Delayed);
     Snap.State := VWSState(H);
-    if (Snap.State <> 1) and ((Snap.State <> 4) or (Snap.Mode = 4)) then VWSReject;
+    if (Snap.State <> 1) and ((Snap.State <> 4) or (Snap.Mode = 4)) then VWSReject('snapshot.state actual=' + IntToStr(Snap.State));
   finally
     VWSFree(B);
   end;
@@ -144,7 +146,7 @@ var Current: TVWSSnapshot;
 begin
   VWSReadSnapshot(H, Current);
   if (Current.Command <> VWSOld.Command) or (Current.Policy <> VWSOld.Policy) or
-     (Current.Mode <> VWSOld.Mode) or (Current.Delayed <> VWSOld.Delayed) then VWSReject;
+     (Current.Mode <> VWSOld.Mode) or (Current.Delayed <> VWSOld.Delayed) then VWSReject('recheck.config');
   Result := Current.State;
 end;
 
@@ -152,15 +154,15 @@ function InspectUpgradeService: Boolean;
 var M, H: THandle; E: Integer;
 begin
   Result := False;
-  if VWSChanged or not IsMachineMode or not UpgradeApproved then VWSReject;
+  if VWSChanged or not IsMachineMode or not UpgradeApproved then VWSReject('inspect.guard');
   VWSInspected := False;
   M := WinOpenSCM(0, 0, 1);
-  if M = 0 then VWSError(DLLGetLastError);
+  if M = 0 then VWSError('inspect.manager', DLLGetLastError);
   try
     H := WinOpenService(M, ProductService, VWSRead);
     if H = 0 then begin
       E := DLLGetLastError;
-      if E <> 1060 then VWSError(E);
+      if E <> 1060 then VWSError('inspect.open', E);
       Exit;
     end;
     try
@@ -181,53 +183,64 @@ begin
   for I := 1 to 300 do begin
     State := VWSState(H);
     if State = Wanted then Exit;
-    if State <> Pending then VWSReject;
+    if State <> Pending then VWSReject('wait.state wanted=' + IntToStr(Wanted) + ' actual=' + IntToStr(State));
     Sleep(100);
   end;
-  VWSError(1460);
+  VWSError('wait.timeout', 1460);
 end;
 
-procedure VWSWaitGone(M: THandle);
-var I, E: Integer; H: THandle;
+procedure VWSWaitGone(M: THandle; Phase: String);
+var I, E: Integer; H: THandle; SeenOpen, SeenPending: Boolean;
 begin
-  for I := 1 to 150 do begin
+  { DeleteService can return before the name disappears. Never control a
+    reopened handle: the name could already belong to a different service. }
+  SeenOpen := False;
+  SeenPending := False;
+  for I := 0 to 150 do begin
     H := WinOpenService(M, ProductService, VWSRead);
     if H <> 0 then begin
       WinCloseService(H);
-      VWSReject;
+      if not SeenOpen then Log('[VW-UPGRADE] service.wait phase=' + Phase + ' name=open');
+      SeenOpen := True;
+    end else begin
+      E := DLLGetLastError;
+      if E = 1060 then begin
+        Log('[VW-UPGRADE] service.gone phase=' + Phase + ' retries=' + IntToStr(I));
+        Exit;
+      end;
+      if E <> 1072 then VWSError(Phase + '.gone.open', E);
+      if not SeenPending then Log('[VW-UPGRADE] service.wait phase=' + Phase + ' name=pending');
+      SeenPending := True;
     end;
-    E := DLLGetLastError;
-    if E = 1060 then Exit;
-    if E <> 1072 then VWSError(E);
-    Sleep(100);
+    if I < 150 then Sleep(100);
   end;
-  VWSError(1460);
+  VWSError(Phase + '.gone.timeout', 1460);
 end;
 
 procedure RemoveUpgradeService;
 var M, H: THandle; Info: TVWSStatus;
 begin
-  if not VWSInspected or VWSChanged or not UpgradeApproved then VWSReject;
+  if not VWSInspected or VWSChanged or not UpgradeApproved then VWSReject('remove.guard');
   M := WinOpenSCM(0, 0, 3);
-  if M = 0 then VWSError(DLLGetLastError);
+  if M = 0 then VWSError('remove.manager', DLLGetLastError);
   try
     H := WinOpenService(M, ProductService, $10035);
-    if H = 0 then VWSError(DLLGetLastError);
+    if H = 0 then VWSError('remove.open', DLLGetLastError);
     try
-      if VWSRecheck(H) <> VWSOld.State then VWSReject;
+      if VWSRecheck(H) <> VWSOld.State then VWSReject('remove.initial-state');
       if VWSOld.State = 4 then begin
-        if not VWSControl(H, 1, Info) then VWSError(DLLGetLastError);
+        if not VWSControl(H, 1, Info) then VWSError('remove.stop', DLLGetLastError);
         VWSChanged := True;
         VWSWait(H, 1, 3);
       end;
-      if VWSRecheck(H) <> 1 then VWSReject;
-      if not VWSDelete(H) then VWSError(DLLGetLastError);
+      if VWSRecheck(H) <> 1 then VWSReject('remove.stopped-state');
+      if not VWSDelete(H) then VWSError('remove.delete', DLLGetLastError);
       VWSChanged := True;
       VWSDeleted := True;
     finally
       WinCloseService(H);
     end;
-    VWSWaitGone(M);
+    VWSWaitGone(M, 'remove');
   finally
     WinCloseService(M);
   end;
@@ -238,20 +251,20 @@ var P, Flag: Cardinal;
 begin
   if VWSOld.Policy <> '' then begin
     P := VWSAlloc($40, 2 * (Length(VWSOld.Policy) + 1));
-    if P = 0 then VWSError(8);
+    if P = 0 then VWSError('restore.alloc', 8);
     try
-      if VWSWrite(P, VWSOld.Policy, Length(VWSOld.Policy) + 1) = 0 then VWSReject;
-      if not VWSChange2(H, 1, P) then VWSError(DLLGetLastError);
+      if VWSWrite(P, VWSOld.Policy, Length(VWSOld.Policy) + 1) = 0 then VWSReject('restore.copy-policy');
+      if not VWSChange2(H, 1, P) then VWSError('restore.description', DLLGetLastError);
     finally
       VWSFree(P);
     end;
   end;
   if VWSOld.Mode <> 4 then
     if not VWSChange(H, VWSNoChange, VWSOld.Mode, VWSNoChange, 0, 0, 0, 0, 0, 0, 0) then
-      VWSError(DLLGetLastError);
+      VWSError('restore.mode', DLLGetLastError);
   if VWSOld.Delayed <> 0 then begin
     Flag := 1;
-    if not VWSChange2(H, 3, Flag) then VWSError(DLLGetLastError);
+    if not VWSChange2(H, 3, Flag) then VWSError('restore.delay', DLLGetLastError);
   end;
 end;
 
@@ -259,27 +272,27 @@ procedure RestoreUpgradeService;
 var M, H: THandle; State: Cardinal;
 begin
   if not VWSChanged then Exit;
-  if not VWSInspected or (VWSCommand <> VWSOld.Command) then VWSReject;
+  if not VWSInspected or (VWSCommand <> VWSOld.Command) then VWSReject('restore.guard');
   M := WinOpenSCM(0, 0, 3);
-  if M = 0 then VWSError(DLLGetLastError);
+  if M = 0 then VWSError('restore.manager', DLLGetLastError);
   try
     if VWSDeleted then begin
-      VWSWaitGone(M);
+      VWSWaitGone(M, 'restore');
       { Register disabled under LocalSystem; publish policy before enabling. }
       H := VWSCreate(M, ProductService, ProductService, $10017, $10, 4, 1,
         VWSOld.Command, 0, 0, 0, 0, 0);
-      if H = 0 then VWSError(DLLGetLastError);
+      if H = 0 then VWSError('restore.create', DLLGetLastError);
     end else begin
       H := WinOpenService(M, ProductService, $15);
-      if H = 0 then VWSError(DLLGetLastError);
+      if H = 0 then VWSError('restore.open', DLLGetLastError);
     end;
     try
       if VWSDeleted then begin
         try
           VWSSetPolicy(H);
-          if VWSRecheck(H) <> 1 then VWSReject;
+          if VWSRecheck(H) <> 1 then VWSReject('restore.created-state');
         except
-          if not VWSDelete(H) then VWSError(DLLGetLastError);
+          if not VWSDelete(H) then VWSError('restore.cleanup', DLLGetLastError);
           RaiseException(GetExceptionMessage);
         end;
         VWSDeleted := False;
@@ -289,10 +302,10 @@ begin
       State := VWSRecheck(H);
       if (VWSOld.State = 4) and (State = 1) then begin
         { SCM boot policy only; never synthesize the desktop user's handoff. }
-        if not VWSStart(H, 0, 0) then VWSError(DLLGetLastError);
+        if not VWSStart(H, 0, 0) then VWSError('restore.start', DLLGetLastError);
         VWSWait(H, 4, 2);
       end;
-      if VWSRecheck(H) <> VWSOld.State then VWSReject;
+      if VWSRecheck(H) <> VWSOld.State then VWSReject('restore.final-state');
       VWSChanged := False;
       VWSInspected := False;
     finally
