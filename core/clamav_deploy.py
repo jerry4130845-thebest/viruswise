@@ -219,7 +219,6 @@ def _probe_database(win, root, exe, certs, database, scratch, deadline, cancel_e
         statistics["expected_files"] = 1
         issues = set()
         _, found, clean, version = _cli._analyse(output, [probe], issues, statistics)
-        issues.discard("stale_database")  # Age is not integrity; scanning still reports it.
         if _cli._status(code, issues, statistics, found, clean, version)[0] != "completed" or code != 0:
             raise _annotate(_BadDatabase(), 'database_load', 'validation_failed', code, output)
         check()

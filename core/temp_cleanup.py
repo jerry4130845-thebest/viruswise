@@ -184,7 +184,7 @@ class _Windows:
             raise OSError("Cannot confirm the opened directory path")
         return buf.value
 
-    def child(self, parent, name, *, directory, list_dir=False, deleting=False):
+    def child(self, parent, name, *, directory, list_dir=False, deleting=False, probe=False):
         # The object manager resolves exactly one name under the pinned directory.
         # No path string assembled for the UI is ever used to open a deletion target.
         if not _valid_name(name):
@@ -201,7 +201,9 @@ class _Windows:
             access |= _FILE_TRAVERSE | (_FILE_LIST_DIRECTORY if list_dir else 0)
         if deleting:
             access |= _DELETE | _FILE_READ_DATA
-        share = _SHARE_RW if directory else 0 if deleting else _SHARE_ALL
+        if probe:
+            access |= _FILE_READ_DATA
+        share = _SHARE_RW if directory else 0 if deleting or probe else _SHARE_ALL
         # FILE_OPEN_REPARSE_POINT; exactly one of DIRECTORY_FILE or NON_DIRECTORY_FILE.
         # Deletion uses an async handle with FILE_OPEN_REQUIRING_OPLOCK so an
         # intervening open cannot slip between opening and requesting our oplock.
@@ -227,6 +229,8 @@ class _Windows:
 
     def directory_id(self, handle):
         info = self.query(handle, 0, _BasicInfo)
+        if info.attrs & (0x1000 | 0x40000 | 0x400000):
+            raise _Skip("offline")
         if info.attrs & _REPARSE:
             raise _Skip("reparse_point")
         if not info.attrs & _DIRECTORY:
@@ -355,14 +359,14 @@ def _new_api():
 
 
 @contextmanager
-def _open_root(api):
+def _open_root(api, *, rule_root=None, system_rule=False, vendor_probe=False):
     with ExitStack() as stack:
         try:
-            root = _local_temp(api)
+            root = _local_temp(api) if rule_root is None else rule_root
             drive, tail = ntpath.splitdrive(root)
             parts = tail.split("\\")[1:]
             if (not re.fullmatch(r"[A-Za-z]:", drive) or not tail.startswith("\\") or
-                    len(parts) < 2 or parts[-1].casefold() != "temp" or
+                    len(parts) < (1 if vendor_probe else 2) or (rule_root is None and parts[-1].casefold() != "temp") or
                     any(not _valid_name(p) or p.casefold() in _RESERVED for p in parts)):
                 raise _Skip("unsafe_root")
             handle = api.volume_root(drive)
@@ -378,6 +382,8 @@ def _open_root(api):
             actual = api.final_path(handle)
             if not re.match(r"^\\\\\?\\[a-zA-Z]:\\", actual):
                 raise _Skip("unsafe_root")
+            if ntpath.normcase(actual[4:]) != ntpath.normcase(root):
+                raise _Skip("unsafe_root")
             root = actual[4:]
             app_paths = _app_paths()
             system = ct.create_unicode_buffer(32768)
@@ -386,9 +392,20 @@ def _open_root(api):
             system_paths = (os.path.realpath(system.value), os.path.realpath(api.folder(_PROGRAM_DATA)))
             # Reject a redirect outside the signed-in user's profile, even if local.
             profile = os.path.realpath(api.folder(_PROFILE))
-            if (ntpath.normcase(root) == ntpath.normcase(profile) or not _is_under(root, profile) or
-                    any(_is_under(root, base) for base in system_paths) or
-                    any(_is_under(root, base) for base in app_paths) or
+            if vendor_probe:
+                locations = (ntpath.join(system.value[:3], 'AMD'), ntpath.join(system.value[:3], 'Intel'),
+                             ntpath.join(system_paths[1], 'Intel', 'DSA', 'Downloads'))
+                if ntpath.normcase(root) not in {ntpath.normcase(p) for p in locations}:
+                    raise _Skip('unsafe_root')
+            elif system_rule:
+                permitted = {ntpath.normcase(ntpath.join(system_paths[0], leaf))
+                             for leaf in ("Temp", "Logs\\DISM", "Panther")}
+                if rule_root is None or ntpath.normcase(root) not in permitted:
+                    raise _Skip("unsafe_root")
+            elif (ntpath.normcase(root) == ntpath.normcase(profile) or not _is_under(root, profile) or
+                  any(_is_under(root, base) for base in system_paths)):
+                raise _Skip("unsafe_root")
+            if (any(_is_under(root, base) for base in app_paths) or
                     any(_protected(root, part, ()) for part in root[3:].split("\\"))):
                 raise _Skip("unsafe_root")
         except _Skip as exc:
@@ -399,8 +416,8 @@ def _open_root(api):
         yield root, handle, tuple(chain), app_paths
 
 
-def _cutoff():
-    return (time.time_ns() // 100) + 116444736000000000 - 86400 * 10000000
+def _cutoff(days=1):
+    return (time.time_ns() // 100) + 116444736000000000 - days * 86400 * 10000000
 
 
 def _cancelled(event):

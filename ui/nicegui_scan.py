@@ -14,7 +14,7 @@ from nicegui import app, ui
 from webview import FileDialog
 
 from core.clamav_deploy import deploy_clamav, discover_clamav, probe_local_clamav, validate_clamav
-from core.scanning import clamav_multicore_enabled, scan_path
+from core.scanning import clamav_multicore_enabled, quick_clamav, scan_path
 from utils.config import clamav_paths, load_config, save_clamav_paths
 from utils.logging import main_log
 from utils.quarantine import quarantine
@@ -25,14 +25,13 @@ from utils.paths import DATA_DIR
 from ui.clamav_progress import ScanPrediction, initial_rate, save_rate
 
 
-_MODES = {'file': '单文件', 'folder': '文件夹', 'custom': '自定义', 'full': '全盘'}
+_MODES = {'quick': '快速扫描', 'file': '单文件', 'folder': '文件夹', 'custom': '自定义', 'full': '全盘'}
 _STAGES = {'preflight': '检查目标与压缩包', 'inventory': '正在统计文件',
            'loading': '加载 ClamAV 引擎与病毒库', 'scanning': '正在扫描', 'scan': '正在扫描'}
-_SCAN_MODES = {'serial': '串行', 'parallel': '双进程并行'}
+_SCAN_MODES = {'serial': '串行', 'threaded': '共享引擎多线程'}
 _SERIAL_REASONS = {
-    'single_file': '只有一个文件', 'single_batch': '只有一个批次', 'no_batches': '没有可扫描批次',
-    'insufficient_resources': '可用资源不足', 'scratch_unavailable': '无法为第二个进程准备临时目录',
-    'no_overlap': '批次没有实际重叠运行',
+    'single_file': '只有一个文件', 'no_batches': '没有可扫描批次',
+    'insufficient_resources': '可用资源不足', 'native_unavailable': '共享扫描引擎不可用',
 }
 _STATUSES = {'completed': '扫描完成', 'partial': '扫描不完整', 'failed': '扫描失败',
              'cancelled': '已取消', 'timeout': '扫描超时', 'unavailable': 'ClamAV 不可用'}
@@ -160,7 +159,14 @@ def _run_scan(task):
     try:
         config = load_config(strict=True)
         parallel = clamav_multicore_enabled(config)
-        info = discover_clamav(clamav_paths(config), cancel_event=task.cancel)
+        # Native mode authenticates and loads the CVDs in its only worker. Avoid
+        # starting a second, temporary scanner just to load the same database.
+        saved = clamav_paths(config)
+        info = probe_local_clamav(saved, cancel_event=task.cancel) if parallel else None
+        if info and info['status'] == 'files_found':
+            info = dict(info, status='ready')  # paths only; backend verifies before use
+        else:
+            info = discover_clamav(saved, cancel_event=task.cancel)
         with task.lock:
             task.installation = info
         if task.cancel.is_set() or info['status'] == 'cancelled':
@@ -194,17 +200,24 @@ def _run_scan(task):
                     return request.allowed and not task.cancel.is_set() and time.monotonic() < deadline
             return False
 
-        outcome = scan_path(task.target, 'clamav', clamav_scope=scope,
-                            clamav_engine_dir=info['engine_dir'], clamav_database_dir=info['database_dir'],
-                            timeout=timeout, cancel_event=task.cancel, on_event=receive,
-                            authorize_archives=authorize_archives, collect_disposition=True,
-                            clamav_parallel=parallel)
+        options = dict(clamav_engine_dir=info['engine_dir'], clamav_database_dir=info['database_dir'],
+                       timeout=timeout, cancel_event=task.cancel, on_event=receive,
+                       authorize_archives=authorize_archives, collect_disposition=True,
+                       clamav_parallel=parallel)
+        if task.mode == 'quick':
+            def report_stage(text):
+                with task.lock:
+                    task.progress = dict(stage='quick', label=text, scanned=0, hits=0, skipped=0)
+
+            outcome = quick_clamav(progress=report_stage, **options)
+        else:
+            outcome = scan_path(task.target, 'clamav', clamav_scope=scope, **options)
         if task.cancel.is_set() and outcome['status'] != 'cancelled':
             return dict(outcome, status='cancelled', message='已取消 · 保留已扫描结果')
         with task.lock:
             task.prediction.scanning = False
             rate = task.prediction.sample_rate
-        if rate is not None and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
+        if task.mode != 'quick' and rate is not None and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
             save_rate(task.mode, rate)
         if task.verify_signatures and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
             _add_signatures(task, outcome)
@@ -229,7 +242,7 @@ def _scan_mode_text(report):
         return '实际模式：未启动扫描批次（没有可扫描批次）'
     text = '实际模式：' + _SCAN_MODES[mode]
     if reason:
-        fallback = '后续批次改为串行' if mode == 'parallel' else '回退原因'
+        fallback = '后续批次改为串行' if mode == 'threaded' else '回退原因'
         text += f" · {fallback}：{_SERIAL_REASONS.get(reason, '无法并行')}"
     return text
 
@@ -292,7 +305,7 @@ class ScanPage:
     """Render into the caller's slot. Keep this instance while navigating."""
 
     def __init__(self, *, restricted_reason: str | None = None, workspace_available=lambda: True,
-                 on_quarantine_changed=None):
+                 on_quarantine_changed=None, open_suite=None):
         self._restricted_reason = restricted_reason
         self._workspace_available = workspace_available
         self._task = None
@@ -358,6 +371,9 @@ class ScanPage:
                     ui.label('扫描结果').classes('text-lg font-medium')
                     self._details_button = ui.button('扫描详情', icon='info_outline').props('flat')
                 self._summary = ui.label('尚无扫描结果。').classes('whitespace-pre-wrap break-words')
+                self._quick_info = ui.column().classes('w-full gap-1')
+                self._suite_link = ui.button('查看 2345 全家桶卸载工具', icon='apps', on_click=open_suite).props('outline')
+                self._suite_link.set_visibility(False)
                 self._result_view = ScanResults(self._ask_isolation, self._allow_isolation, with_signature=True)
                 self._disposition_note = ui.label().classes('vw-muted text-sm')
 
@@ -440,13 +456,16 @@ class ScanPage:
         self._pick_folder.set_text('添加文件夹 / 盘' if mode == 'custom' else '选择文件夹')
         self._pick_file.set_enabled(idle)
         self._pick_folder.set_enabled(idle)
-        self._start.set_enabled(self._can_start() and (bool(self._paths) or mode == 'full'))
+        self._start.set_enabled(self._can_start() and (bool(self._paths) or mode in ('full', 'quick')))
         self._cancel_button.set_enabled(bool(self._task and not self._task.cancel.is_set()))
 
     def _render_targets(self):
         self._targets.clear()
         with self._targets:
-            if self._mode.value == 'full':
+            if self._mode.value == 'quick':
+                ui.label('优先检查重要目录近期变化、运行文件、自启动、新应用和近 7 天下载。'
+                         '包含签名与 DLL 线索核查，不自动处置。').classes('vw-muted')
+            elif self._mode.value == 'full':
                 ui.label('范围：本机固定盘').classes('vw-muted')
             elif not self._paths:
                 ui.label('尚未选择路径。').classes('vw-muted')
@@ -623,6 +642,8 @@ class ScanPage:
         mode = self._mode.value
         if mode == 'full':
             self._full_dialog.open()
+        elif mode == 'quick':
+            self._begin('quick', None)
         elif self._paths:
             self._begin(mode, tuple(self._paths) if mode == 'custom' else self._paths[0])
 
@@ -646,6 +667,8 @@ class ScanPage:
         self._progress_counts.set_text('')
         self._actual_mode.set_text('')
         self._current.set_text('')
+        self._quick_info.clear()
+        self._suite_link.set_visibility(False)
         self._summary.set_text('扫描进行中…')
         self._details_dialog.close()
         self._details_button.disable()
@@ -658,7 +681,8 @@ class ScanPage:
         self._render_targets()
         self._worker = asyncio.create_task(asyncio.to_thread(_run_scan, task))
         self._timer.activate()
-        main_log(f'ClamAV：开始{_MODES[mode]}扫描。')
+        title = _MODES[mode] if mode == 'quick' else _MODES[mode] + '扫描'
+        main_log(f'ClamAV：开始{title}。')
 
     def _cancel(self):
         if self._task and not self._worker.done():
@@ -749,7 +773,7 @@ class ScanPage:
 
     def _apply_progress(self, progress):
         stage, total = progress['stage'], progress.get('total')
-        self._phase.set_text(_STAGES.get(stage, '正在扫描'))
+        self._phase.set_text(progress.get('label') or _STAGES.get(stage, '正在扫描'))
         self._progress_counts.set_text(_counts(progress['scanned'], progress['hits'], progress['skipped'], total))
         if stage in ('scanning', 'scan') or progress.get('parallel_fallback_reason'):
             self._actual_mode.set_text(_scan_mode_text(progress))
@@ -782,6 +806,8 @@ class ScanPage:
             message += f'\n{signature_note}'
         signatures = outcome.get('signatures', {})
         self._summary.set_text(message)
+        if mode == 'quick':
+            self._render_quick_info(outcome)
         self._details.set_text(_format_details(outcome))
         self._details_button.enable()
         self._result_rows = {}
@@ -793,7 +819,10 @@ class ScanPage:
             item_id = f"{self._result_task_id}-{item['item_id']}"
             hit = item['verdict'] == 'malicious'
             identity, digest = item.get('disposition_identity'), item.get('sha256')
-            if (status == 'completed' and hit and item.get('status') == 'completed'
+            # Discovery skips do not invalidate a completed ClamAV batch. Partial
+            # engine rows, cancellations and protected files remain ineligible.
+            completed_batch = status == 'completed' or (mode == 'quick' and status == 'partial')
+            if (completed_batch and hit and item.get('status') == 'completed'
                     and isinstance(identity, tuple) and len(identity) == 5
                     and isinstance(digest, str) and len(digest) == 64):
                 self._candidates[item_id] = (item['path'], digest, identity)
@@ -811,6 +840,30 @@ class ScanPage:
         self._progress_counts.set_text('')
         self._actual_mode.set_text('')
         main_log(f"ClamAV：{_STATUSES.get(status, status)} · 命中 {stats.get('hit_files', 0):,} 项。")
+
+    def _render_quick_info(self, outcome):
+        sources = tuple(outcome.get('quick_sources', {}).items())
+        products = outcome.get('suite_names', ())
+        with self._quick_info:
+            if products:
+                ui.label('已安装软件（非病毒判定）：' + '、'.join(products)).classes('break-all')
+                self._suite_link.set_visibility(True)
+            notes = outcome.get('quick_notes') or ()
+            if notes:
+                ui.label('快速扫描 · 覆盖范围与待核查线索').classes('font-medium')
+                ui.label('\n'.join(notes)).classes('vw-muted whitespace-pre-wrap break-all max-h-48 overflow-auto')
+            if not sources:
+                return
+            with ui.expansion(f'目标来源 · {len(sources):,} 项（入选不代表已扫完）').classes('w-full'):
+                text = ui.label().classes('text-sm whitespace-pre-wrap break-all max-h-72 overflow-auto')
+
+                def show(page):
+                    start = (page - 1) * 40
+                    text.set_text('\n'.join(f'{source} · {path}' for path, source in sources[start:start + 40]))
+
+                show(1)
+                if len(sources) > 40:
+                    ui.pagination(1, (len(sources) + 39) // 40, on_change=lambda e: show(int(e.value))).props('max-pages=7')
 
     def _render_results(self):
         self._result_view.set_rows([

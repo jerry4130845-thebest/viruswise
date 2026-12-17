@@ -144,11 +144,11 @@ class SettingsPage:
                 ui.button(icon='close', on_click=self._multicore_consent.close).props(
                     f'flat round dense aria-label="{_text("关闭", "Close")}"')
             ui.label(_text(
-                '并行时，每个扫描子进程都会单独加载病毒库。本机曾测得单个子进程峰值工作集约 971 MiB；'
-                '同时运行两个子进程时，扫描进程的内存占用可能接近两倍。CPU 和磁盘竞争可能让小任务更慢。',
-                'Each concurrent scan process loads its own signature database. A previous local test measured '
-                'a peak working set of about 971 MiB for one process. Two processes may use nearly twice as much '
-                'scan-process memory, and CPU and disk contention can make small jobs slower.',
+                '开启后，ClamAV 在一个隔离扫描进程中共享一份病毒库，根据可用资源动态调整扫描线程数，最多 4 个。'
+                '若引擎不支持、资源不足或只扫描一个文件，将自动改用串行扫描。',
+                'ClamAV shares one signature database in a single isolated scan process. It uses up to 4 scan '
+                'threads based on available resources. Scans run serially if the engine lacks support, '
+                'resources are limited, or only one file is selected.',
             ))
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button(_text('取消', 'Cancel'), on_click=self._multicore_consent.close).props('flat rounded autofocus')

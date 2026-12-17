@@ -176,6 +176,7 @@ class Desktop:
                         engine.props('no-caps rounded unelevated')
                     with ui.column().classes('w-full gap-4') as clamav_view:
                         self._scan = ScanPage(restricted_reason=self._restricted_reason,
+                                              open_suite=lambda: navigate('tools', 'suite'),
                                               workspace_available=lambda: self._vt is None or not self._vt.busy,
                                               on_quarantine_changed=self._refresh_quarantine)
                     with ui.column().classes('w-full gap-4') as vt_view:
@@ -259,6 +260,8 @@ class Desktop:
                     engine.set_value(target_engine)
                 else:
                     show_engine(engine.value)
+            elif name == 'tools' and target_engine == 'suite':
+                self._tools.open_suite()
             elif name == 'settings':
                 settings_page.refresh()
                 if target_engine == 'vt':

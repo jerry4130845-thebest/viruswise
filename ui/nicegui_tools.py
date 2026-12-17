@@ -8,7 +8,8 @@ from threading import Event
 
 from nicegui import ui
 
-from core import disk_health, temp_cleanup
+from core import cleanup_actions, cleanup_rules, disk_health
+from core.scanning import maintenance_gate
 from ui import nicegui_legacy_tools
 from ui.i18n import t
 
@@ -55,6 +56,9 @@ class ToolsPage:
         self._section = 'overview'
         self._tasks = set()
         self._preview = None
+        self._suite = None
+        self._checks = {}
+        self._detail_group = None
         self._confirmation = None
         self._cleanup_cancel = None
         self._page = 0
@@ -66,16 +70,16 @@ class ToolsPage:
 
         with ui.card().classes('vw-card gap-3'):
             ui.label('工具与维护').classes('vw-title')
-            ui.label('打开常用 Windows 工具、清理临时文件并查看硬盘状态。').classes('vw-muted')
+            ui.label('管理常用 Windows 工具、清理垃圾、卸载 2345 系列软件并查看硬盘状态。').classes('vw-muted')
             with ui.row().classes('w-full items-center gap-2 flex-wrap'):
                 self._nav = {}
                 for section, label, icon in (
                     ('overview', '小工具', 'build'), ('cleanup', '垃圾清理', 'cleaning_services'),
-                    ('disk', '硬盘健康', 'storage'),
+                    ('suite', '2345 全家桶卸载', 'apps'), ('disk', '硬盘健康', 'storage'),
                 ):
                     self._nav[section] = _button(label, icon, lambda section=section: self._show(section), flat=True)
         for name, render in (('overview', self._render_overview), ('cleanup', self._render_cleanup),
-                             ('disk', self._render_disk)):
+                             ('suite', self._render_suite), ('disk', self._render_disk)):
             with ui.card().classes('vw-card gap-3') as self._panels[name]:
                 render()
         self._show('overview')
@@ -185,12 +189,14 @@ class ToolsPage:
                 self._tool_cancel.set()
         elif self._section == 'disk':
             self._stop_disk()
+        elif self._section == 'suite' and self._suite is not None:
+            self._suite.leave()
         elif self._section == 'cleanup':
             self._close_confirmation()
             if self._cleanup_cancel is not None:
                 self._cleanup_cancel.set()
             if self._preview is not None:
-                self._preview = None
+                self._clear_preview()
                 self._cleanup_status.set_text('预览已清除。请重新预览。')
                 self._render_cleanup_rows(0)
 
@@ -210,29 +216,142 @@ class ToolsPage:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def open_suite(self):
+        self._show('suite')
+
+    def _render_suite(self):
+        if not _WINDOWS:
+            _status('此工具仅支持 Windows。')
+            return
+        from ui import nicegui_suite_2345
+        self._suite = nicegui_suite_2345.render()
+
     def _render_cleanup(self):
         ui.label(t('垃圾清理')).classes('text-lg font-semibold')
-        ui.label('仅预览当前 Windows 用户本地临时目录中至少 24 小时未修改的候选文件。'
-                 '确认后永久删除，不经过回收站；后端会重新校验预览中的文件。').classes('vw-muted text-sm')
+        ui.label('先预览再选择类别。确认后永久删除，不经过回收站。回收站和系统补丁须分别操作。').classes('vw-muted text-sm')
         if not _WINDOWS:
-            _status('临时文件清理仅支持 Windows。')
+            _status('垃圾清理仅支持 Windows。')
         elif self._restricted_reason is not None:
             _status(f'当前为受限模式：仅可预览，不能删除。{self._restricted_reason}')
         with ui.row().classes('items-center gap-2 flex-wrap'):
-            self._preview_button = _button('预览可清理文件', 'preview', self._start_preview)
-            self._preview_button.set_enabled(_WINDOWS)
-            self._cleanup_button = _button('确认清理…', 'delete_outline', self._confirm_cleanup)
-            self._cleanup_button.disable()
+            self._preview_button = _button('扫描垃圾', 'preview', self._start_preview)
+            self._cleanup_button = _button('清理所选…', 'delete_outline', self._confirm_cleanup)
+            self._cancel_cleanup = _button('停止', 'stop', self._stop_cleanup, flat=True)
         self._cleanup_status = _status('尚未预览。')
+        self._groups = ui.column().classes('w-full gap-2')
+        self._selected = _status('')
         self._cleanup_table = _table(('path', '文件路径'), ('size', '大小'))
         with ui.row().classes('items-center gap-2'):
             self._previous = _button('上一页', 'chevron_left', lambda: self._render_cleanup_rows(self._page - 1), flat=True)
             self._page_label = ui.label('—').classes('vw-muted text-sm')
             self._next = _button('下一页', 'chevron_right', lambda: self._render_cleanup_rows(self._page + 1), flat=True)
+        ui.separator()
+        ui.label('单独维护').classes('font-medium')
+        ui.label('系统补丁由 Windows 维护，不直接删除组件文件。启动系统操作后请等待完成。').classes('vw-muted text-sm')
+        with ui.row().classes('items-center gap-2 flex-wrap'):
+            self._system_buttons = [
+                _button('查看并清空回收站…', 'delete_outline', lambda: self._launch('recycle')),
+                _button('分析系统补丁', 'analytics', lambda: self._launch('analyze')),
+                _button('清理过期系统补丁…', 'system_update', self._confirm_components),
+            ]
+        self._system_status = _status('').classes('whitespace-pre-wrap max-h-60 overflow-auto')
+        self._render_cleanup_rows(0)
+        self._cleanup_controls()
+
+    def _clear_preview(self):
+        self._preview = self._detail_group = None
+        self._checks.clear()
+        self._groups.clear()
+        self._selected.set_text('')
+        self._cleanup_button.disable()
         self._render_cleanup_rows(0)
 
+    def _cleanup_controls(self):
+        idle = _WINDOWS and self._cleanup_cancel is None
+        allowed = idle and self._restricted_reason is None
+        self._preview_button.set_enabled(idle)
+        self._cancel_cleanup.set_visibility(self._cleanup_cancel is not None)
+        for button in self._system_buttons:
+            button.set_enabled(allowed)
+        keys = self._chosen()
+        self._cleanup_button.set_enabled(allowed and bool(keys))
+        if self._preview is not None:
+            count = size = 0
+            for group in self._preview.groups:
+                if group.key in keys:
+                    count += len(group.items)
+                    size += sum(item.size for item in group.items)
+            self._selected.set_text(f'已选 {len(keys)} 类 · {count:,} 个文件 · 预计 {_size(size)}')
+
+    def _chosen(self):
+        return frozenset(key for key, box in self._checks.items() if box.value)
+
+    def _show_groups(self, snapshot):
+        self._preview = snapshot
+        groups = snapshot.groups
+        sizes = {g.key: sum(item.size for item in g.items) for g in groups}
+        ready = sum(sizes.values())
+        busy = sum(g.busy_bytes for g in groups)
+        retained = sum(g.retained_bytes for g in groups)
+        overflow = sum(g.overflow_bytes for g in groups)
+        estimate = sum(g.estimate_bytes for g in groups)
+        with self._groups:
+            with ui.row().classes('w-full gap-x-6 gap-y-2 items-center'):
+                for label, size in (('已发现', ready + busy + retained + overflow), ('当前可清理', ready),
+                                    ('占用或暂不可用', busy), ('保留期内', retained)):
+                    with ui.column().classes('gap-0'):
+                        _status(label)
+                        ui.label(_size(size)).classes('text-lg font-semibold')
+            if overflow or any(g.limited for g in groups):
+                _status(f'部分分类达到上限，显示已统计的大小。超出本次清理清单：{_size(overflow)}。')
+            if estimate:
+                _status(f'另有 {_size(estimate)} 仅供估算，不计入已发现或可清理大小。')
+            if any(g.busy_count for g in groups):
+                _status('占用中的文件不会删除。退出对应软件（包括后台进程）后，点击「扫描垃圾」重新检查。')
+            unavailable = []
+            for group in groups:
+                count = len(group.items)
+                if not (count or group.busy_count or group.retained_count or group.overflow_bytes
+                        or group.estimate_bytes or group.limited):
+                    unavailable.append(group)
+                    continue
+                with ui.row().classes('w-full items-center gap-2'):
+                    if count:
+                        label = f'{group.title} · 可清理 {count:,} 项 · {_size(sizes[group.key])}'
+                        self._checks[group.key] = ui.checkbox(
+                            label, value=group.default, on_change=self._cleanup_controls).classes('font-medium')
+                        if self._detail_group is None:
+                            self._detail_group = group
+                        ui.button('查看可清理文件', on_click=lambda g=group: self._details_for(g)).props('flat dense')
+                    else:
+                        ui.label(group.title).classes('font-medium')
+                    if group.busy_count:
+                        _status(f'占用或暂不可用 {group.busy_count:,} 项 · {_size(group.busy_bytes)}')
+                    if group.retained_count:
+                        _status(f'保留期内 {group.retained_count:,} 项 · {_size(group.retained_bytes)}')
+                    if group.estimate_bytes:
+                        _status(f'仅估算 {_size(group.estimate_bytes)}')
+                    if group.overflow_bytes:
+                        _status(f'超出本次清单 {_size(group.overflow_bytes)}')
+                _status(group.description)
+                if group.notes:
+                    _status('；'.join(group.notes)).classes('break-all max-h-24 overflow-auto')
+            if unavailable:
+                with ui.expansion(f'未匹配或已跳过 · {len(unavailable)} 类',
+                                  value=len(unavailable) == len(groups)).classes('w-full'):
+                    for group in unavailable:
+                        ui.label(group.title).classes('font-medium')
+                        _status('；'.join([group.description, *group.notes])).classes('break-all')
+        self._render_cleanup_rows(0)
+
+    def _details_for(self, group):
+        if self._preview and any(group is g for g in self._preview.groups):
+            self._detail_group = group
+            self._render_cleanup_rows(0)
+
     def _render_cleanup_rows(self, page):
-        entries = self._preview.candidates if self._preview is not None else ()
+        group = self._detail_group
+        entries = group.items if group else ()
         total = (len(entries) + _PAGE_SIZE - 1) // _PAGE_SIZE
         self._page = min(max(0, page), max(0, total - 1))
         start = self._page * _PAGE_SIZE
@@ -240,13 +359,15 @@ class ToolsPage:
                                          for i, entry in enumerate(entries[start:start + _PAGE_SIZE], start)])
         self._previous.set_enabled(self._page > 0)
         self._next.set_enabled(self._page + 1 < total)
-        self._page_label.set_text(f'{self._page + 1} / {total}' if total else '—')
-        self._cleanup_button.set_enabled(bool(entries) and self._restricted_reason is None and _WINDOWS)
+        self._page_label.set_text(f'{group.title} · {self._page + 1} / {total}' if total else '—')
 
     def _start_preview(self):
-        if _WINDOWS and self._in_section('cleanup') and self._cleanup_cancel is None:
-            self._close_confirmation()
-            self._start_cleanup()
+        self._launch('preview')
+
+    def _stop_cleanup(self):
+        if self._cleanup_cancel is not None:
+            self._cleanup_cancel.set()
+            self._cancel_cleanup.disable()
 
     def _close_confirmation(self):
         dialog, self._confirmation = self._confirmation, None
@@ -254,78 +375,117 @@ class ToolsPage:
             dialog.close()
             dialog.delete()
 
-    def _can_confirm(self, preview):
-        return (_WINDOWS and self._in_section('cleanup') and self._restricted_reason is None
-                and self._cleanup_cancel is None and preview is not None and not preview.cancelled
-                and preview is self._preview and preview.total_files > 0)
-
-    def _confirm_cleanup(self):
-        preview = self._preview
-        if self._confirmation is not None or not self._can_confirm(preview):
+    def _ask(self, title, message, action):
+        if not self._available() or self._confirmation is not None:
             return
 
-        def accept():
-            # Never accept a click from an old dialog or a superseded snapshot.
-            if self._confirmation is dialog and self._can_confirm(preview):
-                self._close_confirmation()
-                self._start_cleanup(preview)
-
-        def cancel():
+        def answer(yes):
             if self._confirmation is dialog:
                 self._close_confirmation()
+                if yes and self._available():
+                    action()
 
         with self._panels['cleanup']:
             with ui.dialog().props('persistent') as dialog, ui.card().classes('vw-card gap-3'):
-                ui.label('永久删除临时文件？').classes('text-lg font-semibold')
-                ui.label(f'将尝试删除当前预览的 {preview.total_files} 个文件（{_size(preview.total_bytes)}）。'
-                         '此操作不可撤销。').classes('break-words')
+                ui.label(title).classes('text-lg font-semibold')
+                ui.label(message).classes('whitespace-pre-wrap break-all max-h-72 overflow-auto')
                 with ui.row().classes('justify-end w-full gap-2'):
-                    _button('取消', 'close', cancel, flat=True).props('autofocus')
-                    _button('永久删除', 'delete_forever', accept).props('color=negative')
+                    _button('取消', 'close', lambda: answer(False), flat=True).props('autofocus')
+                    _button('确认清理', 'delete_forever', lambda: answer(True)).props('color=negative')
         self._confirmation = dialog
         dialog.open()
 
-    def _start_cleanup(self, preview=None):
-        self._preview = None
-        self._render_cleanup_rows(0)
-        cancel = self._cleanup_cancel = Event()
-        self._preview_button.disable()
-        self._cleanup_status.set_text(t('正在清理临时文件…') if preview is not None else t('正在扫描临时文件…'))
-        self._start_task(self._run_cleanup(cancel, preview))
+    def _confirm_cleanup(self):
+        snapshot, keys = self._preview, self._chosen()
+        if snapshot is None or not keys:
+            return
+        names = '、'.join(g.title for g in snapshot.groups if g.key in keys)
+        self._ask('永久删除所选文件？', f'{names}\n{self._selected.text}。操作不可撤销。',
+                  lambda: self._launch('apply', snapshot, keys))
 
-    async def _run_cleanup(self, cancel, preview):
+    def _confirm_components(self):
+        self._ask('清理已被替代的系统组件？', '由 Windows 执行组件维护，可能需要较长时间。不会清空回收站或重启。',
+                  lambda: self._launch('components'))
+
+    def _available(self, preview=False):
+        return (_WINDOWS and self._in_section('cleanup') and self._cleanup_cancel is None
+                and (preview or self._restricted_reason is None))
+
+    def _launch(self, operation, snapshot=None, keys=None):
+        if not self._available(operation == 'preview') or self._confirmation is not None:
+            return
+        if operation == 'apply' and (snapshot is not self._preview or keys != self._chosen() or not keys):
+            return
+        files = operation in ('preview', 'apply')
+        status = self._cleanup_status if files else self._system_status
+        if maintenance_gate.locked():
+            status.set_text('清理或快速扫描正在进行，请稍后再试。')
+            return
+        if files:
+            self._clear_preview()
+        cancel = self._cleanup_cancel = Event()
+        self._cleanup_controls()
+        self._cancel_cleanup.set_enabled(files)
+        status.set_text('正在处理，请稍候…')
+        self._start_task(self._run_cleanup(operation, cancel, status, snapshot, keys))
+
+    async def _run_cleanup(self, operation, cancel, status, snapshot, keys):
+        latest = ['']
+
+        def report(message):
+            latest[0] = message
+
+        def run():
+            if not maintenance_gate.acquire(blocking=False):
+                raise RuntimeError('清理或快速扫描正在进行，请稍后再试。')
+            try:
+                if cancel.is_set():
+                    return None
+                if operation == 'preview':
+                    return cleanup_rules.preview(cancel, report)
+                if operation == 'apply':
+                    return cleanup_rules.apply(snapshot, keys, cancel, report)
+                if operation == 'recycle':
+                    return cleanup_actions.recycle_preview()
+                if operation == 'empty':
+                    return cleanup_actions.empty_recycle_bin(snapshot)
+                if operation in ('analyze', 'components'):
+                    return cleanup_actions.component_cleanup(operation == 'analyze')
+                raise ValueError('未知清理操作')
+            finally:
+                maintenance_gate.release()
+
+        recycle = None
         try:
-            if cancel.is_set():
-                text = '操作已取消。'
-            elif preview is None:
-                result = await asyncio.to_thread(temp_cleanup.preview_cleanup, cancel_event=cancel)
-                if cancel.is_set() or result.cancelled:
-                    text = '预览已取消。'
-                else:
-                    self._preview = result
-                    text = (f'预览：{result.total_files} 个文件 · {_size(result.total_bytes)}'
-                            f' · 跳过 {result.skipped_count} 项')
+            work = asyncio.create_task(asyncio.to_thread(run))
+            while not work.done():
+                await asyncio.wait({work}, timeout=.25)
+                if not self._closed and latest[0] and latest[0] != status.text and not cancel.is_set():
+                    status.set_text(latest[0])
+            result = work.result()
+            if self._closed:
+                return
+            if result is None or (cancel.is_set() and operation in ('preview', 'recycle')):
+                status.set_text('已取消。')
+            elif operation == 'preview':
+                self._show_groups(result)
+                status.set_text('预览完成。仅勾选的可清理文件会进入确认清单。' if self._checks else
+                                '当前没有可直接清理的文件，请查看下方分类说明。')
+            elif operation == 'recycle':
+                recycle = result
+                status.set_text(result.summary)
             else:
-                result = await asyncio.to_thread(temp_cleanup.apply_cleanup, preview, cancel_event=cancel)
-                text = (f'已删除 {result.deleted_count} 个文件 · {_size(result.deleted_bytes)}'
-                        f' · 跳过 {result.skipped_count} 项')
-                if result.cancelled:
-                    text = f'清理已停止。{text}'
-        except temp_cleanup.CleanupError as exc:
-            text = {'unsafe_root': '临时目录不符合安全要求。',
-                    'invalid_snapshot': '清理预览已失效，请重新预览。',
-                    'root_unavailable': '无法安全打开当前用户的临时目录。',
-                    'unsupported_platform': '此系统不支持临时文件清理。'
-                    }.get(exc.code, t('无法扫描或清理临时文件。'))
-        except Exception:
-            text = t('无法扫描或清理临时文件。')
+                status.set_text(str(result))
+        except Exception as exc:
+            if not self._closed:
+                status.set_text(f'操作未完成：{exc}')
         finally:
             self._cleanup_cancel = None
             if not self._closed:
-                self._preview_button.set_enabled(_WINDOWS)
-        if not self._closed:
-            self._cleanup_status.set_text(text)
-            self._render_cleanup_rows(0)
+                self._cleanup_controls()
+        if recycle is not None and recycle.count and not cancel.is_set():
+            self._ask('永久清空当前用户的回收站？', recycle.summary + '\n将清空以上范围的所有项目，无法撤销。',
+                      lambda: self._launch('empty', recycle))
 
     def _render_disk(self):
         ui.label(t('硬盘健康')).classes('text-lg font-semibold')
@@ -424,6 +584,8 @@ class ToolsPage:
     async def shutdown(self) -> None:
         """Prevent new work, request cooperative cancellation and drain workers."""
         if not self._closed:
+            if self._suite is not None:
+                self._suite.leave()
             self._closed = True
             self._active = False
             self._close_confirmation()

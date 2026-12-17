@@ -21,6 +21,53 @@ MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 CLAMAV_MULTICORE_KEY = "nicegui_clamav_multicore"
 
 
+# Shared by desktop workers, including reconnects. Never wait behind a destructive job.
+maintenance_gate = threading.Lock()
+
+
+def quick_clamav(*, progress, **options):
+    """Build an offline selection once, then use the existing batched inventory."""
+    from core import quick_scan, quick_trust, suite_2345
+
+    stop = options['cancel_event']
+    if not maintenance_gate.acquire(blocking=False):
+        return dict(status='failed', message='清理或快速扫描正在运行，请稍后重试。')
+    try:
+        targets = quick_scan.collect(stop, progress)
+        if stop.is_set():
+            return dict(status='cancelled', message='已取消快速扫描。')
+        notes = list(targets.notes)
+        incomplete = targets.incomplete
+        try:
+            products = suite_2345.installed_names()
+        except Exception:
+            products = ()
+            notes.append('无法核对 2345 软件登记，请在小工具中重试。')
+        if not targets.paths:
+            return dict(status='partial', message='没有可扫描的目标，无法判断安全状态。',
+                        quick_notes=notes, suite_names=products)
+        try:
+            notes.extend(quick_trust.inspect_targets(targets.paths, targets.sources, stop, progress))
+        except Exception:
+            incomplete = True
+            notes.append('签名核查未完成，继续进行本地病毒扫描。')
+        if stop.is_set():
+            return dict(status='cancelled', message='已取消快速扫描。')
+        outcome = scan_path(targets.paths, 'clamav', clamav_scope='custom', **options)
+        outcome.update(quick_notes=notes, quick_sources=targets.sources, suite_names=products)
+        if incomplete and outcome['status'] == 'completed':
+            outcome.update(status='partial', message='快速扫描选取范围不完整，请查看详情。')
+            if outcome['verdict'] != 'malicious':
+                outcome['verdict'] = 'unknown'
+        for row in outcome.get('results', ()):
+            if row['verdict'] == 'malicious' and quick_trust.protected_path(row['path']):
+                row.pop('disposition_identity', None)
+                row['type'] = row.get('type', '') + ' · 受保护路径，仅报告'
+        return outcome
+    finally:
+        maintenance_gate.release()
+
+
 def clamav_multicore_enabled(config):
     """Read explicit opt-in without treating other non-empty values as true."""
     value = config.get(CLAMAV_MULTICORE_KEY)
