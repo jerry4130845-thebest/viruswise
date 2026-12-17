@@ -40,6 +40,19 @@ def _text(chinese: str, english: str) -> str:
     return chinese if t('默认') == '默认' else english
 
 
+def _tray_alerts_enabled(config: Mapping[str, object]) -> bool:
+    # The shared config writes bools as 1/0 and reads unregistered keys as text.
+    value = config.get(TRAY_ALERT_KEY)
+    return value is True or (isinstance(value, str) and value.lower() in ('1', 'true'))
+
+
+def prefer_tray_alerts() -> bool:
+    try:
+        return _tray_alerts_enabled(load_config(strict=True))
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
 def auto_quarantine_enabled(config: Mapping[str, object]) -> bool:
     """Require explicit NiceGUI consent; never migrate the legacy auto_process flag."""
     value = config.get(AUTO_QUARANTINE_KEY)
@@ -60,8 +73,8 @@ class SettingsPage:
         self._saved_multicore = False
         self._syncing_prefs = False
         self._syncing_desktop = False
-        self._saved_desktop: dict[str, str] = {}
-        self._pending_desktop: dict[str, str] = {}
+        self._saved_desktop: dict[str, str | bool] = {}
+        self._pending_desktop: dict[str, str | bool] = {}
         self._autosave_handle: asyncio.TimerHandle | None = None
         self._on_saved = on_saved
         self._on_popup_preview = on_popup_preview
@@ -97,8 +110,8 @@ class SettingsPage:
             self._appearance_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with settings_card('关闭窗口时'), settings_card_body():
             self._close_action = ui.select(_CLOSE_ACTIONS, label='点击 × 时').classes('w-56')
-            self._prefer_alerts = ui.checkbox('收进托盘后优先使用 NiceGUI 弹窗')
-            ui.label('收进托盘后可唤回常驻的 WebView 窗口。管理员主窗口可见时优先使用 NiceGUI，普通权限、已退出或无法确认显示时使用 Windows 提醒。').classes('vw-muted text-sm')
+            self._prefer_alerts = ui.checkbox('收进托盘后使用桌面端右下角提醒')
+            ui.label('主窗口可见时使用桌面端提醒。收进托盘后，勾选则在右下角单独提醒，不打开主窗口；未勾选则使用服务消息。').classes('vw-muted text-sm')
             self._close_status = ui.label().props('role=status').classes('vw-muted text-sm')
         self._desktop_selects = {DESKTOP_LANGUAGE_KEY: self._language, DESKTOP_THEME_KEY: self._theme,
                                  DESKTOP_CLOSE_ACTION_KEY: self._close_action, TRAY_ALERT_KEY: self._prefer_alerts}
@@ -194,6 +207,10 @@ class SettingsPage:
         else:
             self._pending_desktop[key] = value
         self._cancel_autosave()
+        if key == TRAY_ALERT_KEY and key in self._pending_desktop:
+            # A close-to-tray click may follow immediately.
+            self._flush_desktop()
+            return
         if self._pending_desktop:
             self._autosave_handle = asyncio.get_running_loop().call_later(_AUTOSAVE_DELAY, self._flush_desktop)
         status = self._close_status if key in (DESKTOP_CLOSE_ACTION_KEY, TRAY_ALERT_KEY) else self._appearance_status
@@ -326,7 +343,7 @@ class SettingsPage:
             appearance = desktop_preferences_from_config(config or {})
             self._saved_desktop = {DESKTOP_LANGUAGE_KEY: appearance.locale, DESKTOP_THEME_KEY: appearance.theme,
                                    DESKTOP_CLOSE_ACTION_KEY: desktop_close_action(config or {}),
-                                   TRAY_ALERT_KEY: str((config or {}).get(TRAY_ALERT_KEY, '')).lower() == 'true'}
+                                   TRAY_ALERT_KEY: _tray_alerts_enabled(config or {})}
         # Keep queued user edits across navigation and key saves, but never
         # turn a failed read or a programmatic refill into a write.
         self._pending_desktop = {key: value for key, value in self._pending_desktop.items()

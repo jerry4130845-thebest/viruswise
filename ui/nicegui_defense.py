@@ -240,6 +240,78 @@ def _heading(icon, title):
         ui.label(title).classes('text-lg font-semibold')
 
 
+class SecurityHistoryPage:
+    """Read the deployment's security events only while this page is visible."""
+
+    def __init__(self, *, restricted_reason=None):
+        self._client = ui.context.client
+        self._restricted = restricted_reason is not None or not _service_admin()
+        self._active = self._closed = False
+        self._activation = 0
+        self._lock = asyncio.Lock()
+        self._client.on_disconnect(self.close)
+        with ui.card().classes('vw-card w-full min-w-0 gap-3'):
+            with ui.row().classes('w-full items-center justify-between'):
+                ui.label('安全日志').classes('vw-title')
+                if not self._restricted:
+                    self._refresh = ui.button('刷新', icon='refresh', on_click=self.refresh).props('rounded no-caps')
+            if self._restricted:
+                ui.label('仅本部署的管理员可查看安全日志。').classes(_TEXT_STYLE)
+                return
+            ui.label('仅显示安全事件，每个事件保留最新处理结果。').classes(_TEXT_STYLE)
+            self._status = ui.label().props('role=status').classes(_TEXT_STYLE)
+            columns = [dict(name=k, field=k, label=v, align='left', style='white-space:normal;overflow-wrap:anywhere')
+                       for k, v in (('time', '本地时间'), ('event', '行为与程序'), ('action', '处理'), ('result', '结果'))]
+            self._table = ui.table(columns=columns, rows=[], row_key='id', pagination=10).classes('w-full')
+            self._table.set_visibility(False)
+
+    def set_active(self, active):
+        if self._active != active:
+            self._activation += 1
+            self._active = active
+            if not active and not self._closed and not self._restricted:
+                self._table.rows = []
+                self._table.update()
+                self._table.set_visibility(False)
+                self._status.set_text('')
+
+    def _available(self):
+        return (self._active and not self._closed and not self._restricted
+                and self._client.has_socket_connection and _service_admin())
+
+    async def refresh(self):
+        if not self._available():
+            return
+        from core.security_history import recent_events
+        activation = self._activation
+        async with self._lock:
+            if self._activation != activation or not self._available():
+                return
+            self._refresh.disable()
+            self._table.set_visibility(False)
+            self._status.set_text('正在读取 Windows 应用程序日志…')
+            try:
+                try:
+                    rows = await run.io_bound(recent_events)
+                    status = f'近期安全事件 {len(rows)} 条（最多 100 条）。'
+                except Exception:
+                    rows, status = [], '无法验证本部署的服务或读取应用程序日志。'
+                if self._activation == activation and self._available():
+                    self._status.set_text(status)
+                    self._table.rows = rows
+                    self._table.update()
+                    self._table.set_visibility(bool(rows))
+            finally:
+                if not self._closed:
+                    self._refresh.enable()
+
+    def close(self):
+        self._closed = True
+
+    async def shutdown(self):
+        self.close()
+
+
 class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
@@ -293,7 +365,6 @@ class DefensePage:
             if view == 'settings':
                 self._render_service()
                 self._render_background()
-                self._render_security()
                 self._render_policy()
                 from ui.nicegui_boot_baseline import render_boot_baseline
 
@@ -328,44 +399,6 @@ class DefensePage:
                                            ).classes('w-full min-w-0')
             self._history_table.set_visibility(False)
 
-    def _render_security(self):
-        with ui.expansion('安全日志', icon='security', value=False).classes('vw-card w-full min-w-0'):
-            if self._restricted or not _service_admin():
-                ui.label('仅本部署的管理员可查看安全日志。').classes(_TEXT_STYLE)
-                return
-            self._security_busy = False
-            self._security_refresh = ui.button('读取近期安全事件', icon='refresh', on_click=self._refresh_security)
-            self._security_status = ui.label('仅显示安全事件，每个事件保留最新处理结果。').classes(_TEXT_STYLE)
-            columns = [dict(name=k, field=k, label=v, align='left', style='white-space:normal;overflow-wrap:anywhere')
-                       for k, v in (('time', '本地时间'), ('event', '行为与程序'), ('action', '处理'), ('result', '结果'))]
-            self._security_table = ui.table(columns=columns, rows=[], row_key='id', pagination=10).classes('w-full')
-            self._security_table.set_visibility(False)
-
-    async def _refresh_security(self):
-        if not self._session_available() or not _service_admin() or self._security_busy:
-            return
-        from core.security_history import recent_events
-        activation = self._activation
-        self._security_busy = True
-        self._security_refresh.disable()
-        self._security_table.rows = []
-        self._security_table.set_visibility(False)
-        self._security_status.set_text('正在读取 Windows 应用程序日志…')
-        try:
-            try:
-                rows = await run.io_bound(recent_events)
-                status = f'近期安全事件 {len(rows)} 条（最多 100 条）。'
-            except Exception:
-                rows, status = [], '无法验证本部署的服务或读取应用程序日志。'
-            if self._session_available() and self._activation == activation and _service_admin():
-                self._security_status.set_text(status)
-                self._security_table.rows = rows
-                self._security_table.update()
-                self._security_table.set_visibility(bool(rows))
-        finally:
-            self._security_busy = False
-            if not self._closed:
-                self._security_refresh.enable()
 
     async def _refresh_history(self):
         if not self._session_available() or self._history_busy:

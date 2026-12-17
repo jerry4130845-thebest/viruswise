@@ -10,7 +10,7 @@ from core.defense_control import status_for_ui
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
-from ui.nicegui_defense import DefensePage
+from ui.nicegui_defense import DefensePage, SecurityHistoryPage
 from ui.nicegui_defense_alert import DefenseAlert
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
@@ -37,7 +37,11 @@ class Desktop:
         self._quarantine = None
         self._downloads = None
         self._defense = None
+        self._security = None
         self._defense_alert = DefenseAlert() if restricted_reason is None else None
+        if self._defense_alert is not None:
+            from ui.nicegui_defense_popup import register_popup
+            register_popup()
         self._whitelist = None
         self._about = None
         self._tools = None
@@ -122,7 +126,8 @@ class Desktop:
         if self._downloads is None and self._inbox_session is not None:
             await asyncio.to_thread(self._inbox_session.close)
         await asyncio.gather(*(page.shutdown() for page in (self._scan, self._vt, self._downloads,
-                                                            self._defense, self._whitelist, self._tools, self._about, self._quarantine)
+                                                            self._defense, self._whitelist, self._security,
+                                                            self._tools, self._about, self._quarantine)
                                if page is not None))
 
     def render(self):
@@ -150,6 +155,7 @@ class Desktop:
                            ('downloads', '下载扫描', 'file_download'),
                            ('quarantine', PENDING_TITLE, 'inventory_2'),
                            ('whitelist', '白名单', 'verified_user'),
+                           ('security', '安全日志', 'policy'),
                            ('tools', '工具与维护', 'build'),
                            ('settings', '设置', 'settings'),
                        )}
@@ -187,6 +193,8 @@ class Desktop:
                     self._quarantine = QuarantinePage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
+                with ui.column().classes('w-full gap-4') as security:
+                    self._security = SecurityHistoryPage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as tools:
                     self._tools = ToolsPage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as settings:
@@ -211,10 +219,10 @@ class Desktop:
                 self._scan.refresh_controls()
 
         pages = dict(home=home, scan=scan, downloads=downloads, quarantine=quarantine,
-                     whitelist=whitelist, tools=tools, settings=settings, about=about)
+                     whitelist=whitelist, security=security, tools=tools, settings=settings, about=about)
         page_controllers = dict(tools=self._tools, quarantine=self._quarantine,
-                                whitelist=self._whitelist, settings=self._defense)
-        page_refreshes = dict(settings=self._defense.refresh_background,
+                                whitelist=self._whitelist, security=self._security, settings=self._defense)
+        page_refreshes = dict(settings=self._defense.refresh_background, security=self._security.refresh,
                               quarantine=self._quarantine.refresh, whitelist=self._whitelist.refresh)
         current_page = None
         navigation_id = 0

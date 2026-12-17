@@ -37,6 +37,13 @@ def notify_changes(message, stop):
 
 
 _hidden = None
+_popup_sender = None
+
+
+def popup_command(nonce, until):
+    if _popup_sender is None:
+        raise RuntimeError('No native popup host')
+    _popup_sender.send((nonce, until))
 
 
 def tray_hidden():
@@ -46,19 +53,77 @@ def tray_hidden():
 class TrayStartup:
     """Keep the Event out of NiceGUI's pre-spawn pickle probe."""
 
-    def __init__(self, exit_requested, hidden=None):
-        global _hidden
-        from multiprocessing import Event
+    def __init__(self, exit_requested, hidden=None, popup=None):
+        global _hidden, _popup_sender
+        from multiprocessing import Event, Pipe
+        if exit_requested is not None and popup is None:
+            popup, _popup_sender = Pipe(duplex=False)
+        self.popup = popup
         self.exit_requested = exit_requested
         _hidden = Event() if hidden is None and exit_requested is not None else hidden
         self.hidden = _hidden
 
     def __reduce__(self):
         from multiprocessing.context import get_spawning_popen
-        return TrayStartup, ((self.exit_requested, self.hidden) if get_spawning_popen() is not None else (None, None))
+        return TrayStartup, ((self.exit_requested, self.hidden, self.popup)
+                             if get_spawning_popen() is not None else (None, None, None))
 
     def __call__(self):
         install_tray(self.exit_requested)
+        if self.popup is not None:
+            from threading import Thread
+            Thread(target=_popup_host, args=(self.popup, self.exit_requested),
+                   daemon=True, name='VirusWise alert host').start()
+
+
+def _popup_host(pipe, exiting):
+    """Native child: open only a same-origin view, never receive a service token."""
+    import re
+    import webview
+    from time import monotonic
+    from urllib.parse import urlsplit
+    from ui.nicegui_download_alert import _WindowsDesktop, _bounds
+
+    main = webview.windows[0]
+    native = _WindowsDesktop()
+    current = window = None
+    expires = 0
+    try:
+        while not exiting.is_set() and not main.events.closed.is_set():
+            if window is not None and monotonic() >= expires:
+                window.destroy()
+                current = window = None
+            if not pipe.poll(.15):
+                continue
+            nonce, until = pipe.recv()
+            if not re.fullmatch('[0-9a-f]{32}', nonce):
+                continue
+            if not until:
+                if nonce == current:
+                    expires = 0
+                continue
+            if until <= monotonic():
+                continue
+            if window is not None:
+                window.destroy()
+                current = window = None
+            origin = urlsplit(main.get_current_url())
+            if origin.scheme != 'http' or origin.hostname != '127.0.0.1' or not origin.port:
+                continue
+            x, y, width, height = _bounds(native.work_area(), 96)
+            url = f'http://127.0.0.1:{origin.port}/defense-notice/{nonce}'
+            window = webview.create_window('VirusWise · 主动防御', url=url, x=x, y=y,
+                width=width, height=height, frameless=True, easy_drag=False, resizable=False,
+                focus=False, on_top=True, background_color='#fbfdff')
+            current, expires = nonce, until
+    except (EOFError, OSError):
+        pass
+    except Exception:
+        _LOG.exception('Desktop alert host unavailable')
+    finally:
+        if window is not None and not window.events.closed.is_set():
+            window.destroy()
+        pipe.close()
 
 
 def install_tray(exit_requested=None) -> None:

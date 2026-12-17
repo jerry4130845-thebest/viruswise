@@ -189,9 +189,7 @@ class _ServiceAlerts:
     def dismiss(self):
         if self.dialog is not None:
             dialog, self.dialog = self.dialog, None
-            if not dialog.is_deleted:
-                dialog.close()
-                dialog.delete()
+            dialog.close()
 
     def close(self):
         self.closed = True
@@ -206,19 +204,10 @@ class _ServiceAlerts:
             body['token'] = token
         return await asyncio.to_thread(alert_request, body)
 
-    async def reveal(self):
-        from nicegui import app
+    def desktop_allowed(self):
         from ui.nicegui_tray import tray_hidden
-        from ui.nicegui_settings import TRAY_ALERT_KEY
-        from utils.config import load_config
-        if tray_hidden():
-            if str(load_config(strict=True).get(TRAY_ALERT_KEY, '')).lower() != 'true':
-                return False
-            app.native.main_window.show()
-            app.native.main_window.restore()
-        return await self.client.run_javascript(
-            'new Promise(resolve => setTimeout(() => resolve(document.visibilityState === "visible"), 150))',
-            timeout=.6) is True and not tray_hidden()
+        from ui.nicegui_settings import prefer_tray_alerts
+        return not tray_hidden() or prefer_tray_alerts()
 
     async def poll(self):
         import asyncio
@@ -231,7 +220,7 @@ class _ServiceAlerts:
             if self.closed or not item:
                 return
             token = item['token']
-            if (await self.reveal() and not self.closed and
+            if (self.desktop_allowed() and not self.closed and
                     min(item['until'], item['deadline']) > monotonic() + .35):
                 action = await self.present(item)
             else:
@@ -252,43 +241,27 @@ class _ServiceAlerts:
 
     async def present(self, item):
         import asyncio
-        from math import ceil
         from time import monotonic
-        from nicegui import ui
-        from ui.nicegui_tray import tray_hidden
-        choice = asyncio.get_running_loop().create_future()
-
-        def decide(action):
-            if not choice.done():
-                choice.set_result(action)
-
-        self.dialog = ui.dialog().props('persistent')
-        with self.dialog, ui.card().classes('vw-card'):
-            ui.label('主动防御已暂停程序').classes('text-lg font-bold vw-service-alert')
-            ui.label(item['message']).classes('break-all')
-            ui.label('恢复后程序可能继续原操作。')
-            counter = ui.label()
-            with ui.row():
-                ui.button('等待自动恢复', on_click=lambda: decide('wait')).props('flat autofocus')
-                ui.button('仅本次提前放行', on_click=lambda: decide('release'))
-        self.dialog.open()
-        while not self.closed and self.client.has_socket_connection and not tray_hidden():
-            remaining = item['deadline'] - monotonic()
-            if remaining <= 0:
+        from ui.nicegui_defense_popup import Popup
+        popup = self.dialog = Popup(item['message'], item['deadline'])
+        popup.open()
+        shown = False
+        until = min(item['until'], item['deadline'])
+        while not self.closed and self.client.has_socket_connection and monotonic() < until:
+            if not self.desktop_allowed():
                 break
-            counter.set_text(f'{ceil(remaining)} 秒后自动恢复')
-            visible = await self.client.run_javascript(
-                '''new Promise(resolve => requestAnimationFrame(() => {
-                    const node = document.querySelector('.vw-service-alert');
-                    resolve(document.visibilityState === 'visible' && !!node?.getClientRects().length);
-                }))''', timeout=.5)
-            if self.closed or visible is not True or tray_hidden():
+            if not await popup.visible():
+                if shown:
+                    break
+                await asyncio.sleep(.05)
+                continue
+            if self.closed or await self.request('shown', item['token']) is not True:
                 break
-            if await self.request('shown', item['token']) is not True:
-                break
-            await asyncio.wait([choice], timeout=.5)
-            if choice.done():
-                return choice.result()
+            shown = True
+            until = min(item['deadline'], monotonic() + 1.5)
+            if popup.choice:
+                return popup.choice
+            await asyncio.sleep(.35)
         return 'fallback'
 
 
