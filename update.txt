@@ -1,1 +1,2 @@
-inno setup bugs Fixed
+EN: Quick Scan is faster. VirusWise now shows an automatic reminder when software is installed or changed.
+简体中文：优化了快速扫描速度，并在检测到软件安装或变更时自动提醒。
