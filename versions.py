@@ -4,4 +4,4 @@
 CURRENT_VERSION = "3.0.5"
 # Set alongside CURRENT_VERSION for the build; never infer from the runtime environment.
 # Use stable and preview to differentiate between stable and preview releases. Preview releases are not guaranteed to be stable and may contain bugs.
-CURRENT_CHANNEL = 'preview'
+CURRENT_CHANNEL = 'stable'
