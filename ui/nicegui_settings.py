@@ -5,7 +5,8 @@ from functools import partial
 
 from nicegui import ui
 
-from core.scanning import CLAMAV_MULTICORE_KEY, clamav_multicore_enabled
+from core.clamav_pool import THREAD_KEY, auto_limit, cpu_limit, read_limit
+from core.scanning import CLAMAV_BOOST_KEY, CLAMAV_MULTICORE_KEY, clamav_boost_enabled, clamav_multicore_enabled
 from ui.i18n import LANGUAGE_NAMES, t
 from ui.nicegui_preferences import (
     DESKTOP_CLOSE_ACTION_KEY, DESKTOP_LANGUAGE_KEY, DESKTOP_THEME_KEY, THEME_LABELS,
@@ -71,6 +72,11 @@ class SettingsPage:
         self._saved_sensitive = False
         self._saved_auto = False
         self._saved_multicore = False
+        self._saved_boost = False
+        self._saved_threads = 0
+        self._thread_timer: asyncio.TimerHandle | None = None
+        self._syncing_threads = False
+        self._thread_max = max(1, cpu_limit())
         self._syncing_prefs = False
         self._syncing_desktop = False
         self._saved_desktop: dict[str, str | bool] = {}
@@ -128,6 +134,26 @@ class SettingsPage:
             ui.label(_text('默认关闭。仅适用于符合条件的手动 ClamAV 扫描，变更从下次扫描生效。',
                            'Off by default. Only applies to eligible manual ClamAV scans. '
                            'Changes take effect from the next scan.')).classes('vw-muted text-sm')
+            self._boost = ui.switch(_text('让我尽情使用资源吧！！！', 'Let me use more resources!!!'),
+                                    value=False, on_change=self._boost_changed)
+            ui.label(_text(
+                '默认关闭。激进模式会尝试提高扫描进程优先级，动态调整内存上限，目标是为系统留出 4 GiB 可用物理内存。可能影响其他程序的流畅度。'
+                '仅在多核扫描开启时可用，下次快速、文件夹、自定义或全盘扫描生效，单文件不变。',
+                'Off by default. Boost attempts higher CPU priority and adjusts the memory cap, which may affect other apps. It aims to leave '
+                '4 GiB of physical memory available. Requires multicore scanning. Applies to the next quick, '
+                'folder, custom or full scan, not single files.')).classes('vw-muted text-sm')
+            self._thread_mode = ui.radio({'auto': _text('自动（默认）', 'Automatic (default)'),
+                                          'custom': _text('自定义', 'Custom')}, value='auto').props('inline')
+            self._thread_label = ui.label()
+            self._thread_slider = ui.slider(min=1, max=self._thread_max, step=1, value=auto_limit()).props('label')
+            ui.label(_text(
+                '设置的是线程上限，不是 CPU 占用百分比。内存不足时始终自动降低并发，可用内存恢复后逐步增加。',
+                'This limits threads, not CPU usage. Scans always reduce concurrency under memory pressure '
+                'and increase it again as memory becomes available.')).classes('vw-muted text-sm')
+            self._thread_status = ui.label().props('role=status').classes('vw-muted text-sm')
+            self._thread_mode.on_value_change(self._threads_changed)
+            self._thread_slider.on_value_change(self._threads_changed)
+            self._show_threads()
             self._prefs_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with ui.dialog() as self._consent, ui.card().classes('vw-card w-full max-w-md gap-3'):
             with ui.row().classes('w-full items-center justify-between'):
@@ -144,10 +170,10 @@ class SettingsPage:
                 ui.button(icon='close', on_click=self._multicore_consent.close).props(
                     f'flat round dense aria-label="{_text("关闭", "Close")}"')
             ui.label(_text(
-                '开启后，ClamAV 在一个隔离扫描进程中共享一份病毒库，根据可用资源动态调整扫描线程数，最多 4 个。'
+                '开启后，ClamAV 在一个隔离扫描进程中共享一份病毒库，在所选上限内动态调整扫描线程数。'
                 '若引擎不支持、资源不足或只扫描一个文件，将自动改用串行扫描。',
-                'ClamAV shares one signature database in a single isolated scan process. It uses up to 4 scan '
-                'threads based on available resources. Scans run serially if the engine lacks support, '
+                'ClamAV shares one signature database in a single isolated scan process. It adjusts the thread '
+                'count within the selected limit. Scans run serially if the engine lacks support, '
                 'resources are limited, or only one file is selected.',
             ))
             with ui.row().classes('w-full justify-end gap-2'):
@@ -327,6 +353,12 @@ class SettingsPage:
         self._saved_sensitive = config is not None and config.get(_SENSITIVE_KEY) is True
         self._saved_auto = config is not None and auto_quarantine_enabled(config)
         self._saved_multicore = config is not None and clamav_multicore_enabled(config)
+        self._saved_boost = config is not None and clamav_boost_enabled(config)
+        self._saved_threads = read_limit(config or {})
+        # Keep a pending slider edit when navigating away and back within three seconds.
+        if (self._thread_timer is None or not self._saved_multicore or self._restricted
+                or self._thread_choice() == self._saved_threads):
+            self._restore_threads()
         self._restore_switches()
         self._sensitive.set_enabled(self._prefs_loaded and not self._restricted)
         self._auto.set_enabled(self._prefs_loaded and not self._restricted)
@@ -365,6 +397,8 @@ class SettingsPage:
             self._sensitive.set_value(self._saved_sensitive)
             self._auto.set_value(self._saved_auto)
             self._multicore.set_value(self._saved_multicore)
+            self._boost.set_value(self._saved_boost)
+            self._boost.set_enabled(self._prefs_loaded and self._saved_multicore and not self._restricted)
         finally:
             self._syncing_prefs = False
 
@@ -396,6 +430,84 @@ class SettingsPage:
         if self._prefs_loaded and not self._restricted and not self._saved_auto:
             self._save_preference(AUTO_QUARANTINE_KEY, True)
             self._restore_switches()
+
+    def _restore_threads(self) -> None:
+        self._cancel_thread_save()
+        self._syncing_threads = True
+        try:
+            self._thread_mode.set_value('custom' if self._saved_threads else 'auto')
+            self._thread_slider.set_value(self._saved_threads or auto_limit())
+        finally:
+            self._syncing_threads = False
+        self._thread_status.set_text('')
+        self._show_threads()
+
+    def _thread_choice(self) -> int | None:
+        if self._thread_mode.value == 'auto':
+            return 0
+        value = self._thread_slider.value
+        if (self._thread_mode.value == 'custom' and type(value) in (int, float)
+                and 1 <= value <= self._thread_max and value == int(value)):
+            return int(value)
+        return None
+
+    def _show_threads(self) -> None:
+        enabled = self._prefs_loaded and self._saved_multicore and not self._restricted
+        choice = self._thread_choice()
+        limit = auto_limit() if choice == 0 else choice or '—'
+        self._thread_label.set_text(_text(f'扫描线程上限：{limit}（本机 {self._thread_max} 个逻辑核心）',
+                                          f'Thread limit: {limit} ({self._thread_max} logical CPUs)'))
+        self._thread_mode.set_enabled(enabled)
+        self._thread_slider.set_visibility(self._thread_mode.value == 'custom')
+        self._thread_slider.set_enabled(enabled and self._thread_max > 1)
+
+    def _cancel_thread_save(self) -> None:
+        if self._thread_timer is not None:
+            self._thread_timer.cancel()
+            self._thread_timer = None
+
+    def _threads_changed(self) -> None:
+        if self._syncing_threads:
+            return
+        self._show_threads()
+        self._cancel_thread_save()
+        self._thread_status.set_text('')
+        choice = self._thread_choice()
+        if (not self._prefs_loaded or self._restricted or not self._saved_multicore
+                or choice is None or choice == self._saved_threads):
+            return
+        self._thread_status.set_text(_text('停止调整 3 秒后自动保存。', 'Auto-saves after 3 seconds without changes.'))
+        self._thread_timer = asyncio.get_running_loop().call_later(3.0, self._save_threads)
+
+    def _save_threads(self) -> None:
+        self._thread_timer = None
+        if self._thread_slider.is_deleted:
+            return
+        choice = self._thread_choice()
+        if (not self._prefs_loaded or self._restricted or not self._saved_multicore
+                or choice is None or choice == self._saved_threads):
+            return
+        try:
+            saved = save_config({THREAD_KEY: str(choice)}, strict=True)
+        except (OSError, UnicodeError, ValueError):
+            saved = False
+        if saved is not True:
+            self._restore_threads()
+            self._thread_status.set_text(_text('线程设置保存失败，已恢复原值。',
+                                              'Could not save thread settings. Previous value restored.'))
+            return
+        self._saved_threads = choice
+        self._show_threads()
+        self._thread_status.set_text(_text('线程设置已保存，下次扫描生效。',
+                                          'Thread settings saved. They apply to the next scan.'))
+
+    def _boost_changed(self, event) -> None:
+        if self._syncing_prefs:
+            return
+        if (self._prefs_loaded and self._saved_multicore and not self._restricted
+                and type(event.value) is bool and event.value != self._saved_boost):
+            self._save_preference(CLAMAV_BOOST_KEY, event.value)
+        self._restore_switches()
 
     def _multicore_changed(self, event) -> None:
         if self._syncing_prefs:
@@ -431,6 +543,9 @@ class SettingsPage:
             self._saved_sensitive = value
         elif key == CLAMAV_MULTICORE_KEY:
             self._saved_multicore = value
+            self._restore_threads()
+        elif key == CLAMAV_BOOST_KEY:
+            self._saved_boost = value
         else:
             self._saved_auto = value
         self._prefs_status.set_text('扫描偏好已保存。')

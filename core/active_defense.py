@@ -604,8 +604,9 @@ class TwoTierPipeline:
 # 说明：下面名为 ProcessMonitor 的类负责实现本模块中的一项具体功能。
 class ProcessMonitor:
     # 说明：这是类的初始化函数，创建对象时会先准备初始数据。
-    def __init__(self, event_callback, *, fast_poll=None):
+    def __init__(self, event_callback, *, fast_poll=None, install_event=None):
         self.event_callback = event_callback
+        self._install_event = install_event
         self._fast_poll = fast_poll
         self.last_wmi_tick = 0.0
         self.process_table = {}
@@ -656,6 +657,11 @@ class ProcessMonitor:
                             event_filetime = int(event.TIME_CREATED)
                         except (AttributeError, TypeError, ValueError, OverflowError, pywintypes.com_error):
                             event_filetime = None
+                        if self._install_event is not None:
+                            try:
+                                self._install_event(pid, ppid, name, event_filetime)
+                            except Exception:
+                                pass  # Installation hints must not interrupt command auditing.
                         self._async_fill_cmdline(pid, ppid, name, event_filetime=event_filetime)
             except Exception as e:
                 self.last_wmi_tick = 0.0
@@ -1141,7 +1147,8 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
             observation_start = time.time()
             pipeline = TwoTierPipeline(process_created)
-            monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p))
+            monitor = ProcessMonitor(lambda p: pipeline.push(0, 'created', p),
+                                     install_event=getattr(software, 'submit', None))
             monitor.start()
 
             try:

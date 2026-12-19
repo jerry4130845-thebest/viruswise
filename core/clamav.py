@@ -59,6 +59,7 @@ _MESSAGES = {
     "target_unreadable": "无法安全读取目标",
     "cancelled": "已取消 · 保留已扫描结果",
     "timeout": "扫描超时",
+    "quick_timeout": "快扫线程持续超时，未完成的文件请另行检查",
     "output_limit": "ClamAV 输出超限",
     "engine_error": "ClamAV 未确认完整覆盖",
     "empty_target": "没有可扫描的文件",
@@ -81,6 +82,7 @@ _MESSAGES = {
     "inventory_storage_error": "无法安全读写本次扫描清单",
     "incomplete_coverage": "引擎输出未确认全部清单项",
     "engine_unreadable": "引擎无法读取文件",
+    "engine_oom": "病毒引擎分配内存失败，未完成扫描",
     "engine_errors": "引擎报告扫描错误",
     "engine_diagnostic": "引擎报告未识别的诊断",
     "invalid_output": "引擎输出无效或截断",
@@ -221,7 +223,8 @@ class _Windows:
         self.kernel.GetNativeSystemInfo(info)
         return struct.calcsize("P") == 8 and struct.unpack_from("<H", info)[0] == 9
 
-    def available_memory(self):
+    def memory_headroom(self):
+        # Windows already counts reclaimable standby pages in avail_phys.
         c = self.c
         class MemoryStatus(c.Structure):
             _fields_ = [("length", self.w.DWORD), ("load", self.w.DWORD),
@@ -232,8 +235,11 @@ class _Windows:
         status = MemoryStatus()
         status.length = c.sizeof(status)
         if self.kernel.GlobalMemoryStatusEx(c.byref(status)):
-            return min(status.avail_phys, status.avail_page)
-        return 0  # use conservative batches, not reduced file coverage
+            return status.avail_phys, status.avail_page
+        return 0, 0
+
+    def available_memory(self):
+        return min(self.memory_headroom())  # keep conservative inventory batch limits
 
     def program_files(self):
         return self.known_folder("6d809377-6af0-444b-8957-a3773f02200e")
@@ -1197,6 +1203,43 @@ def _disposition_identity(win, path, handle, before, pinned, engine_digest, chec
 
 
 
+class _EngineStart:
+    """Own one isolated reader from inventory start until all target handles are released."""
+
+    def __init__(self, cancel_event):
+        from threading import Event
+        self.cancel_event = cancel_event
+        self.abort = Event()
+        self.resources = ExitStack()
+        self.ready = None
+
+    def is_set(self):
+        return self.abort.is_set() or (self.cancel_event is not None and self.cancel_event.is_set())
+
+    def close(self):
+        self.abort.set()
+        self.resources.close()
+
+    def start(self, deadline, exe, databases, scratch, *, boost=False):
+        from concurrent.futures import ThreadPoolExecutor
+        from .clamav_host import worker
+        self.channel = self.resources.enter_context(worker(deadline, self, boost=boost))
+        loader = self.resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='ClamAV-init'))
+        # Before consent the worker only knows the verified engine, signed DBs and private scratch.
+        self.ready = loader.submit(self.channel, dict(op='prepare', engine=ntpath.dirname(exe),
+                                                     databases=databases, work=scratch))
+
+    def connect(self, width, extraction):
+        ready = self.ready.result()
+        count = ready.get('signatures')
+        if type(count) is not int or count <= 0:
+            raise OSError('Invalid native initialization')
+        reply = self.channel(dict(op='begin', width=width, extract=extraction))
+        if reply.get('ready') is not True:
+            raise OSError('Invalid worker acknowledgement')
+        return self.channel, count
+
+
 class _Scan:
     def __init__(self, on_progress, *, collect_disposition=False):
         self.collect_disposition = collect_disposition
@@ -1221,7 +1264,14 @@ class _Scan:
                              total=self.statistics["total_files"],
                              skipped=self.statistics["skipped_files"], hits=self.statistics["hit_files"],
                              current=current, current_kind=current_kind, scan_mode=self.scan_mode,
-                             parallel_fallback_reason=self.parallel_fallback_reason)
+                             parallel_fallback_reason=self.parallel_fallback_reason,
+                             **{k: self.statistics[k] for k in ('thread_limit', 'active_workers', 'admission_limit',
+                                                               'quick_wait', 'slow_path', 'running_ms', 'pressure',
+                                                               'cache_hits', 'oom_retries', 'job_limit',
+                                                               'boost', 'budget_bytes',
+                                                               'native_active', 'cache_waiters',
+                                                               'prepare_ms', 'load_wait_ms')
+                                if k in self.statistics})
 
     def counters(self):
         return self.volumes.setdefault(self.current, dict(scanned=0, skipped=0, hits=0, duplicate_files=0))
@@ -1341,12 +1391,14 @@ class _Scan:
         db.commit()
         return found_archive
 
-    def seal_inventory(self, db, check, archive_skip):
+    def seal_inventory(self, db, check, archive_skip, *, quick=False):
         count = 0
+        self._quick_sizes = Counter() if quick else None
         # Apply consent before physical deduplication: an unapproved archive
         # suffix must not suppress an eligible non-archive alias of a flat file.
-        for seq, path, volume, identity, archive in db.execute(
-                "SELECT seq, path, volume, identity, archive FROM candidates ORDER BY seq"):
+        stamp_field = "stamp" if quick else "NULL"
+        for seq, path, volume, identity, archive, stamp in db.execute(
+                f"SELECT seq, path, volume, identity, archive, {stamp_field} FROM candidates ORDER BY seq"):
             check()
             self.current = path[:3]
             if archive and archive_skip:
@@ -1355,6 +1407,13 @@ class _Scan:
                 key = volume.lower().encode("ascii") + b"\0" + identity if identity is not None else None
                 if db.execute("INSERT OR IGNORE INTO selected VALUES (?, ?)", (seq, key)).rowcount:
                     count += 1
+                    if self._quick_sizes is not None:
+                        # _file_stamp stores size last. Count the entire sealed selection,
+                        # never just a scheduling window or an additional file read.
+                        if count > 4096 or type(stamp) is not bytes or len(stamp) != 56:
+                            self._quick_sizes = None
+                        else:
+                            self._quick_sizes[struct.unpack('<7Q', stamp)[-1]] += 1
                 else:
                     self.statistics["duplicate_files"] += 1
                     self.counters()["duplicate_files"] += 1
@@ -1460,54 +1519,205 @@ class _Scan:
                 status = "partial"
             raise _Stop(status, note or "engine_error")
 
-    def _native_batch(self, win, batch, exchange, mapped, check, collect):
-        from .clamav_pool import results
-        stats = self.statistics
-        counters = self.counters()
-        last = None
-        for path, status, name, overlap, digest, kind in results(exchange, tuple(batch.files)):
-            check()
-            if overlap:
-                self.scan_mode = 'threaded'
-            handle, before, pinned = batch.files[path]
-            if not mapped():
-                raise _Stop('partial', 'target_changed')
-            if _changed(win, handle, before):
-                self.skip('target_changed', path)
-            elif status == 'error':
-                self.skip('engine_unreadable', path)
+    def _native_result(self, win, batch, mapped, check, collect, path, status, name, digest, kind):
+        stats, counters = self.statistics, self.counters()
+        handle, before, pinned = batch.files[path]
+        if not mapped():
+            raise _Stop('partial', 'target_changed')
+        reason = None
+        if _changed(win, handle, before):
+            reason = 'target_changed'
+        elif status == 'error':
+            reason = 'engine_oom' if name == 'oom' else 'engine_unreadable'
+            stats['errors'] += 1
+        elif name.startswith('Heuristics.Encrypted.'):
+            reason = 'encrypted'
+        elif name.startswith('Heuristics.Limits.'):
+            reason = 'archive_limit'
+        elif name.startswith(('Heuristics.Broken.', 'Heuristics.BrokenMedia')):
+            reason = 'broken_content'
+        else:
+            if status == 'hit':
+                stats['hit_files'] += 1
+                stats['infected_files'] += 1
+                counters['hits'] += 1
+                if len(self.threats) >= _MAX_THREATS:
+                    self.issues.add('threat_limit')
+                else:
+                    threat = dict(path=path, name=name)
+                    self.threats.append(threat)
+                    if collect and kind in _FLAT_TYPES and re.fullmatch('[0-9a-f]{64}', digest):
+                        ident = _disposition_identity(win, path, handle, before, pinned, digest, check)
+                        if ident and mapped():
+                            threat.update(disposition_identity=ident, sha256=digest)
+            if kind == 'oom':
+                # Preserve an alert, but never mark a failed scan complete.
                 stats['errors'] += 1
-            elif name.startswith('Heuristics.Encrypted.'):
-                self.skip('encrypted', path)
-            elif name.startswith('Heuristics.Limits.'):
-                self.skip('archive_limit', path)
-            elif name.startswith(('Heuristics.Broken.', 'Heuristics.BrokenMedia')):
-                self.skip('broken_content', path)
+                reason = 'engine_oom'
             else:
-                if status == 'hit':
-                    stats['hit_files'] += 1
-                    stats['infected_files'] += 1
-                    counters['hits'] += 1
-                    if len(self.threats) >= _MAX_THREATS:
-                        self.issues.add('threat_limit')
-                    else:
-                        threat = dict(path=path, name=name)
-                        self.threats.append(threat)
-                        if collect and kind in _FLAT_TYPES and re.fullmatch('[0-9a-f]{64}', digest):
-                            ident = _disposition_identity(win, path, handle, before, pinned, digest, check)
-                            if ident and mapped():
-                                threat.update(disposition_identity=ident, sha256=digest)
-                last = path
                 stats['confirmed_files'] += 1
                 stats['scanned_files'] += 1
                 counters['scanned'] += 1
+
+        if reason:
+            self.skip(reason, path)
+        return reason or ('hit' if status == 'hit' else 'completed')
+
+    def _activity(self, row):
+        stats = self.statistics
+        width = stats['thread_limit']
+        for key, minimum, maximum in (('active', 0, width), ('peak', 0, width),
+                                      ('limit', 1, width), ('rss', 0, 1 << 48)):
+            if type(row.get(key)) is not int or not minimum <= row[key] <= maximum:
+                raise OSError('Invalid concurrency report')
+        boost = row.get('boost', False)
+        if type(boost) is not bool:
+            raise OSError('Invalid engine boost mode')
+        for field in ('cache_hits', 'oom_retries', 'job_limit'):
+            value = row.get(field)
+            if type(value) is not int or not 0 <= value <= 1 << 40:
+                raise OSError('Invalid engine resource statistics')
+            if field == 'job_limit' and not (3 << 30) <= value <= ((64 if boost else 6) << 30):
+                raise OSError('Invalid engine cap')
+        if 'budget_bytes' in row:
+            budget = row['budget_bytes']
+            if type(budget) is not int or not 0 <= budget <= row['job_limit']:
+                raise OSError('Invalid engine budget')
+        if row['active'] > row['peak']:
+            raise OSError('Inconsistent active worker count')
+        stats['peak_workers'] = max(stats.get('peak_workers', 0), row['peak'])
+        stats['peak_rss_bytes'] = max(stats.get('peak_rss_bytes', 0), row['rss'])
+        pressure = row.get('pressure')
+        if (not isinstance(pressure, dict) or type(pressure.get('holding')) is not bool
+                or pressure.get('reason') not in ('', 'physical', 'commit', 'job', 'recovering', 'oom', 'reserve_ram')
+                or any(type(pressure.get(k)) is not int or not 0 <= pressure[k] <= 1 << 60
+                       for k in ('physical', 'commit', 'job', 'cost'))):
+            raise OSError('Invalid memory report')
+        for field in ('cache_hits', 'oom_retries', 'job_limit', 'boost', 'budget_bytes'):
+            if field in row:
+                stats[field] = row[field]
+            else:
+                stats.pop(field, None)
+        stats['pressure'] = {k: pressure[k] for k in ('physical', 'commit', 'job', 'cost', 'reason', 'holding')}
+        if pressure['reason'] in ('physical', 'commit', 'job', 'reserve_ram'):
+            stats['last_pressure'] = dict(stats['pressure'], limit=row['limit'])
+        stats.update(active_workers=row['active'], admission_limit=row['limit'])
+        if row['peak'] > 1:
+            self.scan_mode = 'threaded'
+
+    def _native_batch(self, win, batch, exchange, mapped, check, collect):
+        from .clamav_pool import results
+        last = None
+        def telemetry(row):
+            check()
+            self._activity(row)
+            if row.get('pulse') is True:
+                self.progress('scan', current=last, current_kind='file' if last else None)
+
+        sizes = [before[-1] for _, before, _ in batch.files.values()]
+        for path, status, name, overlap, digest, kind in results(exchange, tuple(batch.files), sizes, telemetry):
+            check()
+            if overlap:
+                self.scan_mode = 'threaded'
+            result = self._native_result(win, batch, mapped, check, collect, path, status, name, digest, kind)
+            if result in ('completed', 'hit'):
+                last = path
             del batch.files[path]  # handles remain pinned in batch.stack
             self.progress('scan', current=last, current_kind='file' if last else None)
         batch.clear()
         self.progress('scan', force=True, current=last, current_kind='file' if last else None)
 
+    def _quick_window(self, rows, win, exchange, priorities, check, collect, archives, lifetime):
+        from .clamav_pool import quick_window, validate_quick
+        stats = self.statistics
+        if stats['total_files'] > 4096:
+            raise _Stop('partial', 'inventory_limit')
+        stats.update(quick_timings=[], peak_workers=0, peak_rss_bytes=0)
+        ranks = {ntpath.normcase(p): v for p, v in priorities.items()}
+        pending, expired = {}, set()
+        last = None
+        records = enumerate(rows)
+        try:
+            while True:
+                additions = []
+                while len(pending) < quick_window(stats['thread_limit']):
+                    check()
+                    record = next(records, None)
+                    if record is None:
+                        break
+                    index, (path, volume, stamp, identity) = record
+                    self.current = path[:3]
+                    pin = _Batch()
+                    try:
+                        if win.volume(self.current) != volume:
+                            raise _Stop('partial', 'target_changed')
+                        reason = pin.add(win, path, volume, stamp, identity, check, archives=archives)
+                    except (OSError, ValueError):
+                        reason = 'target_changed'
+                    if reason:
+                        pin.clear()
+                        self.skip(reason, path)
+                        continue
+                    pending[index] = path, volume, pin
+                    sizes = getattr(self, '_quick_sizes', None)
+                    unique = sizes is not None and sizes.get(pin.bytes) == 1
+                    additions.append((index, path, pin.bytes, ranks.get(ntpath.normcase(path), 2), unique))
+                    stats['expected_files'] += 1
+                if not pending:
+                    break
+                if additions:
+                    stats['batches'] += 1
+                row = exchange(dict(op='quick', add=additions))
+                check()
+                validate_quick(row, pending, stats['thread_limit'])
+                self._activity(row)
+                for key in ('native_active', 'cache_waiters'):
+                    if key in row:
+                        stats[key] = row[key]
+                    else:
+                        stats.pop(key, None)
+                if row.get('pulse'):
+                    reason = row['reason']
+                    if not row['waiting'] and row['active'] < stats['thread_limit']:
+                        reason = 'tail'
+                    stats.update(quick_wait=reason, slow_path=pending[row['longest']][0],
+                                 running_ms=row['running_ms'])
+                    for i, elapsed, budget in row['stalled']:
+                        expired.add(i)
+                        stats['quick_timings'].append(dict(path=pending[i][0], elapsed_ms=elapsed,
+                            budget_ms=budget, workers=len(row['stalled']), status='quick_timeout', phases={}))
+                    if expired:
+                        raise _Stop('partial', 'quick_timeout')
+                else:
+                    for field in ('quick_wait', 'slow_path', 'running_ms'):
+                        stats.pop(field, None)
+                    i = row['i']
+                    path, volume, pin = pending[i]
+                    self.current = path[:3]
+                    verify_start = time.monotonic_ns()
+                    result = self._native_result(win, pin, lambda: win.volume(path[:3]) == volume,
+                                                 check, collect, path, row['status'], row['name'],
+                                                 row['digest'], row['kind'])
+                    verify_ms = (time.monotonic_ns() - verify_start) // 1_000_000
+                    phases = dict(row.get('phases') or {}, verify_ms=verify_ms)
+                    stats['quick_timings'].append(dict(path=path, elapsed_ms=row['elapsed'],
+                        budget_ms=row['budget'], workers=row['workers'], status=result, phases=phases))
+                    if result in ('completed', 'hit'):
+                        last = path
+                    pin.clear()
+                    del pending[i]
+                self.progress('scan', current=last, current_kind='file' if last else None)
+            self.progress('scan', force=True, current=last, current_kind='file' if last else None)
+        finally:
+            # Stop the contained reader before releasing any unfinished handles.
+            lifetime.close()
+            for i, (path, _, pin) in pending.items():
+                self.current = path[:3]
+                self.skip('quick_timeout' if i in expired else 'unfinished_batch', path)
+                pin.clear()
+
     def run(self, db, win, exe, scratch, args, metadata, deadline, cancel_event, *, extraction,
-            native_databases=None):
+            prepared=None, quick_priorities=None, thread_limit=0):
         s, batch = self.statistics, _Batch()
         lifetime = ExitStack()
         exchange = volume = None
@@ -1567,33 +1777,33 @@ class _Scan:
             check()
 
         try:
-            if native_databases:
+            if prepared is not None:
                 from .clamav_pool import capacity
-                width = capacity(win.available_memory(), s['total_files'])
-                if width < 2:
-                    self.parallel_fallback_reason = 'insufficient_resources'
+                width = capacity(s['total_files'], thread_limit)
+                lifetime.callback(prepared.close)
+                connect_start = time.monotonic_ns()
+                try:
+                    exchange, count = prepared.connect(width, extraction)
+                except (ImportError, OSError, RuntimeError, ValueError):
+                    if quick_priorities is not None:
+                        s['load_wait_ms'] = (time.monotonic_ns() - connect_start) // 1_000_000
+                    lifetime.close()
+                    check()
+                    self.parallel_fallback_reason = 'native_unavailable'
                 else:
-                    try:
-                        from .clamav_host import worker
-                        channel = lifetime.enter_context(worker(deadline, cancel_event))
-                        ready = channel(dict(op='init', engine=ntpath.dirname(exe), databases=native_databases,
-                                             work=scratch, extract=extraction, width=width))
-                        count = ready.get('signatures')
-                        if type(count) is not int or count <= 0:
-                            raise OSError('Invalid native initialization')
-                    except (ImportError, OSError, RuntimeError, ValueError):
-                        lifetime.close()
-                        check()
-                        self.parallel_fallback_reason = 'native_unavailable'
-                    else:
-                        exchange = channel
-                        self.engine_version, self.database = _ENGINE_VERSION, metadata
-                        s.update(known_viruses=count, scanned_directories=0, scanned_files=0,
-                                 infected_files=0, errors=0, thread_limit=width)
-                        self.progress('scan', force=True)
-            for candidate, selected_volume, stamp, identity in db.execute(
+                    if quick_priorities is not None:
+                        s['load_wait_ms'] = (time.monotonic_ns() - connect_start) // 1_000_000
+                    self.engine_version, self.database = _ENGINE_VERSION, metadata
+                    s.update(known_viruses=count, scanned_directories=0, scanned_files=0,
+                             infected_files=0, errors=0, thread_limit=width)
+                    self.progress('scan', force=True)
+            rows = db.execute(
                     "SELECT c.path, c.volume, c.stamp, c.identity FROM selected AS s "
-                    "CROSS JOIN candidates AS c ON c.seq=s.seq ORDER BY s.seq"):
+                    "CROSS JOIN candidates AS c ON c.seq=s.seq ORDER BY s.seq")
+            if exchange is not None and quick_priorities is not None:
+                return self._quick_window(rows, win, exchange, quick_priorities, check, collect,
+                                          extraction is not None, lifetime)
+            for candidate, selected_volume, stamp, identity in rows:
                 check()
                 drive = candidate[:3]
                 if self.current != drive or volume != selected_volume:
@@ -1634,14 +1844,14 @@ class _Scan:
 
 def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logger=None,
                 scope=None, on_progress=None, authorize_archives=None, interactive=False, collect_disposition=False,
-                parallel=False):
+                parallel=False, quick_priorities=None, thread_limit=0, quick_prepare=None, boost=False):
     """Offline scan of default file streams using verified clamscan batches.
 
     Deadline covers inventory and every child. The sealed inventory is the
     exact denominator for that snapshot, not a count of the live filesystem.
     Skipped subtrees count as one entry; unknown descendants are not counted.
     A synchronous authorize_archives() must return True to allow archive
-    extraction. It is called at most once, before any child starts; the caller
+    extraction. It is called at most once, before dispatching targets; the caller
     should honor the same cancellation/deadline while awaiting user input.
     Without consent (including late discoveries), known archives are skipped as
     archive_declined and ClamAV's native archive parsing is disabled.
@@ -1690,10 +1900,46 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                     return finish("unavailable", "setup_error")
                 scratch = scratch_space.enter_context(
                     win.extraction_scratch(check, scan.issues, interactive=True) if interactive else win.scratch(root))
+                with open(ntpath.join(scratch, 'openssl.cnf'), 'xb'):
+                    pass  # no environment- or installation-wide OpenSSL config
+                prepared = None
+                if parallel is True:
+                    prepared = _EngineStart(cancel_event)
+                    scratch_space.callback(prepared.close)
+                    try:
+                        # A bare path can be a file or directory. Never follow links or
+                        # probe network paths to decide whether to expand the budget.
+                        use_boost = boost is True and scope in ('custom', 'full')
+                        if boost is True and scope is None:
+                            try:
+                                with ExitStack() as probe:
+                                    _dir_chain(win, _path(path), probe, check)
+                                use_boost = True
+                            except (OSError, TypeError, ValueError):
+                                pass  # Single file or uncertain target: keep the normal cap.
+                        prepared.start(deadline, exe, databases, scratch, boost=use_boost)
+                    except (ImportError, OSError, RuntimeError, ValueError):
+                        prepared.close()
+                        check()
+                        prepared = None
+                        scan.parallel_fallback_reason = 'native_unavailable'
+                prepare_start = time.monotonic_ns()
+                if quick_prepare is not None:
+                    targets = quick_prepare()
+                    check()
+                    path, quick_priorities = targets.paths, targets.priorities
+                    if not path:
+                        return finish('partial', 'empty_target')
+                    if not isinstance(path, tuple) or len(path) > 4096:
+                        raise _Stop('partial', 'inventory_limit')
+                    for target in path:
+                        check()
+                        _path(target)
                 with _inventory_store(scratch) as db:
                     stage = "target_unreadable"
                     has_archives = scan.inventory(db, win, path, scope, scratch, check)
                     check()
+                    inventory_ns = time.monotonic_ns() - prepare_start
                     consent = False
                     if has_archives and authorize_archives is not None:
                         try:
@@ -1708,8 +1954,12 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                                 win.extraction_scratch(check, scan.issues, interactive=interactive))
                         except (OSError, ValueError):
                             scan.issues.add("archive_setup_error")  # still scan non-archives
+                    seal_start = time.monotonic_ns()
                     scan.seal_inventory(db, check, None if extraction is not None else
-                                        "archive_setup_error" if consent else "archive_declined")
+                                        "archive_setup_error" if consent else "archive_declined",
+                                        quick=quick_priorities is not None)
+                    if quick_priorities is not None:
+                        scan.statistics['prepare_ms'] = (inventory_ns + time.monotonic_ns() - seal_start) // 1_000_000
                     total = scan.statistics["total_files"]
                     if parallel is True and total <= 1:
                         scan.parallel_fallback_reason = ("no_batches" if not total else
@@ -1718,8 +1968,6 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                     check()
                     if total:
                         stage = "setup_error"
-                        with open(ntpath.join(scratch, "openssl.cnf"), "xb"):
-                            pass  # no environment- or installation-wide OpenSSL config
                         code, version_output, stop = win.run(exe, ["--version", "--database=" + scratch],
                                                              scratch, deadline, cancel_event)
                         if stop:
@@ -1738,7 +1986,8 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                             args.append("--scan-archive=no")
                         stage = "engine_error"
                         scan.run(db, win, exe, scratch, args, metadata, deadline, cancel_event, extraction=extraction,
-                                 native_databases=databases if parallel is True and total > 1 else None)
+                                 prepared=prepared,
+                                 quick_priorities=quick_priorities, thread_limit=thread_limit)
         check()
         if not scan.statistics["expected_files"]:
             if scope is None and "target_unreadable" in scan.issues:

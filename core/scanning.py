@@ -19,13 +19,14 @@ from uuid import uuid4
 BASE_URL = "https://www.virustotal.com/api/v3"
 MAX_UPLOAD_SIZE = 30 * 1024 * 1024
 CLAMAV_MULTICORE_KEY = "nicegui_clamav_multicore"
+CLAMAV_BOOST_KEY = "nicegui_clamav_boost"
 
 
 # Shared by desktop workers, including reconnects. Never wait behind a destructive job.
 maintenance_gate = threading.Lock()
 
 
-def quick_clamav(*, progress, **options):
+def quick_clamav(*, progress, clamav_boost=False, **options):
     """Build an offline selection once, then use the existing batched inventory."""
     from core import quick_scan, quick_trust, suite_2345
 
@@ -33,27 +34,34 @@ def quick_clamav(*, progress, **options):
     if not maintenance_gate.acquire(blocking=False):
         return dict(status='failed', message='清理或快速扫描正在运行，请稍后重试。')
     try:
-        targets = quick_scan.collect(stop, progress)
-        if stop.is_set():
-            return dict(status='cancelled', message='已取消快速扫描。')
-        notes = list(targets.notes)
-        incomplete = targets.incomplete
-        try:
-            products = suite_2345.installed_names()
-        except Exception:
-            products = ()
-            notes.append('无法核对 2345 软件登记，请在小工具中重试。')
-        if not targets.paths:
-            return dict(status='partial', message='没有可扫描的目标，无法判断安全状态。',
-                        quick_notes=notes, suite_names=products)
-        try:
-            notes.extend(quick_trust.inspect_targets(targets.paths, targets.sources, stop, progress))
-        except Exception:
-            incomplete = True
-            notes.append('签名核查未完成，继续进行本地病毒扫描。')
-        if stop.is_set():
-            return dict(status='cancelled', message='已取消快速扫描。')
-        outcome = scan_path(targets.paths, 'clamav', clamav_scope='custom', **options)
+        targets, products, notes, incomplete = None, (), [], False
+
+        def prepare_targets():
+            nonlocal targets, products, incomplete
+            targets = quick_scan.collect(stop, progress)
+            if stop.is_set():
+                return targets
+            incomplete = targets.incomplete
+            notes.extend(targets.notes)
+            try:
+                products = suite_2345.installed_names()
+            except Exception:
+                products = ()
+                notes.append('无法核对 2345 软件登记，请在小工具中重试。')
+            if not targets.paths:
+                return targets
+            try:
+                notes.extend(quick_trust.inspect_targets(targets.paths, targets.sources, stop, progress))
+            except Exception:
+                incomplete = True
+                notes.append('签名核查未完成，继续进行本地病毒扫描。')
+            return targets
+
+        outcome = scan_path(None, 'clamav', clamav_scope='custom',
+                            _quick_prepare=prepare_targets, clamav_boost=clamav_boost, **options)
+        if targets is None:
+            return outcome
+        outcome['path'] = targets.paths
         outcome.update(quick_notes=notes, quick_sources=targets.sources, suite_names=products)
         if incomplete and outcome['status'] == 'completed':
             outcome.update(status='partial', message='快速扫描选取范围不完整，请查看详情。')
@@ -71,6 +79,12 @@ def quick_clamav(*, progress, **options):
 def clamav_multicore_enabled(config):
     """Read explicit opt-in without treating other non-empty values as true."""
     value = config.get(CLAMAV_MULTICORE_KEY)
+    return value is True or (type(value) is str and value == "1")
+
+
+def clamav_boost_enabled(config):
+    """Read the saved preference independently of the current multicore switch."""
+    value = config.get(CLAMAV_BOOST_KEY)
     return value is True or (type(value) is str and value == "1")
 
 
@@ -327,7 +341,8 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
               cancel_event=None, on_event=None, *, whitelist_hashes=(),
               sensitive=False, poll_attempts=None, logger=None,
               clamav_engine_dir=None, clamav_database_dir=None, clamav_scope=None,
-              authorize_archives=None, collect_disposition=False, clamav_parallel=False):
+              authorize_archives=None, collect_disposition=False, clamav_parallel=False,
+              quick_priorities=None, clamav_threads=0, _quick_prepare=None, clamav_boost=False):
     """Scan a file/directory with the explicit engine; never fall back.
 
     ClamAV requires explicit engine and database directories and no network,
@@ -337,6 +352,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     The optional ClamAV authorize_archives callback is the only interactive
     preflight hook; it must return True to permit archive extraction.
     clamav_parallel opts in to bounded CPU parallelism for ClamAV only.
+    clamav_boost requests extra headroom only for parallel non-file scans.
     collect_disposition opts in to evidence on eligible physical ClamAV hits;
     it does not authorize any action on those files.
 
@@ -350,6 +366,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     on_event receives dictionaries with type=start/result/complete and scan_id;
     result events include result, complete events include status. ClamAV also
     emits progress with stage (preflight/inventory/loading/scan), scanned,
+    optional native_active, cache_waiters, prepare_ms and load_wait_ms (absent when unknown),
     total (None until the inventory is sealed), skipped, hits, current and
     current_kind (file/batch/None). current is a confirmed file or batch directory,
     never inferred from volume statistics. The report exposes localized reasons.
@@ -360,9 +377,19 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
         raise ScanError("engine must be vt (virustotal) or clamav")
     engine = 'vt' if engine.lower() in ('vt', 'virustotal') else engine.lower()
     _authorize(engine, allow_network, allow_upload, allow_system_effects)
+    if _quick_prepare is not None and (engine != 'clamav' or clamav_scope != 'custom'
+                                       or path is not None or not callable(_quick_prepare)):
+        raise ScanError('Deferred targets require a local ClamAV selection')
+    if quick_priorities is not None and (engine != 'clamav' or clamav_scope != 'custom'
+                                         or not isinstance(quick_priorities, dict)):
+        raise ScanError('Quick priorities require a ClamAV custom selection')
+    if type(clamav_threads) is not int or not 0 <= clamav_threads <= 64:
+        raise ScanError('clamav_threads must be an integer from 0 to 64')
     if type(clamav_parallel) is not bool:
         raise ScanError("clamav_parallel must be a boolean")
-    if clamav_parallel and engine != 'clamav':
+    if type(clamav_boost) is not bool:
+        raise ScanError("clamav_boost must be a boolean")
+    if (clamav_parallel or clamav_boost) and engine != 'clamav':
         raise ScanError("ClamAV parallelism requires the ClamAV engine")
     if engine == 'clamav':
         if not clamav_engine_dir or not clamav_database_dir:
@@ -385,7 +412,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
         if path is not None:
             raise ScanError("ClamAV full scope requires path=None")
     elif clamav_scope == 'custom':
-        if not isinstance(path, tuple) or not path:
+        if _quick_prepare is None and (not isinstance(path, tuple) or not path):
             raise ScanError("ClamAV custom scope requires a nonempty tuple of absolute paths")
         # Validate each entry in the backend under the shared deadline.
     else:
@@ -410,7 +437,7 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
     try:
         _checkpoint(cancel, deadline)
         is_file = False
-        if clamav_scope == 'custom':
+        if clamav_scope == 'custom' and _quick_prepare is None:
             for target in path:
                 _checkpoint(cancel, deadline)
                 try:
@@ -437,7 +464,10 @@ def scan_path(path, engine, allow_network=False, allow_upload=False,
                                  on_progress=(lambda **data: emit('progress', **data)) if on_event else None,
                                  authorize_archives=authorize_archives,
                                  **({"collect_disposition": True} if collect_disposition is True else {}),
-                                 **({"parallel": True} if clamav_parallel else {}))
+                                 **({"quick_prepare": _quick_prepare} if _quick_prepare is not None else {}),
+                                 **({"quick_priorities": quick_priorities} if quick_priorities is not None else {}),
+                                 **({"boost": True} if clamav_parallel and clamav_boost else {}),
+                                 **({"parallel": True, "thread_limit": clamav_threads} if clamav_parallel else {}))
             status = report['status']
             message = report.get('message') or 'ClamAV 未返回可用说明'
             clamav_details = {key: report[key] for key in (

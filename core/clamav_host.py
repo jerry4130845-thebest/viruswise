@@ -5,43 +5,135 @@ import multiprocessing
 import os
 import queue
 import threading
+import time
 from contextlib import contextmanager, suppress
 
 from core.clamav import _check
 
 _FRAME = 1 << 20
 _MEMORY = 3 << 30
+_MAX_MEMORY = 6 << 30
+_RESERVE = 2 << 30
 _START = b'{"op":"start"}'
 _CLOSE = b'{"op":"close"}'
 
 
-def _child(connection):
+def _child(connection, live_limit):
     with connection:
         # No engine imports or application requests before Job assignment.
         if connection.recv_bytes(len(_START)) != _START:
             return
         from core.clamav_pool import serve
-        serve(connection)
+        serve(connection, live_limit)
 
 
-def _job():
+def _headroom():
+    """Raise the cap only if both physical RAM and commit have headroom."""
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("commit_limit", ctypes.c_uint64), ("commit_free", ctypes.c_uint64),
+                    ("virtual", ctypes.c_uint64 * 3)]
+
+    status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+    try:
+        query = ctypes.WinDLL('kernel32').GlobalMemoryStatusEx
+        query.argtypes = [ctypes.POINTER(MemoryStatus)]
+        query.restype = ctypes.c_int
+        if not query(ctypes.byref(status)):
+            return None
+    except (OSError, AttributeError):
+        return None
+    if status.available > status.total or status.commit_free > status.commit_limit:
+        return None
+    return status.available, status.commit_free
+
+
+def _memory_limit(boost=False, private=0):
+    sample = _headroom()
+    if sample is None:
+        return _MEMORY
+    physical, commit = sample
+    if boost:
+        # Available memory already excludes committed/resident usage. Only
+        # grant additional room based on measurements from the parent.
+        budget = private + min(physical - (4 << 30), commit - (1 << 30))
+        ceiling = 64 << 30
+    else:
+        free = min(physical, commit)
+        budget = free - max(_RESERVE, free // 4)
+        ceiling = _MAX_MEMORY
+    return max(_MEMORY, min(ceiling, (budget >> 20) << 20))
+
+
+def _set_limit(job, requested):
+    import win32job as api
+    level = api.JobObjectExtendedLimitInformation
+    limits = api.QueryInformationJobObject(job, level)
+    flags = (api.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | api.JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+             api.JOB_OBJECT_LIMIT_PROCESS_MEMORY)
+    limits['BasicLimitInformation'].update(LimitFlags=flags, ActiveProcessLimit=1)
+    limits['ProcessMemoryLimit'] = requested
+    api.SetInformationJobObject(job, level, limits)
+    actual = api.QueryInformationJobObject(job, level)
+    basic = actual['BasicLimitInformation']
+    if (basic['LimitFlags'] & flags != flags or basic['ActiveProcessLimit'] != 1
+            or actual['ProcessMemoryLimit'] != requested):
+        raise OSError('ClamAV worker limits could not be verified')
+    return requested
+
+
+def _private_bytes(handle):
+    # Use PROCESS_MEMORY_COUNTERS_EX: older pywin32 wrappers omit PrivateUsage.
+    import ctypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [('cb', ctypes.c_uint32), ('faults', ctypes.c_uint32),
+                    ('sizes', ctypes.c_size_t * 8), ('private', ctypes.c_size_t)]
+
+    info = Counters(cb=ctypes.sizeof(Counters))
+    try:
+        query = ctypes.WinDLL('psapi').GetProcessMemoryInfo
+        query.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_uint32]
+        query.restype = ctypes.c_int
+        if query(handle, ctypes.byref(info), info.cb):
+            return info.private
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _adjust(job, handle, current, width, row):
+    private = _private_bytes(handle)
+    if type(private) is not int or not 0 < private <= current:
+        return current
+    target = _memory_limit(True, private)
+    if target > current:
+        active, limit = row.get('active'), row.get('limit')
+        # A full admission ceiling is not a full pool: large inputs can still
+        # be budget-blocked while the light-slot estimate already equals width.
+        if (type(active) is not int or type(limit) is not int or not 1 <= limit <= width
+                or not 0 <= active < width or active > limit):
+            return current
+    elif target < current:
+        # Leave working space for in-flight allocations; never shrink below usage.
+        target = min(current, max(target, ((private + (257 << 20) - 1) >> 20) << 20))
+    if abs(target - current) < 64 << 20:
+        return current
+    try:
+        return _set_limit(job, target)
+    except Exception as exc:
+        raise OSError('ClamAV dynamic worker limit was not verified') from exc
+
+
+def _job(boost=False):
     import win32job as api
     import uuid
     job = api.CreateJobObject(None, 'VirusWiseScan-' + uuid.uuid4().hex)
     try:
-        level = api.JobObjectExtendedLimitInformation
-        limits = api.QueryInformationJobObject(job, level)
-        flags = (api.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | api.JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
-                 api.JOB_OBJECT_LIMIT_PROCESS_MEMORY)
-        limits['BasicLimitInformation'].update(LimitFlags=flags, ActiveProcessLimit=1)
-        limits['ProcessMemoryLimit'] = _MEMORY
-        api.SetInformationJobObject(job, level, limits)
-        actual = api.QueryInformationJobObject(job, level)
-        basic = actual['BasicLimitInformation']
-        if (basic['LimitFlags'] & flags != flags or basic['ActiveProcessLimit'] != 1
-                or actual['ProcessMemoryLimit'] != _MEMORY):
-            raise OSError('ClamAV worker limits could not be verified')
-        return job
+        return job, _set_limit(job, _memory_limit(boost))
     except BaseException:
         job.Close()
         raise
@@ -88,7 +180,7 @@ def _io(connection, commands, replies):
 
 
 @contextmanager
-def worker(deadline, cancel_event):
+def worker(deadline, cancel_event, *, boost=False):
     """Yield a serial exchange callable; None receives one additional JSON frame."""
     _check(deadline, cancel_event)
     if os.name != 'nt':
@@ -96,9 +188,12 @@ def worker(deadline, cancel_event):
     parent = child = process = job = io = None
     commands, replies = queue.Queue(2), queue.Queue(1)
     failed = False
+    width = 0
+    next_sample = 0.0
+    boost = boost is True
 
     def exchange(request):
-        nonlocal failed
+        nonlocal failed, width, next_sample, job_limit
         if failed:
             raise OSError('ClamAV worker is no longer available')
         failed = True
@@ -108,6 +203,11 @@ def worker(deadline, cancel_event):
             if request is not None:
                 if type(request) is not dict:
                     raise ValueError('Expected a request object')
+                if request.get('op') == 'prepare':
+                    request = dict(request, job_limit=job_limit, boost=boost)
+                elif request.get('op') == 'begin':
+                    value = request.get('width')
+                    width = value if type(value) is int and 1 <= value <= 64 else 0
                 frame = json.dumps(request, ensure_ascii=False, allow_nan=False,
                                    separators=(',', ':')).encode('utf-8')
                 if len(frame) > _FRAME:
@@ -126,6 +226,10 @@ def worker(deadline, cancel_event):
             _check(deadline, cancel_event)
             if isinstance(result, Exception):
                 raise OSError('ClamAV worker communication failed') from result
+            if live_limit is not None and width and 'active' in result and time.monotonic() >= next_sample:
+                next_sample = time.monotonic() + .5
+                job_limit = _adjust(job, process.sentinel, job_limit, width, result)
+                live_limit.value = job_limit >> 20
             failed = False
             return result
 
@@ -133,13 +237,18 @@ def worker(deadline, cancel_event):
         try:
             import win32job
             context = multiprocessing.get_context('spawn')
-            job = _job()
+            job, job_limit = _job(boost)
+            live_limit = context.RawValue('I', job_limit >> 20) if boost else None
             parent, child = context.Pipe(duplex=True)
-            process = context.Process(target=_child, args=(child,), daemon=True, name='ClamAV worker')
+            process = context.Process(target=_child, args=(child, live_limit), daemon=True, name='ClamAV worker')
             process.start()
             child.close()
             # On Windows the sentinel is the original process HANDLE, not a PID.
             win32job.AssignProcessToJobObject(job, process.sentinel)
+            if boost:
+                with suppress(Exception):
+                    import win32process
+                    win32process.SetPriorityClass(process.sentinel, win32process.ABOVE_NORMAL_PRIORITY_CLASS)
         except Exception as exc:
             raise OSError('Unable to contain ClamAV worker') from exc
         _check(deadline, cancel_event)

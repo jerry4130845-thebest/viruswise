@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from functools import partial
+from heapq import nlargest
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,7 +15,8 @@ from nicegui import app, ui
 from webview import FileDialog
 
 from core.clamav_deploy import deploy_clamav, discover_clamav, probe_local_clamav, validate_clamav
-from core.scanning import clamav_multicore_enabled, quick_clamav, scan_path
+from core.scanning import clamav_boost_enabled, clamav_multicore_enabled, quick_clamav, scan_path
+from core.clamav_pool import read_limit
 from utils.config import clamav_paths, load_config, save_clamav_paths
 from utils.logging import main_log
 from utils.quarantine import quarantine
@@ -36,6 +38,8 @@ _SERIAL_REASONS = {
 _STATUSES = {'completed': '扫描完成', 'partial': '扫描不完整', 'failed': '扫描失败',
              'cancelled': '已取消', 'timeout': '扫描超时', 'unavailable': 'ClamAV 不可用'}
 _REASONS = {
+    'engine_oom': '扫描引擎内存不足，部分目标未完成，请释放内存后重试',
+    'threat_limit': '命中明细已达 256 项显示上限',
     'not_fixed_volume': '不是本机固定盘', 'unsupported_volume_mount': '没有独立盘符',
     'volume_enumeration_error': '无法枚举卷', 'engine_unreadable': '引擎无法读取',
     'unfinished_batch': '批次未完成', 'not_accessible': '无法读取',
@@ -44,7 +48,8 @@ _REASONS = {
     'archive_limit': '归档超限', 'broken_content': '文件损坏',
     'archive_declined': '未授权扫描压缩包', 'archive_setup_error': '无法创建解包临时目录',
     'archive_authorization_error': '压缩包确认失败', 'archive_cleanup_error': '未能清理解包临时目录',
-    'file_size_limit': '超过 1 GiB', 'too_small_to_scan': '文件太小', 'directory_limit': '目录层级超限',
+    'file_size_limit': '超过 1 GiB，建议另行检查', 'quick_timeout': '快扫硬超时，未完成扫描',
+    'too_small_to_scan': '文件太小', 'directory_limit': '目录层级超限',
     'target_changed': '扫描期间文件变化', 'incomplete_coverage': '该批扫描未完成',
 }
 
@@ -159,6 +164,7 @@ def _run_scan(task):
     try:
         config = load_config(strict=True)
         parallel = clamav_multicore_enabled(config)
+        boost = parallel and task.mode in ('quick', 'folder', 'custom', 'full') and clamav_boost_enabled(config)
         # Native mode authenticates and loads the CVDs in its only worker. Avoid
         # starting a second, temporary scanner just to load the same database.
         saved = clamav_paths(config)
@@ -186,6 +192,8 @@ def _run_scan(task):
             if event.get('type') == 'progress' and not task.cancel.is_set():
                 with task.lock:
                     task.prediction.observe(event['stage'], event['scanned'], event['total'], time.monotonic())
+                    if parallel and event['stage'] == 'inventory':
+                        event = dict(event, label='正在统计目标文件 · ClamAV 同步准备')
                     task.progress = event
 
         def authorize_archives():
@@ -203,11 +211,13 @@ def _run_scan(task):
         options = dict(clamav_engine_dir=info['engine_dir'], clamav_database_dir=info['database_dir'],
                        timeout=timeout, cancel_event=task.cancel, on_event=receive,
                        authorize_archives=authorize_archives, collect_disposition=True,
-                       clamav_parallel=parallel)
+                       clamav_boost=boost,
+                       clamav_parallel=parallel, clamav_threads=read_limit(config) if parallel else 0)
         if task.mode == 'quick':
             def report_stage(text):
                 with task.lock:
-                    task.progress = dict(stage='quick', label=text, scanned=0, hits=0, skipped=0)
+                    label = f'{text} · ClamAV 同步准备' if parallel else text
+                    task.progress = dict(stage='quick', label=label, scanned=0, hits=0, skipped=0)
 
             outcome = quick_clamav(progress=report_stage, **options)
         else:
@@ -233,6 +243,10 @@ def _counts(scanned, hits, skipped, total=None):
     return f'已扫描 {count} 项 · 命中 {hits:,} 项 · 跳过 {skipped:,} 项'
 
 
+_PRESSURE_LABEL = {'physical': '物理内存', 'commit': '提交余量', 'job': '扫描进程额度',
+                   'reserve_ram': '物理内存预留不足', 'oom': '引擎内存不足'}
+
+
 def _scan_mode_text(report):
     mode = report.get('scan_mode')
     if mode not in _SCAN_MODES:
@@ -241,28 +255,97 @@ def _scan_mode_text(report):
     if reason == 'no_batches':
         return '实际模式：未启动扫描批次（没有可扫描批次）'
     text = '实际模式：' + _SCAN_MODES[mode]
+    boost = report.get('boost', (report.get('statistics') or {}).get('boost'))
+    shared = mode == 'threaded' or (type(boost) is bool and not reason)
+    if shared:
+        if mode != 'threaded':
+            text = '实际模式：共享引擎 · 暂未观测到并行'
+        if type(boost) is bool:
+            text += '（激进）' if boost else '（普通）'
+    if shared and 'active_workers' in report:
+        text += f" · 活跃工作线程 {report['active_workers']} · 上限 {report['thread_limit']}"
+        pressure = report.get('pressure') or {}
+        cause = pressure.get('reason')
+        if cause in ('physical', 'commit', 'job', 'reserve_ram'):
+            state = '暂停增派' if pressure.get('holding') else '限制并发'
+            if not pressure.get('holding') and report.get('admission_limit') is not None:
+                state = f"限流至 {report['admission_limit']} 线程"
+            if cause == 'reserve_ram':
+                text += f" · 可用物理内存 {pressure['physical'] >> 20:,} MiB（目标预留 4 GiB），{state}"
+            else:
+                text += f" · {_PRESSURE_LABEL[cause]} {pressure[cause] >> 20:,} MiB，{state}"
+        elif cause == 'oom':
+            text += ' · 引擎分配内存失败，暂时单线程运行'
+        elif cause == 'recovering':
+            text += f" · 恢复并发中，当前上限 {report['admission_limit']}"
+    wait = {'large': '大文件并发受限', 'reserve': '为久候文件预留资源',
+            'memory': '等待可用内存', 'tail': '剩余目标不足，等待在扫文件完成'}.get(report.get('quick_wait'))
+    if wait:
+        text += ' · ' + wait
     if reason:
         fallback = '后续批次改为串行' if mode == 'threaded' else '回退原因'
         text += f" · {fallback}：{_SERIAL_REASONS.get(reason, '无法并行')}"
     return text
 
 
+_QUICK_PHASES = (('queue_ms', '排队'), ('hash_ms', '摘要'), ('cache_ms', '缓存等待'),
+                 ('memory_ms', '内存等待'), ('native_ms', '首次原生调用'), ('retry_ms', '重试'),
+                 ('verify_ms', '父端复核'))
+
+
+def _metric(data, key, unit=''):
+    value = data.get(key)
+    return f'{value:,}{unit}' if type(value) is int and value >= 0 else '未知'
+
+
+def _quick_metrics(data):
+    return (f"原生调用中 {_metric(data, 'native_active')} · 缓存等待 {_metric(data, 'cache_waiters')} 项"
+            f" · 清点 {_metric(data, 'prepare_ms', ' ms')} · 载库连接等待 {_metric(data, 'load_wait_ms', ' ms')}")
+
+
+def _resource_text(stats):
+    parts = []
+    if stats.get('cache_hits') is not None:
+        parts.append(f"缓存命中 {stats['cache_hits']:,} 项")
+    if stats.get('oom_retries') is not None:
+        parts.append(f"内存不足重试 {stats['oom_retries']:,} 次")
+    if stats.get('job_limit'):
+        parts.append(f"扫描进程内存上限 {stats['job_limit'] / (1024 ** 2):,.1f} MiB")
+    if stats.get('budget_bytes') is not None:
+        parts.append(f"可派发余额 {stats['budget_bytes'] / (1024 ** 2):,.1f} MiB")
+    cost = (stats.get('pressure') or {}).get('cost')
+    if cost is not None:
+        parts.append(f'轻件单槽估算 {cost / (1024 ** 2):,.1f} MiB')
+    return ' · '.join(parts)
+
+
 def _summary_text(outcome):
     report = outcome.get('clamav') or {}
     stats = report.get('statistics') or {}
-    if not stats:
-        return outcome['message']
     status = outcome['status']
-    lines = [f"{_STATUSES.get(status, '未完成扫描')} · " + _counts(
-        stats['confirmed_files'], stats['hit_files'], stats['skipped_files'], stats.get('total_files'))]
+    if stats:
+        lines = [f"{_STATUSES.get(status, '未完成扫描')} · " + _counts(
+            stats['confirmed_files'], stats['hit_files'], stats['skipped_files'], stats.get('total_files'))]
+        if resources := _resource_text(stats):
+            lines.append(resources)
+    else:
+        lines = [outcome['message']]
     reasons = []
     for reason in report.get('reasons') or ():
         code, label, count = reason['code'], reason['label'], reason['count']
         if code == 'archive_declined':
             label = '未授权扫描归档'
+        elif code in ('engine_oom', 'threat_limit'):
+            label = _REASONS[code]
         reasons.append(f'{label}（{count:,}）' if count is not None else label)
+    for code in ('engine_oom', 'threat_limit'):
+        if (code in (report.get('issues') or ()) or code in (report.get('skip_counts') or {})) and not any(
+                reason['code'] == code for reason in report.get('reasons') or ()):
+            reasons.append(_REASONS[code])
     if reasons:
         lines.append('原因：' + '、'.join(reasons))
+    if not stats:
+        return '\n'.join(lines)
     actual_mode = _scan_mode_text(report)
     if actual_mode and (stats.get('batches') or report.get('parallel_fallback_reason') == 'no_batches'):
         lines.append(actual_mode)
@@ -276,6 +359,32 @@ def _format_details(outcome):
     report = outcome.get('clamav') or {}
     stats = report.get('statistics') or {}
     lines = [_summary_text(outcome)]
+    if stats.get('peak_workers') is not None:
+        lines.append(f"实测活跃工作线程峰值：{stats['peak_workers']}")
+    if stats.get('peak_rss_bytes') is not None:
+        lines.append(f"扫描工作进程峰值内存：{stats['peak_rss_bytes'] / (1024 ** 2):,.1f} MiB")
+    sample = stats.get('last_pressure')
+    if sample:
+        lines.append(f"最近一次内存调节：{_PRESSURE_LABEL.get(sample['reason'], '资源受限')} · 当时并发上限 {sample['limit']}")
+        lines.append(f"可用物理内存（含待机页）{sample['physical'] >> 20:,} MiB · 提交余量 {sample['commit'] >> 20:,} MiB"
+                     f" · 扫描进程剩余额度 {sample['job'] >> 20:,} MiB")
+        if sample.get('cost') is not None:
+            lines.append(f"轻件单槽估算 {sample['cost'] >> 20} MiB")
+    timings = stats.get('quick_timings') or []
+    if 'quick_timings' in stats or 'quick_sources' in outcome or 'prepare_ms' in stats:
+        lines.append('快扫末次记录 · ' + _quick_metrics(stats))
+    if timings:
+        over = sum(item['elapsed_ms'] > item['budget_ms'] for item in timings)
+        lines.append(f'\n快扫耗时统计 · 超出软预算：{over:,} / {len(timings):,} 项')
+        lines.append('软预算仅用于提示，不会强制中止扫描；完整返回的结果仍有效。')
+        lines.append('耗时最长的文件（最多 10 项）。按首次开工到返回计时，不含初次排队和父端复核。各项不能直接相加。')
+        for item in nlargest(10, timings, key=lambda row: row['elapsed_ms']):
+            code = item['status']
+            status = '发现威胁' if code == 'hit' else _STATUSES.get(code, _REASONS.get(code, code))
+            lines.append(f"{item['elapsed_ms']:,.1f} ms（预算 {item['budget_ms']:,.1f} ms）"
+                         f" · 工作线程 {_metric(item, 'workers')} · {status} · {item['path']}")
+            phases = item.get('phases') or {}
+            lines.append('  ' + ' · '.join(f"{name} {_metric(phases, key, ' ms')}" for key, name in _QUICK_PHASES))
     if stats.get('unconfirmed_files'):
         lines.append(f"目标中尚未确认：{stats['unconfirmed_files']:,} 项")
     if report.get('engine_version'):
@@ -774,12 +883,19 @@ class ScanPage:
     def _apply_progress(self, progress):
         stage, total = progress['stage'], progress.get('total')
         self._phase.set_text(progress.get('label') or _STAGES.get(stage, '正在扫描'))
-        self._progress_counts.set_text(_counts(progress['scanned'], progress['hits'], progress['skipped'], total))
+        counts = _counts(progress['scanned'], progress['hits'], progress['skipped'], total)
+        resources = _resource_text(progress)
+        if any(key in progress for key in ('native_active', 'cache_waiters', 'prepare_ms', 'load_wait_ms', 'quick_wait')):
+            resources = ' · '.join(filter(None, (resources, _quick_metrics(progress))))
+        self._progress_counts.set_text(f'{counts} · {resources}' if resources else counts)
         if stage in ('scanning', 'scan') or progress.get('parallel_fallback_reason'):
             self._actual_mode.set_text(_scan_mode_text(progress))
         current = progress.get('current')
         label = {'file': '最近确认扫描', 'batch': '当前批次目录'}.get(progress.get('current_kind'))
-        self._current.set_text(f'{label}：{current}' if label and current else '')
+        if progress.get('slow_path'):
+            self._current.set_text(f"当前耗时最长 · {progress['running_ms'] / 1000:.1f} 秒：{progress['slow_path']}")
+        else:
+            self._current.set_text(f'{label}：{current}' if label and current else '')
         if total is None:
             self._bar.props('indeterminate')
         else:
@@ -799,8 +915,8 @@ class ScanPage:
             message += '\n在已扫描范围内未发现威胁。'
         elif status == 'unavailable':
             message += '\n请部署 ClamAV 或设置有效的引擎和病毒库位置后重试。'
-        elif status != 'completed':
-            message += '\n仍有项目未完成扫描。'
+        if status != 'completed':
+            message += '\n未完成扫描的项目不能判定为安全。'
         signature_note = outcome.get('signature_note')
         if signature_note:
             message += f'\n{signature_note}'
@@ -829,7 +945,8 @@ class ScanPage:
             self._result_rows[item_id] = dict(
                 id=item_id, path=item['path'], detail=item.get('type') or item.get('error') or '',
                 signature=signatures.get(item['item_id'], '—'), hit=hit,
-                verdict={'malicious': '发现威胁', 'not_flagged': '未发现威胁'}.get(item['verdict'], '未判定'))
+                verdict=('发现威胁' if hit else '未完成，未判定' if item.get('status') != 'completed'
+                         else '未发现威胁' if item['verdict'] == 'not_flagged' else '未判定'))
         self._render_results()
         self._render_targets()
         stats = (outcome.get('clamav') or {}).get('statistics') or {}

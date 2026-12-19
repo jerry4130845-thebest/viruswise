@@ -8,7 +8,9 @@ import ntpath
 import os
 import re
 import stat
-from threading import Lock
+import sys
+import time
+from threading import Lock, local
 
 from core import clamav
 
@@ -19,6 +21,26 @@ class _Options(c.Structure):
 
 _P, _S, _U, _I = c.c_void_p, c.c_char_p, c.c_uint, c.c_int
 _FOUND = c.CFUNCTYPE(None, _I, _S, _P)
+_MESSAGE = c.CFUNCTYPE(None, _I, _S, _S, _P)
+_CL_EMEM = 20  # cl_error_t, pinned ClamAV 1.5.5 ABI
+_current = local()
+
+
+@_MESSAGE
+def _message(severity, full, message, context):
+    # Avoid dereferencing opaque pointers for unrelated library diagnostics.
+    alerts = getattr(_current, 'alerts', None)
+    raw = (message or full or b'').lower()
+    if alerts is not None and any(s in raw for s in (b"can't allocate memory", b'cannot allocate memory',
+                                                   b'out of memory', b'memory allocation failed')):
+        alerts.oom = True
+    if full and sys.stderr is not None:
+        try:
+            sys.stderr.write(full.decode('utf-8', 'replace'))
+        except (OSError, ValueError):
+            pass
+
+
 _DB_FLAGS = 0x2 | 0x8 | 0x2000 | 0x1000  # CL_DB_STDOPT | CL_DB_OFFICIAL_ONLY
 _INIT = Lock()
 _INITIALIZED = set()
@@ -38,6 +60,7 @@ def _library(directory):
         raise RuntimeError('unsupported libclamav ABI')
     _bind(lib, 'cl_strerror', _S, _I)
     _bind(lib, 'cl_init', _I, _U)
+    _bind(lib, 'cl_set_clcb_msg', None, _MESSAGE)
     _bind(lib, 'cl_engine_new', _P)
     _bind(lib, 'cl_engine_set_num', _I, _P, _I, c.c_longlong)
     _bind(lib, 'cl_engine_set_str', _I, _P, _I, _S)
@@ -55,6 +78,7 @@ def _library(directory):
 class _Alerts:
     # Keep memory bounded even for adversarial inputs with many matching signatures.
     hit = partial = ''
+    oom = False
 
     def add(self, raw):
         if not raw or not re.fullmatch(rb'[A-Za-z0-9_.+@-]{1,256}', raw):
@@ -88,8 +112,10 @@ class Engine:
             raise ValueError('expected pinned main, daily and bytecode CVD files')
         self._archives = archives
         self._guard = Lock()
+        self.native_active = 0
         self._engine = None
         self.signatures = 0
+        self._started = False
 
     def _check(self, code):
         if code:
@@ -105,6 +131,7 @@ class Engine:
             self._free = _bind(c.CDLL('ucrtbase.dll', winmode=0x800), 'free', None, _P)
             with _INIT:
                 if lib._handle not in _INITIALIZED:
+                    lib.cl_set_clcb_msg(_message)
                     self._check(lib.cl_init(0))
                     _INITIALIZED.add(lib._handle)
             engine = lib.cl_engine_new()
@@ -152,10 +179,26 @@ class Engine:
             if engine:
                 self._check(self._lib.cl_engine_free(engine))
 
+    def enable_archives(self, directory):
+        # Called only after explicit consent, before publishing the engine to any thread.
+        with self._guard:
+            if not self._engine or self._started or self._archives:
+                raise RuntimeError('Archive mode must be set before dispatch')
+            temp = clamav._path(directory)
+            self._check(self._lib.cl_engine_set_str(self._engine, 13, temp.encode('utf-8')))
+            self._check(self._lib.cl_engine_set_num(self._engine, 0, clamav._ARCHIVE_SCAN_MIB * clamav._MIB))
+            self._check(self._lib.cl_engine_set_num(self._engine, 23, 1))
+            self._temp, self._archives = temp, True
+
     def scan(self, path):
         return self._scan(path, False)[:2]
 
+    @property
+    def last_native_ms(self):
+        return _current.native_ms
+
     def scan_evidence(self, path):
+        _current.native_ms = 0
         return self._scan(path, True)
 
     def _scan(self, path, evidence):
@@ -169,11 +212,14 @@ class Engine:
                 engine = self._engine
                 if not engine:
                     raise RuntimeError('engine is not open')
+                self._started = True
                 self._check(self._lib.cl_engine_addref(engine))
             try:
                 return self._run(engine, path, evidence)
             finally:
                 self._check(self._lib.cl_engine_free(engine))
+        except MemoryError:
+            return 'error', 'oom', '', ''
         except (ValueError, OSError, RuntimeError) as exc:
             return 'error', str(exc)[:256], '', ''
 
@@ -185,14 +231,27 @@ class Engine:
         digest, kind = _P(), _P()
         alerts = _Alerts()
         context = c.py_object(alerts)
+        _current.alerts = alerts
         try:
-            code = self._lib.cl_scanfile_ex(
-                path.encode('utf-8'), c.byref(verdict), c.byref(last), c.byref(scanned),
-                engine, c.byref(options), c.byref(context), None,
-                c.byref(digest) if evidence else None, b'sha2-256' if evidence else None,
-                None, c.byref(kind) if evidence else None)
+            with self._guard:
+                self.native_active += 1
+            start = time.monotonic_ns()
+            try:
+                code = self._lib.cl_scanfile_ex(
+                    path.encode('utf-8'), c.byref(verdict), c.byref(last), c.byref(scanned),
+                    engine, c.byref(options), c.byref(context), None,
+                    c.byref(digest) if evidence else None, b'sha2-256' if evidence else None,
+                    None, c.byref(kind) if evidence else None)
+            finally:
+                _current.native_ms = (time.monotonic_ns() - start) // 1_000_000
+                with self._guard:
+                    self.native_active -= 1
             if last.value:
                 alerts.add(last.value)
+            if code == _CL_EMEM or alerts.oom:
+                if alerts.hit:
+                    return 'hit', alerts.hit, '', 'oom'
+                return 'error', 'oom', '', ''
             if alerts.hit:
                 if not code and verdict.value in (2, 3) and not alerts.partial and digest and kind:
                     sha, label = c.string_at(digest), c.string_at(kind)
@@ -206,8 +265,13 @@ class Engine:
                 return 'error', 'unexpected verdict or missing alert', '', ''
             if not scanned.value and verdict.value == 0:
                 return 'error', 'no bytes scanned', '', ''
+            if digest and kind and scanned.value:
+                sha, label = c.string_at(digest), c.string_at(kind)
+                if re.fullmatch(rb'[0-9a-fA-F]{64}', sha) and re.fullmatch(rb'CL_TYPE_[A-Z0-9_]{1,96}', label):
+                    return 'clean', '', sha.decode().lower(), label.decode()
             return 'clean', '', '', ''
         finally:
+            del _current.alerts
             if digest:
                 self._free(digest)
             if kind:

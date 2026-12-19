@@ -203,7 +203,7 @@ class Changes:
         return changes
 
 
-def _messages(changes, since):
+def _messages(changes, since, records=None):
     evidence = {}
     if any(kind == _INSTALL and _GUID.fullmatch(key) for kind, key, *_ in changes):
         try:
@@ -213,11 +213,19 @@ def _messages(changes, since):
     for kind, key, label, _ in changes:
         if kind != _INSTALL:
             yield f'新增自启动项（{kind}）：{label}'
-        elif key not in evidence or (evidence[key] and evidence[key][0] != label):
-            yield f'新增软件安装登记：{label}'
+            continue
+        if key not in evidence or (evidence[key] and evidence[key][0] != label):
+            line = f'新增软件安装登记：{label}'
         elif evidence[key]:
             source = evidence[key][1]
-            yield f'{label} 已安装' + (f'，MSI 发起进程：{source}' if source else '')
+            line = f'{label} 已安装' + (f'，MSI 发起进程：{source}' if source else '')
+        else:
+            continue
+        if records is not None:
+            records[line] = {_product(label)}
+            if _GUID.fullmatch(key):
+                records[line].add(key)
+        yield line
 
 
 def _collect(state, now, stop, *, sid=None, token=None):
@@ -289,24 +297,26 @@ class _IdentityLost(RuntimeError):
     pass
 
 
-def _notify(identity, text):
+_SENT = '已提交 Windows 会话通知'
+
+
+def _notify(identity, text, *, title='VirusWise · 软件变更', warning=False):
     if not identity:
         return '未通知：无唯一可核验的活动会话'
     send = ctypes.WinDLL('wtsapi32', use_last_error=True).WTSSendMessageW
     send.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD,
                      w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL]
     send.restype = w.BOOL
-    title = 'VirusWise · 软件变更'
     response = w.DWORD()
     if _active() != identity:
         return '未通知：会话已变化'
     if send(None, identity[1], title, len(title.encode('utf-16-le')), text, len(text.encode('utf-16-le')),
-            0x40, 8, ctypes.byref(response), False):
-        return '已提交 Windows 会话通知'
+            0x30 if warning else 0x40, 8, ctypes.byref(response), False):
+        return _SENT
     return f'通知失败（Windows {ctypes.get_last_error()}）'
 
 
-def _publish(lines, log, identity):
+def _publish(lines, log, identity, skip=None, *, body=None, **options):
     lines = list(dict.fromkeys(lines))
     if not lines:
         return
@@ -314,14 +324,15 @@ def _publish(lines, log, identity):
     if len(lines) > 3:
         message += f'\n共 {len(lines)} 项，详情见安全日志。'
     try:
-        result = _notify(identity, message)
+        result = skip or _notify(identity, body or message, **options)
     except Exception:
         result = '通知失败'
     for line in lines:
         log(f'VirusWise: [安全事件] id=software-{uuid4().hex} {line.replace("·", "・")} · 仅提醒，不拦截 · {result}')
+    return result == _SENT
 
 
-def _watch(stop, log):
+def _watch(stop, log, awareness=None):
     import pythoncom
     pythoncom.CoInitialize()
     try:
@@ -340,10 +351,20 @@ def _watch(stop, log):
                 return  # Terminate the worker; do not run another operation as this user.
             except Exception:
                 identity, user = None, Changes()
+            if awareness:
+                awareness.snapshot(identity, (
+                    _product(label) for state in (machine, user)
+                    for source, rows in state.snapshots.items() if source[0] == _INSTALL
+                    for label in rows.values() if label))
             if changes and not stop.is_set():
-                lines = list(_messages(changes, max(since, now - 60)))
+                records = {}
+                lines = list(_messages(changes, max(since, now - 60), records))
                 if not stop.is_set():
-                    _publish(lines, log, identity)
+                    if awareness and records:
+                        awareness.registrations(identity, lines, records,
+                                                lambda batch, skip: _publish(batch, log, identity, skip))
+                    else:
+                        _publish(lines, log, identity)
             stop.wait(8)
     finally:
         pythoncom.CoUninitialize()
@@ -352,13 +373,37 @@ def _watch(stop, log):
 class _Monitor:
     def __init__(self, log):
         self.stop = threading.Event()
-        self.thread = threading.Thread(target=_watch, args=(self.stop, log),
+        self.worker = self.submit = awareness = None
+        try:
+            from .install_awareness import Awareness
+
+            def publish(owner, details, update, warning):
+                return _publish(['；'.join(details)], log, owner if owner[1] else None,
+                                '常规更新，仅记录' if update else None,
+                                body='\n'.join(details) + '\n\n仅提醒，不拦截。',
+                                title='VirusWise · 安装感知', warning=warning)
+
+            awareness = Awareness(self.stop, publish)
+            worker = threading.Thread(target=awareness.run, name="service-install-awareness", daemon=True)
+            worker.start()
+            self.worker, self.submit = worker, awareness.submit
+        except Exception:
+            awareness = None
+            # Optional fast path: the existing watcher must still start.
+            self.worker = self.submit = None
+        self.thread = threading.Thread(target=_watch, args=(self.stop, log, awareness),
                                        name='service-software-changes', daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except Exception:
+            self.stop.set()
+            raise
 
     def close(self):
         self.stop.set()
         self.thread.join(timeout=2)
+        if self.worker:
+            self.worker.join(timeout=2)
 
 
 def start_service_changes(log):

@@ -28,6 +28,7 @@ class Targets:
     sources: dict[str, str]
     notes: list[str]
     incomplete: bool
+    priorities: dict[str, int]
 
 
 class _End(Exception):
@@ -172,6 +173,8 @@ class _Scan:
             return
         if rank == 0 and (path.suffix.lower() != '.dll' or stamp < self.since):
             rank = 1
+        if label.startswith('自启动'):
+            rank = 0  # a large autorun must outrank a small, ordinary download
         if key not in self.items:
             if len(self.items) >= _LIMIT:
                 raise _End('目标文件数量达到上限')
@@ -418,4 +421,5 @@ def collect(stop, progress):
     ordered = sorted(scan.items.values())
     sources = {path: '；'.join(labels) for _, _, path, labels in ordered}
     notes = [f'{reason}：{count}' for reason, count in scan.skips.items()]
-    return Targets(tuple(sources), sources, notes, bool(notes))
+    return Targets(tuple(sources), sources, notes, bool(notes),
+                   {path: rank for rank, _, path, _ in ordered})
