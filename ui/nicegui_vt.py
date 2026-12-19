@@ -454,6 +454,13 @@ class VirusTotalPage:
         if task is not None:
             status, rows = worker.result()
             self._finish_scan(task.id, status, rows, signature_note=task.signature_note)
+            if not task.cancel.is_set():
+                from core.notifier import scan_result
+                verdicts = {row.verdict for row in rows}
+                if 'malicious' in verdicts:
+                    scan_result('VirusTotal', status, 'malicious')
+                elif verdicts == {'not_flagged'}:
+                    scan_result('VirusTotal', status, 'not_flagged')
             if status == 'completed' and not task.cancel.is_set() and task.auto_identity is not None:
                 matches = {i: row.candidate for i, row in self._results.items()
                            if self._eligible(i) and row.candidate[0] == task.target}

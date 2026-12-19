@@ -166,3 +166,6 @@ class DesktopBehavior:
                 self._unknown.popitem(last=False)
             marker = ' · 首次发现未收录指纹' if first else ''
             main_log(f'行为积分提醒 · {entry.name}（PID {event.pid}）{score} 分：{reason}{marker}')
+            from core.notifier import Level, notifier
+            notifier.send('行为积分提醒', f'{entry.name}（PID {event.pid}）{score} 分：{reason}',
+                          level=Level.WARNING, page='home')

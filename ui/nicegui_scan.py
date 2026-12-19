@@ -871,6 +871,9 @@ class ScanPage:
             if prompt or self._engine_status == 'ready':
                 self._offer_setup = False
             self._finish(outcome, prediction=task.prediction, mode=task.mode)
+            if not task.cancel.is_set():
+                from core.notifier import scan_result
+                scan_result('ClamAV', outcome.get('status'), outcome.get('verdict'))
             if prompt:
                 self._engine_status = missing
                 self._resume_scan = (task.mode, task.target)

@@ -1,5 +1,6 @@
 """VirusWise desktop home, scan workspace, and settings."""
 import asyncio
+import sys
 from collections import deque
 from queue import Empty, SimpleQueue
 
@@ -59,6 +60,8 @@ class Desktop:
         main_log('VirusWise 桌面已启动。')
         self._pump = app.timer(0.15, self._read_logs)
         self._last_service_message = None
+        self._service_was_ready = False
+        self._unhealthy_samples = 0
         self._service_timer = app.timer(5, self._poll_service_log)
         app.on_shutdown(self.shutdown)
         self._service_alerts = None
@@ -73,10 +76,10 @@ class Desktop:
         if self._stopping:
             return
         message = '无法确认 Windows 防御服务状态'
+        state = result.get('service_state')
         if result.get('code') == 'not_installed':
             message = '未安装 Windows 防御服务'
         elif result.get('ok') is True and result.get('deployment_matches') is True:
-            state = result.get('service_state')
             if state == 'running':
                 if result.get('ready') is True and result.get('readiness') == 'powershell':
                     message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
@@ -92,6 +95,22 @@ class Desktop:
         if message != self._last_service_message:
             self._last_service_message = message
             main_log(t(message))
+        # A failed query, startup grace period or different deployment is not an outage.
+        if result.get('ok') is True and result.get('deployment_matches') is True:
+            if state == 'running' and result.get('ready') is True:
+                self._service_was_ready = True
+                self._unhealthy_samples = 0
+            elif state == 'stopped' or (state == 'running' and result.get('ready') is False
+                                       and result.get('readiness') != 'delay_waiting'):
+                self._unhealthy_samples += 1
+                if self._service_was_ready and self._unhealthy_samples >= 2:
+                    from core.notifier import Level, notifier
+                    notifier.send('防护状态变化', message, level=Level.WARNING, page='home')
+                    self._service_was_ready = False
+            else:
+                self._unhealthy_samples = 0
+        else:
+            self._unhealthy_samples = 0
 
     def _read_logs(self):
         for _ in range(100):
@@ -286,6 +305,23 @@ class Desktop:
                 self._vt.refresh_controls()
 
         ui.timer(0.15, refresh_task_gate)
+        if getattr(sys, 'frozen', False):
+            from core.windows_toast import take_request
+
+            def notification_click():
+                target = take_request()
+                if target:
+                    if target in ('vt', 'scan'):
+                        navigate('scan', 'vt' if target == 'vt' else 'clamav')
+                    elif target == current_page == 'security':
+                        ui.timer(0.01, self._security.refresh, once=True)
+                    else:
+                        navigate(target)
+                    if app.native.main_window is not None:
+                        app.native.main_window.show()
+                        app.native.main_window.restore()
+
+            ui.timer(0.5, notification_click)
         self._client = ui.context.client
         if self._defense_alert is not None:
             from ui.nicegui_defense_alert import install_alerts

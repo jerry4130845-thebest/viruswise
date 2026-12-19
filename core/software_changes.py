@@ -298,19 +298,33 @@ class _IdentityLost(RuntimeError):
 
 
 _SENT = '已提交 Windows 会话通知'
+_TOAST = '已提交 Windows Toast 通知'
 
 
 def _notify(identity, text, *, title='VirusWise · 软件变更', warning=False):
     if not identity:
         return '未通知：无唯一可核验的活动会话'
+    from .notifier import Level, service_notice
+    if _active() != identity:
+        return '未通知：会话已变化'
+
+    def fallback():
+        if _active() != identity:
+            return '未通知：会话已变化'
+        return _message_box(identity[1], title, text, warning)
+
+    level = Level.WARNING if warning else Level.INFO
+    result = service_notice(identity, title, text, level, fallback)
+    return _TOAST if result == 'Toast' else result
+
+
+def _message_box(session, title, text, warning):
     send = ctypes.WinDLL('wtsapi32', use_last_error=True).WTSSendMessageW
     send.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD,
                      w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL]
     send.restype = w.BOOL
     response = w.DWORD()
-    if _active() != identity:
-        return '未通知：会话已变化'
-    if send(None, identity[1], title, len(title.encode('utf-16-le')), text, len(text.encode('utf-16-le')),
+    if send(None, session, title, len(title.encode('utf-16-le')), text, len(text.encode('utf-16-le')),
             0x30 if warning else 0x40, 8, ctypes.byref(response), False):
         return _SENT
     return f'通知失败（Windows {ctypes.get_last_error()}）'
@@ -329,7 +343,7 @@ def _publish(lines, log, identity, skip=None, *, body=None, **options):
         result = '通知失败'
     for line in lines:
         log(f'VirusWise: [安全事件] id=software-{uuid4().hex} {line.replace("·", "・")} · 仅提醒，不拦截 · {result}')
-    return result == _SENT
+    return result in (_SENT, _TOAST)
 
 
 def _watch(stop, log, awareness=None):

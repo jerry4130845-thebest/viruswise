@@ -159,6 +159,13 @@ def main(argv=None):
 
 
 def _dispatch(args):
+    if getattr(sys, "frozen", False) and args[0] in ("--notification-render", "--notification-open"):
+        from core import windows_toast
+        if args == ["--notification-render"]:
+            return windows_toast.helper()
+        if args[0] == "--notification-open" and len(args) == 2:
+            return windows_toast.open_page(args[1])
+        return 2
     if args[0] == "--cli":
         from cli import main as cli_main
         return cli_main(args[1:])
