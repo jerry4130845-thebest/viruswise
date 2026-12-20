@@ -1,2 +1,2 @@
-EN: Quick Scan is faster. VirusWise now shows an automatic reminder when software is installed or changed.
-简体中文：优化了快速扫描速度，并在检测到软件安装或变更时自动提醒。
+Quick scan is faster and faster!!! Windows toast is ready
+快速扫描变快了，Windowstoast消息组件准备好了
