@@ -1220,17 +1220,23 @@ class _EngineStart:
         self.abort.set()
         self.resources.close()
 
-    def start(self, deadline, exe, databases, scratch, *, boost=False):
+    def start(self, deadline, exe, databases, scratch, *, boost=False, profile=None):
         from concurrent.futures import ThreadPoolExecutor
         from .clamav_host import worker
-        self.channel = self.resources.enter_context(worker(deadline, self, boost=boost))
+        self.profile = profile
+        self.channel = self.resources.enter_context(worker(deadline, self, boost=boost, profile=profile))
         loader = self.resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='ClamAV-init'))
         # Before consent the worker only knows the verified engine, signed DBs and private scratch.
         self.ready = loader.submit(self.channel, dict(op='prepare', engine=ntpath.dirname(exe),
-                                                     databases=databases, work=scratch))
+                                                     databases=databases, work=scratch, profile=profile is not None))
 
     def connect(self, width, extraction):
         ready = self.ready.result()
+        if self.profile is not None:
+            for key in ('verify_db_ms', 'load_ms', 'compile_ms'):
+                value = ready.get(key)
+                if type(value) is int and 0 <= value <= 86_400_000:
+                    self.profile[key] = value
         count = ready.get('signatures')
         if type(count) is not int or count <= 0:
             raise OSError('Invalid native initialization')
@@ -1238,6 +1244,49 @@ class _EngineStart:
         if reply.get('ready') is not True:
             raise OSError('Invalid worker acknowledgement')
         return self.channel, count
+
+
+class _QuickTimeline:
+    """Use worker transition counters; only queue pressure remains sampled."""
+    def __init__(self, stats):
+        self.data = stats.setdefault('quick_profile', {})
+        self.start = self.last = time.monotonic_ns()
+        self.busy = Counter()
+        self.limits = Counter()
+        self.parent_ns = 0
+        self.tail = None
+        self.completed = 0
+        self.total = stats['total_files']
+        self.cut = max(1, (self.total * 9 + 9) // 10)
+
+    def observe(self, row, sent):
+        now = time.monotonic_ns()
+        self.parent_ns += sent - self.last
+        self.last = now
+        elapsed = now - sent
+        if 'worker_ns' in row:
+            self.busy = dict(zip(('0', '1', '2–4', '5+'), row['worker_ns']))
+        if row.get('queued'):
+            reason = row['pressure']['reason'] if row['limit'] == 1 else ''
+            reason = reason or row.get('blocked')
+            if reason:
+                self.limits[reason] += elapsed
+        if row.get('pulse'):
+            return
+        self.completed += 1
+        self.data.setdefault('first_ms', (now - self.start) // 1_000_000)
+        self.data['last_ms'] = (now - self.start) // 1_000_000
+        if self.completed == self.cut:
+            self.tail = now
+        self.data['backlog_peak'] = max(self.data.get('backlog_peak', 0), row.get('completed_waiting', 0))
+
+    def finish(self):
+        now = time.monotonic_ns()
+        self.data.update(window_ms=(now - self.start) // 1_000_000, parent_ms=self.parent_ns // 1_000_000,
+                         workers_ms={k: v // 1_000_000 for k, v in self.busy.items()},
+                         blocked_ms={k: v // 1_000_000 for k, v in self.limits.items()})
+        if self.tail is not None and self.completed == self.total:
+            self.data['tail_ms'] = (now - self.tail) // 1_000_000
 
 
 class _Scan:
@@ -1633,6 +1682,7 @@ class _Scan:
         if stats['total_files'] > 4096:
             raise _Stop('partial', 'inventory_limit')
         stats.update(quick_timings=[], peak_workers=0, peak_rss_bytes=0)
+        timeline = _QuickTimeline(stats)
         ranks = {ntpath.normcase(p): v for p, v in priorities.items()}
         pending, expired = {}, set()
         last = None
@@ -1667,10 +1717,12 @@ class _Scan:
                     break
                 if additions:
                     stats['batches'] += 1
+                sent = time.monotonic_ns()
                 row = exchange(dict(op='quick', add=additions))
                 check()
                 validate_quick(row, pending, stats['thread_limit'])
                 self._activity(row)
+                timeline.observe(row, sent)
                 for key in ('native_active', 'cache_waiters'):
                     if key in row:
                         stats[key] = row[key]
@@ -1701,7 +1753,8 @@ class _Scan:
                     verify_ms = (time.monotonic_ns() - verify_start) // 1_000_000
                     phases = dict(row.get('phases') or {}, verify_ms=verify_ms)
                     stats['quick_timings'].append(dict(path=path, elapsed_ms=row['elapsed'],
-                        budget_ms=row['budget'], workers=row['workers'], status=result, phases=phases))
+                        budget_ms=row['budget'], workers=row['workers'], status=result, phases=phases,
+                        size=pin.bytes, hashed_bytes=row.get('hashed_bytes', 0)))
                     if result in ('completed', 'hit'):
                         last = path
                     pin.clear()
@@ -1709,8 +1762,11 @@ class _Scan:
                 self.progress('scan', current=last, current_kind='file' if last else None)
             self.progress('scan', force=True, current=last, current_kind='file' if last else None)
         finally:
+            timeline.finish()
             # Stop the contained reader before releasing any unfinished handles.
+            closing_at = time.monotonic_ns()
             lifetime.close()
+            timeline.data['exit_ms'] = (time.monotonic_ns() - closing_at) // 1_000_000
             for i, (path, _, pin) in pending.items():
                 self.current = path[:3]
                 self.skip('quick_timeout' if i in expired else 'unfinished_batch', path)
@@ -1859,6 +1915,9 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
     parallel_fallback_reason explains serial operation of some or all batches.
     """
     scan = _Scan(on_progress, collect_disposition=collect_disposition is True)
+    profile = {} if quick_prepare is not None or quick_priorities is not None else None
+    if profile is not None:
+        scan.statistics['quick_profile'] = profile
     stage = "unsupported_platform"
 
     def finish(status, note=None):
@@ -1917,7 +1976,7 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                                 use_boost = True
                             except (OSError, TypeError, ValueError):
                                 pass  # Single file or uncertain target: keep the normal cap.
-                        prepared.start(deadline, exe, databases, scratch, boost=use_boost)
+                        prepared.start(deadline, exe, databases, scratch, boost=use_boost, profile=profile)
                     except (ImportError, OSError, RuntimeError, ValueError):
                         prepared.close()
                         check()
@@ -1926,6 +1985,8 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                 prepare_start = time.monotonic_ns()
                 if quick_prepare is not None:
                     targets = quick_prepare()
+                    profile['selection_ms'] = (time.monotonic_ns() - prepare_start) // 1_000_000
+                    profile.update(getattr(targets, 'stage_ms', {}))
                     check()
                     path, quick_priorities = targets.paths, targets.priorities
                     if not path:
@@ -1942,10 +2003,13 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                     inventory_ns = time.monotonic_ns() - prepare_start
                     consent = False
                     if has_archives and authorize_archives is not None:
+                        prompt_at = time.monotonic_ns()
                         try:
                             consent = authorize_archives() is True
                         except Exception:
                             scan.issues.add("archive_authorization_error")
+                        if profile is not None:
+                            profile['consent_ms'] = (time.monotonic_ns() - prompt_at) // 1_000_000
                         check()
                     extraction = None
                     if consent:
@@ -1985,9 +2049,12 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                         else:
                             args.append("--scan-archive=no")
                         stage = "engine_error"
+                        run_at = time.monotonic_ns()
                         scan.run(db, win, exe, scratch, args, metadata, deadline, cancel_event, extraction=extraction,
                                  prepared=prepared,
                                  quick_priorities=quick_priorities, thread_limit=thread_limit)
+                        if profile is not None:
+                            profile['run_ms'] = (time.monotonic_ns() - run_at) // 1_000_000
         check()
         if not scan.statistics["expected_files"]:
             if scope is None and "target_unreadable" in scan.issues:

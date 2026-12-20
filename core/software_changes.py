@@ -301,7 +301,7 @@ _SENT = '已提交 Windows 会话通知'
 _TOAST = '已提交 Windows Toast 通知'
 
 
-def _notify(identity, text, *, title='VirusWise · 软件变更', warning=False):
+def _notify(identity, text, *, title='VirusWise · 软件变更', warning=False, report=None):
     if not identity:
         return '未通知：无唯一可核验的活动会话'
     from .notifier import Level, service_notice
@@ -314,7 +314,7 @@ def _notify(identity, text, *, title='VirusWise · 软件变更', warning=False)
         return _message_box(identity[1], title, text, warning)
 
     level = Level.WARNING if warning else Level.INFO
-    result = service_notice(identity, title, text, level, fallback)
+    result = service_notice(identity, title, text, level, fallback, report)
     return _TOAST if result == 'Toast' else result
 
 
@@ -337,12 +337,15 @@ def _publish(lines, log, identity, skip=None, *, body=None, **options):
     message = '\n'.join(lines[:3])
     if len(lines) > 3:
         message += f'\n共 {len(lines)} 项，详情见安全日志。'
+    diagnostics = []
     try:
-        result = skip or _notify(identity, body or message, **options)
-    except Exception:
-        result = '通知失败'
+        result = skip or _notify(identity, body or message, report=diagnostics.append, **options)
+    except Exception as exc:
+        from .notifier import _diagnosis
+        result = f'通知失败：{_diagnosis(exc)}'
+    detail = '；'.join([*diagnostics, result])
     for line in lines:
-        log(f'VirusWise: [安全事件] id=software-{uuid4().hex} {line.replace("·", "・")} · 仅提醒，不拦截 · {result}')
+        log(f'VirusWise: [安全事件] id=software-{uuid4().hex} {line.replace("·", "・")} · 仅提醒，不拦截 · {detail}')
     return result in (_SENT, _TOAST)
 
 

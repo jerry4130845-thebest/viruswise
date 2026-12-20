@@ -28,8 +28,10 @@ from ui.clamav_progress import ScanPrediction, initial_rate, save_rate
 
 
 _MODES = {'quick': '快速扫描', 'file': '单文件', 'folder': '文件夹', 'custom': '自定义', 'full': '全盘'}
-_STAGES = {'preflight': '检查目标与压缩包', 'inventory': '正在统计文件',
-           'loading': '加载 ClamAV 引擎与病毒库', 'scanning': '正在扫描', 'scan': '正在扫描'}
+_PROGRESS_MODES = {'quick': '快速模式', 'file': '单文件模式', 'folder': '文件夹模式',
+                   'custom': '自定义模式', 'full': '全盘模式'}
+_STAGES = {'preflight': '正在准备', 'inventory': '正在统计文件', 'quick': '正在查找目标',
+           'loading': '正在准备', 'scanning': '正在扫描', 'scan': '正在扫描'}
 _SCAN_MODES = {'serial': '串行', 'threaded': '共享引擎多线程'}
 _SERIAL_REASONS = {
     'single_file': '只有一个文件', 'no_batches': '没有可扫描批次',
@@ -74,6 +76,7 @@ class _ScanTask:
     consent: _Consent | None = None
     verifying: bool = False
     prediction: ScanPrediction | None = None
+    started_at: float = field(default_factory=time.monotonic, init=False)
 
     def take_updates(self):
         # Keep only the latest progress per task; UI polls in batches.
@@ -175,6 +178,7 @@ def _run_scan(task):
             info = discover_clamav(saved, cancel_event=task.cancel)
         with task.lock:
             task.installation = info
+        probed_at = time.monotonic()
         if task.cancel.is_set() or info['status'] == 'cancelled':
             return dict(status='cancelled', message='扫描已取消。')
         if info['status'] != 'ready':
@@ -192,8 +196,6 @@ def _run_scan(task):
             if event.get('type') == 'progress' and not task.cancel.is_set():
                 with task.lock:
                     task.prediction.observe(event['stage'], event['scanned'], event['total'], time.monotonic())
-                    if parallel and event['stage'] == 'inventory':
-                        event = dict(event, label='正在统计目标文件 · ClamAV 同步准备')
                     task.progress = event
 
         def authorize_archives():
@@ -214,10 +216,9 @@ def _run_scan(task):
                        clamav_boost=boost,
                        clamav_parallel=parallel, clamav_threads=read_limit(config) if parallel else 0)
         if task.mode == 'quick':
-            def report_stage(text):
+            def report_stage(_text):
                 with task.lock:
-                    label = f'{text} · ClamAV 同步准备' if parallel else text
-                    task.progress = dict(stage='quick', label=label, scanned=0, hits=0, skipped=0)
+                    task.progress = dict(stage='quick', scanned=0, hits=0, skipped=0)
 
             outcome = quick_clamav(progress=report_stage, **options)
         else:
@@ -229,13 +230,32 @@ def _run_scan(task):
             rate = task.prediction.sample_rate
         if task.mode != 'quick' and rate is not None and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
             save_rate(task.mode, rate)
+        verifying_at = time.monotonic()
         if task.verify_signatures and outcome['status'] in ('completed', 'partial') and not task.cancel.is_set():
             _add_signatures(task, outcome)
+        if task.mode == 'quick':
+            stats = (outcome.get('clamav') or {}).get('statistics')
+            if stats is not None:
+                profile = stats.setdefault('quick_profile', {})
+                profile['probe_ms'] = int((probed_at - task.started_at) * 1000)
+                profile['total_ms'] = int((time.monotonic() - task.started_at) * 1000)
+                if task.verifying:
+                    profile['signature_ms'] = int((time.monotonic() - verifying_at) * 1000)
         return outcome
     except Exception as exc:
         if task.cancel.is_set():
             return dict(status='cancelled', message='扫描已取消。')
         return dict(status='failed', message=f'扫描失败：{exc}')
+
+
+def _elapsed_text(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'用时：{hours:02d} 小时 {minutes:02d} 分钟 {seconds:02d} 秒'
+
+
+def _progress_counts_text(scanned, hits, skipped, total=None, cached=0):
+    return _counts(scanned, hits, skipped, total) + f' · 缓存 {cached or 0:,} 项'
 
 
 def _counts(scanned, hits, skipped, total=None):
@@ -324,10 +344,9 @@ def _summary_text(outcome):
     stats = report.get('statistics') or {}
     status = outcome['status']
     if stats:
-        lines = [f"{_STATUSES.get(status, '未完成扫描')} · " + _counts(
-            stats['confirmed_files'], stats['hit_files'], stats['skipped_files'], stats.get('total_files'))]
-        if resources := _resource_text(stats):
-            lines.append(resources)
+        lines = [f"{_STATUSES.get(status, '未完成扫描')} · " + _progress_counts_text(
+            stats['confirmed_files'], stats['hit_files'], stats['skipped_files'],
+            stats.get('total_files'), stats.get('cache_hits'))]
     else:
         lines = [outcome['message']]
     reasons = []
@@ -346,19 +365,79 @@ def _summary_text(outcome):
         lines.append('原因：' + '、'.join(reasons))
     if not stats:
         return '\n'.join(lines)
-    actual_mode = _scan_mode_text(report)
-    if actual_mode and (stats.get('batches') or report.get('parallel_fallback_reason') == 'no_batches'):
-        lines.append(actual_mode)
     daily = (report.get('database') or {}).get('daily.cvd') or {}
     version = daily.get('version')
     lines.append(f"日库版本：{version if version is not None else '未获取'}")
     return '\n'.join(lines)
 
 
+def _quick_profile(stats):
+    """Keep profiling off the live card; overlapping phases are not additive."""
+    p = stats.get('quick_profile')
+    if not p:
+        return []
+    lines = ['快扫诊断（阶段有重叠，勿相加）']
+    def fields(label, pairs, unit="s"):
+        parts = []
+        for key, name in pairs:
+            if key not in p:
+                continue
+            v = p[key]
+            if unit == "s":
+                parts.append(f"{name} {v / 1000:.2f} 秒")
+            elif unit == "MiB":
+                parts.append(f"{name} {v / 1048576:,.0f} MiB")
+            else:
+                parts.append(f"{name} {v}%")
+        if parts:
+            lines.append(label + '：' + ' · '.join(parts))
+    fields("全程", [("total_ms", "总用时"), ("probe_ms", "引擎检查"), ("selection_ms", "选取含信任核查"),
+                  ("consent_ms", "等用户确认"), ("run_ms", "执行含载库等待和收尾"), ("signature_ms", "签名复核")])
+    fields("选取", [("startup_ms", "自启与计划任务"), ("running_ms", "系统目录与运行项"),
+                  ("installed_ms", "安装线索"), ("folders_ms", "用户目录与程序目录")])
+    fields("引擎", [("ready_ms", "启动至就绪"), ("verify_db_ms", "库验签"), ("load_ms", "载库"), ("compile_ms", "编译")])
+    fields("扫描", [("window_ms", "滚动窗口"), ("first_ms", "首项返回"), ("last_ms", "最后返回"),
+                  ("tail_ms", "90% 后"), ("parent_ms", "父端补位与复核"), ("exit_ms", "关闭")])
+    fields("载库后工作进程", [("idle_rss", "工作集"), ("idle_private", "私有提交")], "MiB")
+    fields("工作进程", [("worker_commit_peak", "峰值私有提交")], "MiB")
+    fields("系统余量", [("free_ram", "起始物理"), ("min_free_ram", "最低物理"),
+                     ("free_commit", "起始提交"), ("min_free_commit", "最低提交")], "MiB")
+    fields("进程树采样峰值", [("tree_rss", "工作集之和"), ("tree_private", "私有提交")], "MiB")
+    fields("引擎期间进程树 CPU 采样", [("cpu_avg", "均值"), ("cpu_p95", "P95"), ("cpu_peak", "峰值")], "%")
+    if "cpu_s" in p:
+        lines.append(f"累计 CPU {p['cpu_s']} 秒（含桌面进程）")
+    if p.get("sample_error"):
+        lines.append("部分进程采样不可用")
+    reasons = {**_PRESSURE_LABEL, "reserve": "等重件", "large": "重件互斥", "memory": "派发预算"}
+    for key, label in (("workers_ms", "工作线程活跃时长（按启停计时）"), ("blocked_ms", "有排队且限流（估计）")):
+        spans = p.get(key, {})
+        if spans:
+            lines.append(label + "：" + " · ".join(f"{reasons.get(k, k)} {v / 1000:.1f} 秒" for k, v in spans.items()))
+    rows = [x for x in stats.get("quick_timings", ()) if "size" in x]
+    if rows:
+        from core.clamav_pool import _family
+        groups = {}
+        for row in rows:
+            groups.setdefault(_family(row["path"]), []).append(row)
+        hashed = sum(x["hashed_bytes"] for x in rows)
+        lines.append(f"额外预哈希 {hashed / 1048576:.1f} MiB · 同时完成待回收峰值 {p.get('backlog_peak', 0)} 项")
+        for kind, items in groups.items():
+            name = {"program": "程序", "library": "动态库", "container": "容器", "other": "其他"}[kind]
+            times = sorted(x["phases"].get("native_ms", 0) for x in items)
+            size = sum(x["size"] for x in items) / 1048576
+            lines.append(f"{name} {len(items)} 项 / {size:.1f} MiB · 首次原生 P95 {times[(95*len(times)-1)//100]} ms")
+    return lines
+
+
 def _format_details(outcome):
     report = outcome.get('clamav') or {}
     stats = report.get('statistics') or {}
     lines = [_summary_text(outcome)]
+    actual_mode = _scan_mode_text(report)
+    if actual_mode and (stats.get('batches') or report.get('parallel_fallback_reason') == 'no_batches'):
+        lines.append(actual_mode)
+    if resources := _resource_text(stats):
+        lines.append(resources)
     if stats.get('peak_workers') is not None:
         lines.append(f"实测活跃工作线程峰值：{stats['peak_workers']}")
     if stats.get('peak_rss_bytes') is not None:
@@ -373,6 +452,7 @@ def _format_details(outcome):
     timings = stats.get('quick_timings') or []
     if 'quick_timings' in stats or 'quick_sources' in outcome or 'prepare_ms' in stats:
         lines.append('快扫末次记录 · ' + _quick_metrics(stats))
+    lines.extend(_quick_profile(stats))
     if timings:
         over = sum(item['elapsed_ms'] > item['budget_ms'] for item in timings)
         lines.append(f'\n快扫耗时统计 · 超出软预算：{over:,} / {len(timings):,} 项')
@@ -469,10 +549,12 @@ class ScanPage:
                 with ui.row().classes('w-full items-center justify-between'):
                     ui.label('扫描进度').classes('text-lg font-medium')
                     self._cancel_button = ui.button('取消扫描', on_click=self._cancel).props('flat')
-                self._phase = ui.label('等待扫描')
+                with ui.row().classes('items-center gap-x-4 gap-y-1'):
+                    self._phase = ui.label('等待扫描')
+                    self._elapsed = ui.label('').classes('vw-muted tabular-nums')
                 self._bar = ui.linear_progress(value=0, show_value=False).classes('w-full')
                 self._progress_counts = ui.label('').classes('vw-muted')
-                self._actual_mode = ui.label('').classes('vw-muted')
+                self._scope = ui.label('').classes('vw-muted')
                 self._current = ui.label('').classes('vw-muted break-all')
 
             with ui.card().classes('vw-card w-full'):
@@ -770,11 +852,12 @@ class ScanPage:
         self._deploy_dialog.close()
         self._task = task = _ScanTask(mode, target, verify_signatures=bool(self._signature_option.value))
         self._engine.set_text('正在验证 ClamAV 引擎和病毒库…')
-        self._phase.set_text('正在初始化 ClamAV…')
+        self._phase.set_text('正在准备')
+        self._elapsed.set_text(_elapsed_text(0))
         self._bar.set_value(0)
         self._bar.props('indeterminate')
-        self._progress_counts.set_text('')
-        self._actual_mode.set_text('')
+        self._progress_counts.set_text(_progress_counts_text(0, 0, 0))
+        self._scope.set_text(f'当前模式：{_PROGRESS_MODES[mode]}')
         self._current.set_text('')
         self._quick_info.clear()
         self._suite_link.set_visibility(False)
@@ -797,7 +880,8 @@ class ScanPage:
         if self._task and not self._worker.done():
             self._task.cancel.set()
             self._close_archive()
-            self._phase.set_text('正在停止签名验证…' if self._task.verifying else '正在取消，等待引擎收尾…')
+            self._phase.set_text('正在停止签名验证…' if self._task.verifying else '正在取消…')
+            self._current.set_text('')
             self._controls()
 
     def _show_archive(self, task_id, request):
@@ -824,6 +908,7 @@ class ScanPage:
         self._archive_dialog = dialog
         self._archive_request = request
         self._phase.set_text('等待压缩包扫描确认')
+        self._current.set_text('')
         dialog.open()
 
     def _close_archive(self, allowed=False):
@@ -843,6 +928,7 @@ class ScanPage:
         task, worker = self._task, self._worker
         if task is None:
             return
+        self._elapsed.set_text(_elapsed_text(time.monotonic() - task.started_at))
         info, progress, request, verifying = task.take_updates()
         if info:
             self._engine_status = info['status']
@@ -885,20 +971,16 @@ class ScanPage:
 
     def _apply_progress(self, progress):
         stage, total = progress['stage'], progress.get('total')
-        self._phase.set_text(progress.get('label') or _STAGES.get(stage, '正在扫描'))
-        counts = _counts(progress['scanned'], progress['hits'], progress['skipped'], total)
-        resources = _resource_text(progress)
-        if any(key in progress for key in ('native_active', 'cache_waiters', 'prepare_ms', 'load_wait_ms', 'quick_wait')):
-            resources = ' · '.join(filter(None, (resources, _quick_metrics(progress))))
-        self._progress_counts.set_text(f'{counts} · {resources}' if resources else counts)
-        if stage in ('scanning', 'scan') or progress.get('parallel_fallback_reason'):
-            self._actual_mode.set_text(_scan_mode_text(progress))
-        current = progress.get('current')
-        label = {'file': '最近确认扫描', 'batch': '当前批次目录'}.get(progress.get('current_kind'))
-        if progress.get('slow_path'):
-            self._current.set_text(f"当前耗时最长 · {progress['running_ms'] / 1000:.1f} 秒：{progress['slow_path']}")
+        self._phase.set_text(_STAGES.get(stage, '正在扫描'))
+        self._progress_counts.set_text(_progress_counts_text(
+            progress['scanned'], progress['hits'], progress['skipped'], total, progress.get('cache_hits')))
+        # Only slow_path is an in-flight file; current may already have finished.
+        path = progress.get('slow_path') or progress.get('current')
+        if stage in ('scan', 'scanning') and path:
+            label = '正在扫描' if progress.get('slow_path') or progress.get('current_kind') == 'batch' else '最近扫描'
+            self._current.set_text(f'{label}：{path}')
         else:
-            self._current.set_text(f'{label}：{current}' if label and current else '')
+            self._current.set_text('')
         if total is None:
             self._bar.props('indeterminate')
         else:
@@ -958,7 +1040,7 @@ class ScanPage:
             if status != 'completed' and prediction is not None:
                 self._bar.set_value(prediction.finish(status, stats['confirmed_files'], total))
         self._progress_counts.set_text('')
-        self._actual_mode.set_text('')
+        self._scope.set_text('')
         main_log(f"ClamAV：{_STATUSES.get(status, status)} · 命中 {stats.get('hit_files', 0):,} 项。")
 
     def _render_quick_info(self, outcome):

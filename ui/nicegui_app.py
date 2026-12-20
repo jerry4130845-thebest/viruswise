@@ -11,7 +11,7 @@ from core.defense_control import status_for_ui
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
-from ui.nicegui_defense import DefensePage, SecurityHistoryPage
+from ui.nicegui_defense import DefensePage, SecurityHistoryPage, _service_display
 from ui.nicegui_defense_alert import DefenseAlert
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
@@ -69,29 +69,29 @@ class Desktop:
     async def _poll_service_log(self):
         if self._stopping:
             return
+        page = self._defense
+        revision = page._service_revision if page is not None else None
         try:
             result = await asyncio.to_thread(status_for_ui)
         except (ImportError, OSError, RuntimeError, ValueError):
             result = {}
         if self._stopping:
             return
-        message = '无法确认 Windows 防御服务状态'
+        if not isinstance(result, dict):
+            result = {}
         state = result.get('service_state')
-        if result.get('code') == 'not_installed':
-            message = '未安装 Windows 防御服务'
-        elif result.get('ok') is True and result.get('deployment_matches') is True:
-            if state == 'running':
-                if result.get('ready') is True and result.get('readiness') == 'powershell':
-                    message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
-                elif result.get('readiness') == 'delay_waiting':
-                    message = '服务已延迟-等待中'
-                else:
-                    message = '服务正在运行 · 防护尚未就绪'
-            elif state == 'start_pending':
-                message = 'Windows 防御服务正在启动'
-            elif state == 'stopped':
-                message = ('服务未运行 · 已设置延迟自启' if result.get('startup_mode') == 'delayed'
-                           else 'Windows 防御服务已停止')
+        message, _ = _service_display(result)
+        if result.get('ok') is True:
+            if result.get('deployment_matches') is not True:
+                message += ' · 其他部署' if result.get('deployment_matches') is False else ' · 所属部署未确认'
+            elif state == 'running' and result.get('ready') is True and result.get('readiness') == 'powershell':
+                message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
+            elif state == 'running' and result.get('readiness') == 'delay_waiting':
+                message = '服务已延迟-等待中'
+            elif state == 'stopped' and result.get('startup_mode') == 'delayed':
+                message = '服务未运行 · 已设置延迟自启'
+        if page is not None and page is self._defense:
+            page.accept_service_poll(result, revision)
         if message != self._last_service_message:
             self._last_service_message = message
             main_log(t(message))
@@ -242,7 +242,7 @@ class Desktop:
                      whitelist=whitelist, security=security, tools=tools, settings=settings, about=about)
         page_controllers = dict(tools=self._tools, quarantine=self._quarantine,
                                 whitelist=self._whitelist, security=self._security, settings=self._defense)
-        page_refreshes = dict(settings=self._defense.refresh_background, security=self._security.refresh,
+        page_refreshes = dict(settings=self._defense.refresh, security=self._security.refresh,
                               quarantine=self._quarantine.refresh, whitelist=self._whitelist.refresh)
         current_page = None
         navigation_id = 0

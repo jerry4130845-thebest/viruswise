@@ -48,6 +48,7 @@ class _QuickWork:
         self.queued = time.monotonic_ns()
         self.started = None
         self.dependency = None
+        self.hashed_bytes = 0
 
     def begin(self):
         now = time.monotonic_ns()
@@ -156,6 +157,8 @@ class _TaskEngine:
             key = None
         if work is not None:
             work.phases['hash_ms'] = (time.monotonic_ns() - start) // 1_000_000
+            if key is not None:
+                work.hashed_bytes = key[0]
         if key is None:
             return self._invoke(path, work)
         name = os.path.basename(path)
@@ -363,6 +366,8 @@ class _Activity:
 
     def _scan(self, path, work=None):
         with self.lock:
+            if work is not None:
+                self._account_workers()
             self.active += 1
             workers = self.active
             self.peak = max(self.peak, workers)
@@ -378,6 +383,8 @@ class _Activity:
             return result, (time.monotonic_ns() - start) // 1_000_000, workers
         finally:
             with self.lock:
+                if work is not None:
+                    self._account_workers()
                 self.active -= 1
 
 
@@ -445,6 +452,15 @@ class _Rolling(_Activity):
         self.reason = None
         self.work = {}
         self.deferred = {}
+        self._worker_ns = [0, 0, 0, 0]
+        self._changed_at = time.monotonic_ns()
+
+    def _account_workers(self):
+        # Called under self.lock, before changing active or taking a snapshot.
+        now = time.monotonic_ns()
+        band = self.active if self.active < 2 else 2 if self.active <= 4 else 3
+        self._worker_ns[band] += now - self._changed_at
+        self._changed_at = now
 
     def _resume(self):
         for i, item in list(self.deferred.items()):
@@ -457,9 +473,15 @@ class _Rolling(_Activity):
 
     def telemetry(self):
         data = super().telemetry()
+        with self.lock:
+            self._account_workers()
+            data['worker_ns'] = self._worker_ns.copy()
         engine = getattr(self.engine, 'engine', None)
         data['native_active'] = getattr(engine, 'native_active', getattr(self.engine, 'busy', 0))
         data['cache_waiters'] = len(self.deferred)
+        data['queued'] = len(self.waiting)
+        data['completed_waiting'] = sum(job.done() for job in self.running)
+        data['blocked'] = self.reason
         return data
 
     def _order(self, i):
@@ -565,7 +587,8 @@ class _Rolling(_Activity):
         # Reuse the freed slot while the parent rechecks identity and delivers progress.
         self._fill()
         return dict(i=i, status=status, name=name or '', digest=digest, kind=kind,
-                    elapsed=elapsed, budget=budget, workers=workers, phases=work.phases, **telemetry)
+                    hashed_bytes=work.hashed_bytes, elapsed=elapsed, budget=budget, workers=workers,
+                    phases=work.phases, **telemetry)
 
 def validate_quick(row, pending, width):
     def integer(value, low=0, high=2**63-1):
@@ -576,6 +599,15 @@ def validate_quick(row, pending, width):
 
     if not integer(row.get('peak'), 0, width) or not integer(row.get('rss')):
         raise OSError('Invalid worker telemetry')
+    if (not integer(row.get('queued', 0), 0, len(pending))
+            or not integer(row.get('completed_waiting', 0), 0, width)
+            or not integer(row.get('hashed_bytes', 0), 0, 1 << 30)
+            or row.get('blocked') not in (None, 'large', 'reserve', 'memory')):
+        raise OSError('Invalid quick profile')
+    if 'worker_ns' in row:
+        spans = row['worker_ns']
+        if type(spans) is not list or len(spans) != 4 or not all(integer(x) for x in spans):
+            raise OSError('Invalid quick worker timeline')
     for field, bound in (('native_active', width), ('cache_waiters', len(pending))):
         if field in row and not integer(row[field], 0, bound):
             raise OSError('Invalid quick concurrency')
@@ -634,7 +666,11 @@ def serve(connection, live_limit=None):
     os.environ.update(SystemRoot=system, WINDIR=system, TEMP=work, TMP=work,
                       OPENSSL_CONF=os.path.join(work, 'openssl.cnf'))
     with Engine(request['engine'], request['databases'], work, False) as engine:
-        reply(signatures=engine.signatures)
+        if request.get('profile') is True:
+            reply(signatures=engine.signatures, verify_db_ms=engine.verify_ms,
+                  load_ms=engine.load_ms, compile_ms=engine.compile_ms)
+        else:
+            reply(signatures=engine.signatures)
         begin = receive()
         if begin.get('op') != 'begin':
             return

@@ -11,21 +11,40 @@ class Level(IntEnum):
     DANGER = 3
 
 
-def route(level, toast, fallback):
+def _diagnosis(exc):
+    try:
+        from .windows_toast import DeliveryError, _reason
+    except Exception:
+        return type(exc).__name__
+    if isinstance(exc, DeliveryError):
+        return str(exc)
+    code = _reason(exc)
+    return type(exc).__name__ + (f" code=0x{code:08X}" if code is not None else "")
+
+
+def route(level, toast, fallback, report=None):
     if level in (Level.INFO, Level.WARNING):
+        started = time.monotonic()
         try:
             if toast(level == Level.WARNING):
                 return "Toast"
-        except Exception:
-            pass
+            reason = "未收到成功回执"
+        except Exception as exc:
+            reason = _diagnosis(exc)
+        if report is not None:
+            elapsed = round((time.monotonic() - started) * 1000)
+            try:
+                report(f"Toast 失败：{reason}，耗时 {elapsed}ms，尝试回退消息框")
+            except Exception:
+                pass  # Diagnostics must never suppress fallback.
     return fallback()
 
 
-def service_notice(identity, title, body, level, fallback):
+def service_notice(identity, title, body, level, fallback, report=None):
     def send(warning):
         from .windows_toast import send_session
         return send_session(identity, title, body, warning)
-    return route(level, send, fallback)
+    return route(level, send, fallback, report)
 
 
 class WindowsNotifier:
@@ -64,8 +83,8 @@ class WindowsNotifier:
             item = self.pending.get()
             try:
                 self._deliver(*item)
-            except Exception:
-                self._log("通知发送失败，请查看应用内记录。")
+            except Exception as exc:
+                self._log(f"[通知诊断] 消息框失败：{_diagnosis(exc)}")
 
     def _deliver(self, title, body, level, page):
         def toast(warning):
@@ -78,7 +97,8 @@ class WindowsNotifier:
             if session:
                 return _message_box(session, title, body, level == Level.WARNING)
             return "未找到交互会话"
-        self._log(f"{title} · {route(level, toast, fallback)}")
+        result = route(level, toast, fallback, lambda text: self._log(f"[通知诊断] {text}"))
+        self._log(f"{title} · {result}")
 
 
 notifier = WindowsNotifier()

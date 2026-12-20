@@ -6,7 +6,7 @@ import time
 import winreg as reg
 from collections import Counter, deque
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -29,6 +29,7 @@ class Targets:
     notes: list[str]
     incomplete: bool
     priorities: dict[str, int]
+    stage_ms: dict[str, int] = field(default_factory=dict)
 
 
 class _End(Exception):
@@ -131,6 +132,7 @@ class _Scan:
         self.roots = {}
         self.reader = None
         self.msi = {}
+        self.stage_ms = {}
 
     def check(self):
         if self.stop.is_set():
@@ -362,6 +364,13 @@ class _Scan:
     def run(self):
         import win32api
         self.windows = win32api.GetWindowsDirectory()
+        started = time.monotonic_ns()
+        def mark(key):
+            nonlocal started
+            now = time.monotonic_ns()
+            self.stage_ms[key] = (now - started) // 1_000_000
+            started = now
+
         self.progress('正在枚举运行映像和自启动目标')
         for hive in (reg.HKEY_CURRENT_USER, reg.HKEY_LOCAL_MACHINE):
             for view in (reg.KEY_WOW64_64KEY, reg.KEY_WOW64_32KEY):
@@ -374,11 +383,13 @@ class _Scan:
             if path:
                 self.root(path, '自启动（启动文件夹）', 0, 1)
         self.walk()
+        mark('startup_ms')
         self.progress('正在检查重要目录和近 7 天的安装线索')
         for rel in ('', 'System32', 'SysWOW64', r'System32\drivers', r'SysWOW64\drivers'):
             self.root(os.path.join(self.windows, rel), '重要目录（近期线索）', 0, 0)
         self.attempt('进程列表', self.running)
         self.walk()
+        mark('running_ms')
         self.msi = self.attempt('MSI 历史', _recent_msi, self) or {}
         for hive in (reg.HKEY_CURRENT_USER, reg.HKEY_LOCAL_MACHINE):
             for view in (reg.KEY_WOW64_64KEY, reg.KEY_WOW64_32KEY):
@@ -387,6 +398,7 @@ class _Scan:
             path = self.attempt('程序目录', _known, folder)
             if path:
                 self.root(path, '重要目录（程序文件）', 1, 0)
+        mark('installed_ms')
         self.progress('正在枚举下载、桌面、临时目录和应用数据')
         downloads = self.attempt('下载', _downloads)
         if downloads is not None:
@@ -400,6 +412,7 @@ class _Scan:
             self.root(temp, '临时目录（近期线索）', 2, 2)
         self.root(os.path.join(self.windows, 'Temp'), '临时目录（近期线索）', 2, 2)
         self.walk()
+        mark('folders_ms')
 
 
 def collect(stop, progress):
@@ -422,4 +435,4 @@ def collect(stop, progress):
     sources = {path: '；'.join(labels) for _, _, path, labels in ordered}
     notes = [f'{reason}：{count}' for reason, count in scan.skips.items()]
     return Targets(tuple(sources), sources, notes, bool(notes),
-                   {path: rank for rank, _, path, _ in ordered})
+                   {path: rank for rank, _, path, _ in ordered}, scan.stage_ms)

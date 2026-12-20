@@ -43,7 +43,7 @@ _MAX_POLICY_ROOTS = 8
 _MAX_BATCH_THRESHOLD = 512
 _MAX_BATCH_SECONDS = 60
 _FILE_STATES = {
-    'idle': '未启动', 'observing': '正在观察', 'disabled': '未启用', 'failed': '观察失败',
+    'idle': '尚未开始观察', 'observing': '正在观察', 'disabled': '未启用', 'failed': '观察失败',
     'interrupted': '观察已中断', 'closed': '已停止',
 }
 _PROCESS_STATES = {'monitoring': '正在监控', 'disabled': '未启用', 'failed': '监控失败'}
@@ -135,7 +135,9 @@ def _service_display(result):
         return _SERVICE_ERRORS.get(result.get('code'), unknown), ''
     state = result.get('service_state')
     if state == 'running':
-        if result.get('ready') is True and result.get('readiness') == 'powershell':
+        if result.get('deployment_matches') is not True:
+            message = 'Windows 防御服务正在运行'
+        elif result.get('ready') is True and result.get('readiness') == 'powershell':
             message = '服务已就绪：已授权账户的 PowerShell 规则防护'
         elif result.get('readiness') == 'delay_waiting':
             message = '服务正在运行，正在等待防护延迟结束'
@@ -148,6 +150,8 @@ def _service_display(result):
     detail = f'启动方式：{mode} · 服务 CLI：{cli}'
     if result.get('deployment_matches') is False:
         detail += ' · 服务指向其他部署，当前窗口只可查看状态。'
+    elif result.get('deployment_matches') is not True:
+        detail += ' · 无法核验服务所属部署，仅显示 Windows 运行状态。'
     return message, detail
 
 
@@ -159,6 +163,8 @@ def _service_whitelist_display(result):
         return prefix + '无法查询；' + _service_display(result)[0] + '。'
     if result.get('service_state') == 'stopped':
         return prefix + '服务已停止，没有生效名单。'
+    if result.get('deployment_matches') is False:
+        return prefix + '服务属于其他部署，本窗口不读取其名单。'
     if result.get('deployment_matches') is not True:
         return prefix + '无法确认该服务属于当前部署。'
     if result.get('service_state') == 'running' and result.get('baseline_source') == 'protected_boot':
@@ -333,6 +339,7 @@ class DefensePage:
         self._policy_roots = []
         self._policy_files = []
         self._service_result = None
+        self._service_revision = 0
         self._service_pending_delete = False
         self._service_busy = False
         self._policy_remove_buttons = []
@@ -807,10 +814,10 @@ class DefensePage:
             if isinstance(result, dict) and result.get('code') == 'pending_delete':
                 self._service_pending_delete = True
             if not self._closed:
-                self._service_action_status.set_text(_service_action_message(action, result))
+                self._service_action_status.set_text('上次操作：' + _service_action_message(action, result))
         except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
             if not self._closed:
-                self._service_action_status.set_text('无法确认服务操作结果；请刷新后检查。')
+                self._service_action_status.set_text('上次操作：未取得操作回执，请以上方 Windows 服务状态为准。')
         finally:
             try:
                 if not self._closed:
@@ -1037,6 +1044,29 @@ class DefensePage:
             ('没有匹配项。' if rows else '还没有白名单。'))
         self._update_controls()
 
+    def accept_service_poll(self, result, revision):
+        """Reuse the desktop SCM poll without racing manual refresh or actions."""
+        if (self._closed or self._view != 'settings' or not self._active or self._busy
+                or self._service_busy or revision != self._service_revision):
+            return
+        self._display_service_result(result)
+
+    def _display_service_result(self, result):
+        self._service_revision += 1
+        self._service_result = result
+        if isinstance(result, dict) and result.get('code') == 'pending_delete':
+            self._service_pending_delete = True
+        elif (self._service_pending_delete and isinstance(result, dict)
+              and result.get('code') == 'not_installed' and result.get('ok') is False):
+            self._service_pending_delete = False
+            self._service_action_status.set_text('已确认服务不再注册。')
+        self._update_service_buttons()
+        display_result = dict(ok=False, code='pending_delete') if self._service_pending_delete else result
+        message, detail = _service_display(display_result)
+        self._service.set_text(message)
+        self._service_info.set_text(detail)
+        self._service_list.set_text(_service_whitelist_display(display_result))
+
     async def refresh(self):
         """Update local snapshots and query SCM without changing the service."""
         if self._closed or self._busy:
@@ -1068,19 +1098,7 @@ class DefensePage:
             self._service_list.set_text('服务实际名单：正在查询…')
             result = await run.io_bound(service_status)
             if not self._closed:
-                self._service_result = result
-                if isinstance(result, dict) and result.get('code') == 'pending_delete':
-                    self._service_pending_delete = True
-                elif (self._service_pending_delete and isinstance(result, dict)
-                      and result.get('code') == 'not_installed' and result.get('ok') is False):
-                    self._service_pending_delete = False
-                    self._service_action_status.set_text('已确认服务不再注册。')
-                self._update_service_buttons()
-                display_result = dict(ok=False, code='pending_delete') if self._service_pending_delete else result
-                message, detail = _service_display(display_result)
-                self._service.set_text(message)
-                self._service_info.set_text(detail)
-                self._service_list.set_text(_service_whitelist_display(display_result))
+                self._display_service_result(result)
             await self.refresh_background()
         finally:
             self._busy = False

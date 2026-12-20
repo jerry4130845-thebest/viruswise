@@ -179,8 +179,69 @@ def _io(connection, commands, replies):
             replies.put_nowait(exc)
 
 
+class _QuickMeter:
+    """Sample the desktop tree in the parent. Never let counters gate a scan."""
+    def __init__(self, profile, pid):
+        self.profile = profile
+        self.pid = pid
+        self.last = {}
+        self.start = self.previous = time.monotonic()
+        self.samples = []
+        self.cpu = 0.0
+        self.next = 0
+
+    def sample(self, *, ready=False, final=False):
+        now = time.monotonic()
+        if not ready and not final and now < self.next:
+            return
+        self.next = now + 1
+        try:
+            import psutil
+            parent = psutil.Process()
+            rss = private = 0
+            current = {}
+            for proc in [parent, *parent.children(recursive=True)]:
+                try:
+                    with proc.oneshot():
+                        memory = proc.memory_info()
+                        used = sum(proc.cpu_times()[:2])
+                        key = (proc.pid, proc.create_time())
+                except psutil.Error:
+                    continue
+                current[key] = used
+                rss += memory.rss
+                private += memory.private
+                if proc.pid == self.pid:
+                    self.profile["worker_commit_peak"] = memory.peak_pagefile
+                if ready and proc.pid == self.pid:
+                    self.profile.update(idle_rss=memory.rss, idle_private=memory.private)
+            headroom = _headroom()
+            if headroom is not None:
+                for name, value in zip(("free_ram", "free_commit"), headroom):
+                    self.profile.setdefault(name, value)
+                    low = "min_" + name
+                    self.profile[low] = min(value, self.profile.get(low, value))
+            for name, value in (("tree_rss", rss), ("tree_private", private)):
+                self.profile[name] = max(value, self.profile.get(name, 0))
+            if self.last:
+                delta = sum(max(0, v - self.last.get(k, v)) for k, v in current.items())
+                self.cpu += delta
+                if now - self.previous >= .5:
+                    self.samples.append(100 * delta / (now - self.previous) / (os.cpu_count() or 1))
+            self.last, self.previous = current, now
+            if final and now > self.start:
+                self.profile.update(cpu_s=round(self.cpu, 2),
+                                    cpu_avg=round(100 * self.cpu / (now - self.start) / (os.cpu_count() or 1), 1))
+                if self.samples:
+                    ordered = sorted(self.samples)
+                    self.profile.update(cpu_p95=round(ordered[math.ceil(.95 * len(ordered)) - 1], 1),
+                                        cpu_peak=round(ordered[-1], 1))
+        except Exception:
+            self.profile["sample_error"] = True
+
+
 @contextmanager
-def worker(deadline, cancel_event, *, boost=False):
+def worker(deadline, cancel_event, *, boost=False, profile=None):
     """Yield a serial exchange callable; None receives one additional JSON frame."""
     _check(deadline, cancel_event)
     if os.name != 'nt':
@@ -191,6 +252,7 @@ def worker(deadline, cancel_event, *, boost=False):
     width = 0
     next_sample = 0.0
     boost = boost is True
+    meter = None
 
     def exchange(request):
         nonlocal failed, width, next_sample, job_limit
@@ -220,12 +282,19 @@ def worker(deadline, cancel_event, *, boost=False):
             try:
                 result = replies.get(timeout=.05)
             except queue.Empty:
+                if meter is not None:
+                    meter.sample()
                 if not io.is_alive() and replies.empty():
                     raise OSError('ClamAV worker disconnected')
                 continue
             _check(deadline, cancel_event)
             if isinstance(result, Exception):
                 raise OSError('ClamAV worker communication failed') from result
+            if meter is not None:
+                ready = request is not None and request.get('op') == 'prepare'
+                if ready:
+                    profile['ready_ms'] = int((time.monotonic() - meter.start) * 1000)
+                meter.sample(ready=ready)
             if live_limit is not None and width and 'active' in result and time.monotonic() >= next_sample:
                 next_sample = time.monotonic() + .5
                 job_limit = _adjust(job, process.sentinel, job_limit, width, result)
@@ -252,6 +321,9 @@ def worker(deadline, cancel_event, *, boost=False):
         except Exception as exc:
             raise OSError('Unable to contain ClamAV worker') from exc
         _check(deadline, cancel_event)
+        if profile is not None:
+            meter = _QuickMeter(profile, process.pid)
+            meter.sample()
         try:
             io = threading.Thread(target=_io, args=(parent, commands, replies),
                                   daemon=True, name='ClamAV worker pipe')
@@ -261,6 +333,8 @@ def worker(deadline, cancel_event, *, boost=False):
         yield exchange
     finally:
         failed = True
+        if meter is not None:
+            meter.sample(final=True)
         if io is not None and io.is_alive():
             with suppress(queue.Full):
                 commands.put_nowait(_CLOSE)

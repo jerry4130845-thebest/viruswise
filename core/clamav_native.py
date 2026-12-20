@@ -163,14 +163,21 @@ class Engine:
             self._check(lib.cl_engine_set_num(engine, field, value))
         lib.cl_engine_set_clcb_virus_found(engine, _found)
         count = _U()
+        self.verify_ms = self.load_ms = 0
         for db in self._databases:
             path = db.encode('utf-8')
             # Require a detached CA-verified signature, not a legacy CVD MD5 fallback.
+            started = time.monotonic_ns()
             self._check(lib.cl_cvdverify_ex(path, certs, 0x400000))  # CL_DB_FIPS_LIMITS
+            self.verify_ms += (time.monotonic_ns() - started) // 1_000_000
+            started = time.monotonic_ns()
             self._check(lib.cl_load(path, engine, c.byref(count), _DB_FLAGS))
+            self.load_ms += (time.monotonic_ns() - started) // 1_000_000
         if not count.value:
             raise RuntimeError('empty database')
+        started = time.monotonic_ns()
         self._check(lib.cl_engine_compile(engine))
+        self.compile_ms = (time.monotonic_ns() - started) // 1_000_000
         self.signatures = count.value
 
     def __exit__(self, *exc):
