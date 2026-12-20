@@ -1,0 +1,84 @@
+name: VirusWise website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: viruswise-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci
+      - run: ./node_modules/.bin/tsc --noEmit
+      - run: npm run build
+      - name: Verify the built site under its project path
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          test -s dist/images/paper-texture.jpg
+          test -s dist/images/octopus.png
+          if grep -qF /src/main.tsx dist/index.html; then exit 1; fi
+          mkdir -p "$RUNNER_TEMP/site"
+          ln -s "$PWD/dist" "$RUNNER_TEMP/site/viruswise"
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8765/viruswise/ -o /dev/null
+          google-chrome --headless --disable-gpu --dump-dom http://127.0.0.1:8765/viruswise/ > "$RUNNER_TEMP/rendered.html"
+          grep -Fq '<h1>有程序在删文件？' "$RUNNER_TEMP/rendered.html"
+          grep -Fq 'id="download"' "$RUNNER_TEMP/rendered.html"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy the verified artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Check the live page renders beyond the HTML shell
+        env:
+          SITE: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if google-chrome --headless --disable-gpu --dump-dom "${SITE%/}/?build=${GITHUB_SHA}" > "$RUNNER_TEMP/live.html" &&
+               grep -Fq '<h1>有程序在删文件？' "$RUNNER_TEMP/live.html" &&
+               grep -Fq 'id="download"' "$RUNNER_TEMP/live.html"; then exit 0; fi
+            sleep 8
+          done
+          echo "::error::Published page did not render the expected content"
+          exit 1

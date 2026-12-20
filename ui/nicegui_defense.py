@@ -97,7 +97,7 @@ def _service_action_message(action, result):
                 'not_installed': '未安装服务。',
                 'already_manual': '服务已经设为手动启动；未启动服务。',
                 'manual_configured': '已设为手动启动；未启动服务。',
-                'service_running': 'Windows 报告服务正在运行；已提交当前账户的桌面名单快照，未获载入或生效确认。',
+                'service_running': '服务已启动。已提交当前账户的白名单，尚未确认是否生效。',
                 'already_running': '服务已在运行；没有提交桌面名单或重新启动。',
                 'stopped': '服务已停止。', 'already_stopped': '服务已停止；未发送停止请求。',
                 'desktop_baseline_empty': '桌面白名单为空；请先添加文件或录制名单，未启动服务。',
@@ -127,6 +127,38 @@ def _service_action_message(action, result):
                 code, '无法确认服务操作结果；请刷新后检查，不要直接重试。')
 
 
+def display_service_status():
+    """Keep live file protection separate from boot whitelist readiness."""
+    result = service_status()
+    if (not isinstance(result, dict) or result.get('ok') is not True
+            or result.get('deployment_matches') is not True or result.get('service_state') != 'running'
+            or result.get('readiness') in ('delay_waiting', 'powershell')):
+        return result
+    try:
+        from core.defense_pause_protocol import desktop_defense_history
+        history = service_query(desktop_defense_history)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return result
+    if not isinstance(history, dict):
+        return result
+    state = history.get('file_state', '')
+    flags = {'observing_etw_running_d': '批量删除', 'observing_etw_running_m': '批量修改',
+             'observing_etw_running_dm': '批量删除和修改'}.get(state)
+    if flags:
+        return dict(result, file_guard_active=flags)
+    if state.startswith('observing_etw_degraded') or state.startswith('interrupted'):
+        return dict(result, monitor_note='文件监控部分功能受限')
+    if state.startswith('failed'):
+        return dict(result, monitor_note='文件监控启动失败')
+    if state.startswith('observing_etw_stopped'):
+        return dict(result, monitor_note='批量暂停不可用')
+    if state.startswith('observing'):
+        return dict(result, monitor_note='文件监控中，尚未确认批量暂停可用')
+    if history.get('process_state') == 'monitoring':
+        return dict(result, monitor_note='正在监控进程活动')
+    return result
+
+
 def _service_display(result):
     unknown = '无法确认 Windows 防御服务状态'
     if not isinstance(result, dict):
@@ -141,13 +173,16 @@ def _service_display(result):
             message = '服务已就绪：已授权账户的 PowerShell 规则防护'
         elif result.get('readiness') == 'delay_waiting':
             message = '服务正在运行，正在等待防护延迟结束'
+        elif result.get('file_guard_active'):
+            message = f"文件保护已生效：可暂停{result['file_guard_active']}"
+        elif result.get('monitor_note'):
+            message = '服务运行中 · ' + result['monitor_note']
         else:
-            message = '服务正在运行，尚未确认防护就绪'
+            message = '服务正在运行，暂未收到防护就绪信息'
     else:
         message = _SERVICE_STATES.get(state, unknown)
     mode = _STARTUP_MODES.get(result.get('startup_mode'), '未确认')
-    cli = {True: '已启用', False: '已禁用'}.get(result.get('cli_enabled'), '未确认')
-    detail = f'启动方式：{mode} · 服务 CLI：{cli}'
+    detail = f'启动方式：{mode}'
     if result.get('deployment_matches') is False:
         detail += ' · 服务指向其他部署，当前窗口只可查看状态。'
     elif result.get('deployment_matches') is not True:
@@ -172,7 +207,7 @@ def _service_whitelist_display(result):
             return prefix + '已验证独立开机名单；文件处置资格请查看后台防御状态。'
         if result.get('readiness') == 'delay_waiting':
             return prefix + '已验证独立开机名单，正在等待防护延迟结束，尚未生效。'
-    return prefix + '没有可验证的生效名单；服务运行或启动中不代表名单已生效。'
+    return prefix + '暂时无法确认哪份白名单已生效。'
 
 
 def _initial_folders():
@@ -225,15 +260,16 @@ def _history_display(snapshot):
             continue
         rows.append(dict(id=index, kind=_FILE_EVENTS.get(kind, '其他文件活动'), time=when, count=count))
     summary = f'显示 {len(rows)} 条近期文件事件。' if rows else '暂无文件事件。'
-    summary += f' 服务报告丢弃 {dropped} 条事件。'
+    if dropped:
+        summary += f' 有 {dropped} 条事件未能记录。'
     if len(events) > _HISTORY_LIMIT:
         summary += f' 仅显示最近 {_HISTORY_LIMIT} 条。'
     base, _, observer = file_state.partition('_etw_')
     label = _FILE_STATES.get(base, '未确认')
-    etw = {'running': '运行中', 'degraded': '降级', 'stopped': '已停止', 'starting': '启动中'}
+    etw = {'running': '运行中', 'degraded': '部分功能受限', 'stopped': '已停止', 'starting': '启动中'}
     if observer:
         phase, _, mode = observer.partition('_')
-        label += ' · ETW：' + etw.get(phase, '未确认')
+        label += ' · 文件监控：' + etw.get(phase, '未确认')
         mode = mode if base == 'observing' and phase in ('running', 'degraded') else ''
         label += ' · ' + {'d': '可暂停批量删除', 'm': '可暂停批量修改',
                           'dm': '可暂停批量删除和修改'}.get(mode, '仅观察')
@@ -335,6 +371,7 @@ class DefensePage:
         self._policy_timer = None
         self._policy_saved = None
         self._policy_new = False
+        self._observe_only = set()
         self._policy_syncing = False
         self._policy_roots = []
         self._policy_files = []
@@ -396,7 +433,6 @@ class DefensePage:
                                             ).props('role=status').classes(_TEXT_STYLE)
             if self._restricted:
                 return
-            ui.label('手动和开机服务均可提供文件活动汇总；实际暂停资格以服务回报为准。').classes(_TEXT_STYLE)
             ui.label('CMD 下载防护使用开机名单的指定来源规则，只针对已核实的高风险 curl 下载；'
                      '手动启动不加载开机命令规则。').classes(_TEXT_STYLE)
             self._history_summary = ui.label().props('role=status').classes(_TEXT_STYLE)
@@ -440,12 +476,12 @@ class DefensePage:
 
     def _render_policy(self):
         with ui.expansion('受保护文件（夹）', icon='folder_special', value=False).classes('vw-card w-full min-w-0 gap-3'):
-            ui.label('机器级策略；更改需要管理员权限。改动会自动保存，下次服务启动时生效，不会自动重启。').classes(_TEXT_STYLE)
+            ui.label('此设置对整台电脑生效，需要管理员权限。更改会自动保存，下次启动防御服务时生效。').classes(_TEXT_STYLE)
             if self._restricted:
                 ui.label('当前会话不能编辑受保护文件策略。').classes(_TEXT_STYLE)
                 return
             ui.label(f'最多 {_MAX_POLICY_ROOTS} 个本地文件或文件夹。'
-                     '没有保护目标或未选择任何活动时，文件观察不会启动。').classes(_TEXT_STYLE)
+                     '请至少添加一个保护目标，并选择要监控的活动。').classes(_TEXT_STYLE)
             self._policy_status = ui.label('尚未读取策略。').props('role=status').classes(_TEXT_STYLE)
             self._policy_root_list = ui.column().classes('w-full min-w-0 gap-1')
             with ui.row().classes('flex-wrap gap-2'):
@@ -455,16 +491,15 @@ class DefensePage:
                 self._default_save = ui.button('保存首次选择', on_click=self._save_policy).props(_ACTION_STYLE)
                 self._policy_reload = ui.button('重新读取（放弃未保存更改）', on_click=self._load_policy).props(_ACTION_STYLE)
             with ui.row().classes('flex-wrap items-center gap-3'):
-                self._policy_delete = ui.checkbox('观察删除活动', on_change=self._policy_changed)
-                self._policy_modify = ui.checkbox('观察修改活动', on_change=self._policy_changed)
-            ui.label('以下是真实暂停授权，默认关闭，验收前仅限隔离环境验证。只允许对授权账号从资源管理器直接启动、'
-                     '身份可核实且不在白名单中的程序处置。30 秒无人响应自动恢复，操作可能继续。').classes(_TEXT_STYLE)
-            with ui.row().classes('flex-wrap items-center gap-3'):
-                self._enforce_delete = ui.switch('授权暂停批量删除', value=False, on_change=self._policy_changed)
-                self._enforce_modify = ui.switch('授权暂停批量修改', value=False, on_change=self._policy_changed)
-                self._revoke_both = ui.button('关闭两项授权', on_click=self._revoke_policy).props(_ACTION_STYLE)
-            ui.label('授权绑定当前管理员账号。如需改动他人已授权的策略，请先关闭两项授权，待保存成功后再修改。'
-                     '同一进程在窗口内按不同路径计数，删除和修改独立达标，不要求积分。').classes(_TEXT_STYLE)
+                self._policy_delete = ui.checkbox('监控删除活动', on_change=self._policy_changed)
+                self._policy_modify = ui.checkbox('监控修改活动', on_change=self._policy_changed)
+                self._stop_monitoring = ui.button('停止两项监控', on_click=self._stop_both).props(_ACTION_STYLE)
+            self._legacy_note = ui.label().classes(_TEXT_STYLE)
+            self._upgrade_watch = ui.button('为仅监控的项目启用暂停', on_click=self._upgrade_policy).props(_ACTION_STYLE)
+            ui.label('新开启的监控默认会在达到阈值时尝试暂停程序。仅限授权账户从资源管理器直接启动、身份可核实且不在白名单中的程序。'
+                     '30 秒内未处理，程序会自动恢复，可能继续删除或修改文件。').classes(_TEXT_STYLE)
+            ui.label('如需更换授权账户，请先停止两项监控并等待保存。'
+                     '在设定时间内，同一进程删除或修改的不同文件数达到对应阈值即可触发暂停，无需累计积分。').classes(_TEXT_STYLE)
             with ui.row().classes('flex-wrap items-center gap-3'):
                 self._policy_threshold = ui.number('批量删除阈值（个）', value=5, min=1, max=_MAX_BATCH_THRESHOLD,
                                                    step=1, on_change=self._policy_changed)
@@ -482,10 +517,13 @@ class DefensePage:
         self._update_service_buttons()
         self._default_save.set_visibility(self._policy_new)
         self._default_save.set_enabled(enabled)
-        scoped = enabled and bool(self._policy_roots or self._policy_files)
-        self._revoke_both.set_enabled(enabled and bool(self._enforce_delete.value or self._enforce_modify.value))
-        self._enforce_delete.set_enabled(scoped and self._policy_delete.value is True)
-        self._enforce_modify.set_enabled(scoped and self._policy_modify.value is True)
+        self._stop_monitoring.set_enabled(enabled and bool(self._policy_delete.value or self._policy_modify.value))
+        legacy = '、'.join(label for kind, label in (('delete', '删除'), ('modify', '修改'))
+                          if kind in self._observe_only)
+        self._legacy_note.set_text(f'沿用旧设置：{legacy}活动仅监控，不暂停程序。')
+        self._legacy_note.set_visibility(bool(legacy))
+        self._upgrade_watch.set_visibility(bool(legacy))
+        self._upgrade_watch.set_enabled(enabled and bool(self._policy_roots or self._policy_files))
         self._policy_reload.set_enabled(self._session_available() and not self._policy_busy)
         self._policy_add.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
         self._policy_add_file.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
@@ -529,8 +567,9 @@ class DefensePage:
         try:
             self._policy_delete.set_value(watch_delete)
             self._policy_modify.set_value(watch_modify)
-            self._enforce_delete.set_value(enforce_delete)
-            self._enforce_modify.set_value(enforce_modify)
+            self._observe_only = {kind for kind in ('delete', 'modify')
+                                  if not self._policy_new and (roots or files) and result['watch_' + kind]
+                                  and not result.get('enforce_' + kind, False)}
             self._policy_threshold.set_value(threshold)
             self._policy_modify_threshold.set_value(modify_threshold)
             self._policy_window_seconds.set_value(window_seconds)
@@ -555,8 +594,8 @@ class DefensePage:
         try:
             result, initial = await run.io_bound(_read_policy_draft)
             if not self._closed:
-                self._apply_policy(result)
                 self._policy_new = initial
+                self._apply_policy(result)
                 self._policy_status.set_text('首次建议范围，尚未保存。可增删，或点击“保存首次选择”。' if initial
                                              else '已读取保存的文件策略。')
         except (ImportError, OSError, RuntimeError, ValueError, TypeError):
@@ -612,13 +651,18 @@ class DefensePage:
             self._update_policy_controls()
             self._policy_changed()
 
-    def _revoke_policy(self):
+    def _upgrade_policy(self):
+        if self._can_edit_policy() and self._observe_only:
+            self._observe_only.clear()
+            self._policy_changed()
+
+    def _stop_both(self):
         if not self._can_edit_policy():
             return
         self._policy_syncing = True
         try:
-            self._enforce_delete.set_value(False)
-            self._enforce_modify.set_value(False)
+            self._policy_delete.set_value(False)
+            self._policy_modify.set_value(False)
         finally:
             self._policy_syncing = False
         self._policy_changed()
@@ -628,14 +672,10 @@ class DefensePage:
             return
         if self._policy_timer is not None:
             self._policy_timer.cancel()
-        self._policy_syncing = True
-        try:
-            for watch, switch in ((self._policy_delete, self._enforce_delete),
-                                  (self._policy_modify, self._enforce_modify)):
-                if watch.value is not True or not (self._policy_roots or self._policy_files):
-                    switch.set_value(False)
-        finally:
-            self._policy_syncing = False
+        if not self._policy_delete.value:
+            self._observe_only.discard('delete')
+        if not self._policy_modify.value:
+            self._observe_only.discard('modify')
         self._update_policy_controls()
         self._policy_status.set_text('有改动，正在等待自动保存…')
         with self._client:
@@ -661,10 +701,11 @@ class DefensePage:
                 or type(watch_delete) is not bool or type(watch_modify) is not bool):
             self._policy_status.set_text('删除和修改阈值须为 1–512 的整数，统计窗口须为 1–60 秒的整数。')
             return
+        scoped = bool(self._policy_roots or self._policy_files)
         draft = dict(roots=list(self._policy_roots), files=list(self._policy_files),
                      watch_delete=watch_delete, watch_modify=watch_modify, threshold=int(threshold),
-                     enforce_delete=watch_delete and self._enforce_delete.value is True,
-                     enforce_modify=watch_modify and self._enforce_modify.value is True,
+                     enforce_delete=scoped and watch_delete and 'delete' not in self._observe_only,
+                     enforce_modify=scoped and watch_modify and 'modify' not in self._observe_only,
                      modify_threshold=int(modify_threshold), window_seconds=int(window_seconds))
         if not self._policy_new and draft == self._policy_saved:
             self._policy_status.set_text('已保存文件策略。')
@@ -772,7 +813,7 @@ class DefensePage:
             'install': '为当前部署安装 Windows 防御服务？只注册为手动启动，不会启动服务，也不会覆盖同名服务。',
             'uninstall': '卸载已停止的 Windows 防御服务？只移除当前部署的服务注册，不删除文件、白名单或策略。',
             'enable': '允许手动启动此服务？这不会设置开机自启，也不会启动服务。',
-            'start': '用当前 Windows 账户名单快照启动服务？已授权且通过核验的行为可触发暂停；不更改开机名单。',
+            'start': '使用当前账户已保存的白名单启动服务？已授权且通过核验的行为可触发暂停；不更改开机名单。',
             'stop': '停止服务？后台文件和进程监控将停止。',
         }[action]
         self._service_busy = True
@@ -817,7 +858,7 @@ class DefensePage:
                 self._service_action_status.set_text('上次操作：' + _service_action_message(action, result))
         except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
             if not self._closed:
-                self._service_action_status.set_text('上次操作：未取得操作回执，请以上方 Windows 服务状态为准。')
+                self._service_action_status.set_text('上次操作：无法确认操作结果，请以上方 Windows 服务状态为准。')
         finally:
             try:
                 if not self._closed:
@@ -837,8 +878,8 @@ class DefensePage:
     def _render_whitelist(self):
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             _heading('verified_user', '桌面本地白名单')
-            ui.label('选文件、录制和移除只改当前 Windows 账户的桌面名单。手动启动会提交当时已保存的快照，'
-                     '不会即时更新运行中的服务、发布开机名单或改变扫描结果。').classes(_TEXT_STYLE)
+            ui.label('这里的修改只对当前账户有效。手动启动服务时会提交已保存的白名单。'
+                     '修改不会影响正在运行的服务、开机白名单或病毒扫描结果。').classes(_TEXT_STYLE)
             ui.label('当前会话不能修改名单。' if self._restricted else
                      '普通权限可编辑本人名单；服务操作权限由 Windows 单独判定。').classes(_TEXT_STYLE)
             self._service_list = ui.label('服务实际名单：尚未查询。').props('role=status').classes(_TEXT_STYLE)
@@ -1096,7 +1137,7 @@ class DefensePage:
             self._service.set_text('正在查询…')
             self._service_info.set_text('')
             self._service_list.set_text('服务实际名单：正在查询…')
-            result = await run.io_bound(service_status)
+            result = await run.io_bound(display_service_status)
             if not self._closed:
                 self._display_service_result(result)
             await self.refresh_background()

@@ -154,7 +154,7 @@ function InspectUpgradeService: Boolean;
 var M, H: THandle; E: Integer;
 begin
   Result := False;
-  if VWSChanged or not IsMachineMode or not UpgradeApproved then VWSReject('inspect.guard');
+  if VWSChanged or not IsMachineMode or WizardSilent then VWSReject('inspect.guard');
   VWSInspected := False;
   M := WinOpenSCM(0, 0, 1);
   if M = 0 then VWSError('inspect.manager', DLLGetLastError);
@@ -217,18 +217,45 @@ begin
   VWSError(Phase + '.gone.timeout', 1460);
 end;
 
+{ Keep the service registration intact until exclusive inventory checks pass. }
+procedure StopForUpgradeLock;
+var M, H: THandle; Info: TVWSStatus;
+begin
+  if not VWSInspected or VWSChanged or (VWSOld.State <> 4) or UpgradeApproved or
+     not IsMachineMode or WizardSilent then VWSReject('prestop.guard');
+  M := WinOpenSCM(0, 0, 1);
+  if M = 0 then VWSError('prestop.manager', DLLGetLastError);
+  try
+    H := WinOpenService(M, ProductService, $35);
+    if H = 0 then VWSError('prestop.open', DLLGetLastError);
+    try
+      if VWSRecheck(H) <> 4 then VWSReject('prestop.state');
+      if not VWSControl(H, 1, Info) then VWSError('prestop.stop', DLLGetLastError);
+      VWSChanged := True;
+      VWSWait(H, 1, 3);
+      if VWSRecheck(H) <> 1 then VWSReject('prestop.stopped');
+      Log('[VW-UPGRADE] service.stopped before exclusive lock');
+    finally
+      WinCloseService(H);
+    end;
+  finally
+    WinCloseService(M);
+  end;
+end;
+
 procedure RemoveUpgradeService;
 var M, H: THandle; Info: TVWSStatus;
 begin
-  if not VWSInspected or VWSChanged or not UpgradeApproved then VWSReject('remove.guard');
+  if not VWSInspected or VWSDeleted or not UpgradeApproved or (UpgradeLock = 0) then
+    VWSReject('remove.guard');
   M := WinOpenSCM(0, 0, 3);
   if M = 0 then VWSError('remove.manager', DLLGetLastError);
   try
     H := WinOpenService(M, ProductService, $10035);
     if H = 0 then VWSError('remove.open', DLLGetLastError);
     try
-      if VWSRecheck(H) <> VWSOld.State then VWSReject('remove.initial-state');
-      if VWSOld.State = 4 then begin
+      if not VWSChanged and (VWSRecheck(H) <> VWSOld.State) then VWSReject('remove.initial-state');
+      if not VWSChanged and (VWSOld.State = 4) then begin
         if not VWSControl(H, 1, Info) then VWSError('remove.stop', DLLGetLastError);
         VWSChanged := True;
         VWSWait(H, 1, 3);
@@ -301,6 +328,9 @@ begin
       if VWSState(H) = 2 then VWSWait(H, 4, 2);
       State := VWSRecheck(H);
       if (VWSOld.State = 4) and (State = 1) then begin
+        { The packaged service takes a shared application lease at startup. }
+        ReleaseUpgradeLock;
+        Log('[VW-UPGRADE] service.restart after unlock');
         { SCM boot policy only; never synthesize the desktop user's handoff. }
         if not VWSStart(H, 0, 0) then VWSError('restore.start', DLLGetLastError);
         VWSWait(H, 4, 2);

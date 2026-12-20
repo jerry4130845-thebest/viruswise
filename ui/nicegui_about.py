@@ -145,7 +145,7 @@ class AboutPanel:
                 self._external_button('B 站空间', _BILIBILI_URL)
             ui.separator()
             ui.label('检查更新').classes('text-base font-semibold')
-            ui.label('手动下载到用户目录下的 Downloads，校验大小和 SHA-256 后只读检查服务。安装版可确认后运行安装器；不验证发布者签名。').classes('vw-muted text-sm')
+            ui.label('更新包会保存到「下载」文件夹。下载后会校验大小和 SHA-256，不验证发布者签名。安装版可在确认后启动安装向导。').classes('vw-muted text-sm')
             self._check_button = ui.button('检查更新', icon='update', on_click=self._manual_check).props('no-caps rounded')
             self._status = ui.label('尚未检查。').classes('vw-muted text-sm').props('role=status')
             for channel, label in _CHANNEL_NAMES.items():
@@ -328,8 +328,10 @@ class AboutPanel:
             if not scope:
                 return
             mode = '全机' if scope == 'machine' else '仅当前用户'
+            notice = ('全机覆盖时，安装向导会在你确认后停止正在运行的本部署服务，默认在更新后恢复原状态。'
+                      if scope == 'machine' else '')
             self._install_prompt.set_text(f'确认更新到 {label}（{mode}）？{service}。将退出 VirusWise 并打开安装向导。'
-                                          '更新成功后自动重开。')
+                                          f'{notice}更新成功后自动重开。')
             if await self._install_dialog is not True or self._stopping or cancel.is_set():
                 return
             self._download_status.set_text('正在锁定并复验安装包…')

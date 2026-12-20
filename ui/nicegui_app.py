@@ -2,16 +2,16 @@
 import asyncio
 import sys
 from collections import deque
+from contextlib import suppress
 from queue import Empty, SimpleQueue
 
+import psutil
 from nicegui import app, ui
-
-from core.defense_control import status_for_ui
 
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
-from ui.nicegui_defense import DefensePage, SecurityHistoryPage, _service_display
+from ui.nicegui_defense import DefensePage, SecurityHistoryPage, _service_display, display_service_status
 from ui.nicegui_defense_alert import DefenseAlert
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
@@ -24,6 +24,60 @@ from ui.nicegui_tools import ToolsPage
 from ui.nicegui_vt import VirusTotalPage
 from utils.logging import clear_event_sink, main_log, set_event_sink
 from versions import CURRENT_VERSION
+
+
+def _resource_sample():
+    """Measure activity, not disk capacity. Run off the UI thread."""
+    import time
+    values = {}
+    query = counter = None
+    try:
+        with suppress(Exception):
+            import win32pdh as pdh
+            query = pdh.OpenQuery()
+            path = pdh.MakeCounterPath((None, 'PhysicalDisk', '_Total', None, -1, '% Idle Time'))
+            counter = pdh.AddEnglishCounter(query, path)
+            pdh.CollectQueryData(query)
+        start = time.monotonic()
+        with suppress(psutil.Error, OSError):
+            values['CPU'] = psutil.cpu_percent(interval=.25)
+        with suppress(psutil.Error, OSError):
+            values['内存'] = psutil.virtual_memory().percent
+        if counter is not None and time.monotonic() - start >= .2:
+            with suppress(Exception):
+                pdh.CollectQueryData(query)
+                _, idle = pdh.GetFormattedCounterValue(counter, pdh.PDH_FMT_DOUBLE)
+                values['磁盘'] = max(0, min(100, 100 - idle))
+    finally:
+        if query is not None:
+            with suppress(Exception):
+                pdh.CloseQuery(query)
+    return values
+
+
+def _resource_card(values):
+    high = [name for name, limit in (('CPU', 85), ('内存', 85), ('磁盘', 90))
+            if values.get(name, 0) >= limit]
+    title = '、'.join(high) + '占用高' if high else ('资源占用正常' if len(values) == 3 else '资源占用')
+    detail = ' · '.join(f'{name} {value:.0f}%' for name, value in values.items())
+    return title, detail or '暂时无法读取'
+
+
+def _home_protection(result):
+    message, _ = _service_display(result)
+    if result.get('ok') is not True:
+        return '未安装防御服务' if result.get('code') == 'not_installed' else '无法确认保护状态', message
+    state = result.get('service_state')
+    if state != 'running':
+        return {'stopped': '保护未开启', 'paused': '保护已暂停', 'start_pending': '保护启动中',
+                'stop_pending': '保护停止中'}.get(state, '保护状态变化中'), message
+    if result.get('deployment_matches') is not True:
+        return '无法确认保护状态', '服务正在运行，但无法确认属于当前安装。'
+    if result.get('readiness') == 'delay_waiting':
+        return '等待保护启动', message
+    if (result.get('ready') is True and result.get('readiness') == 'powershell') or result.get('file_guard_active'):
+        return '保护已生效', message
+    return '服务运行中', message
 
 
 class Desktop:
@@ -59,6 +113,8 @@ class Desktop:
         set_event_sink(self._sink)
         main_log('VirusWise 桌面已启动。')
         self._pump = app.timer(0.15, self._read_logs)
+        self._home_state = ('正在检查保护状态…', '正在查询 Windows 防御服务。')
+        self._home_title = None
         self._last_service_message = None
         self._service_was_ready = False
         self._unhealthy_samples = 0
@@ -72,7 +128,7 @@ class Desktop:
         page = self._defense
         revision = page._service_revision if page is not None else None
         try:
-            result = await asyncio.to_thread(status_for_ui)
+            result = await asyncio.to_thread(display_service_status)
         except (ImportError, OSError, RuntimeError, ValueError):
             result = {}
         if self._stopping:
@@ -90,6 +146,10 @@ class Desktop:
                 message = '服务已延迟-等待中'
             elif state == 'stopped' and result.get('startup_mode') == 'delayed':
                 message = '服务未运行 · 已设置延迟自启'
+        self._home_state = _home_protection(result)
+        if self._home_title is not None:
+            self._home_title.set_text(self._home_state[0])
+            self._home_note.set_text(self._home_state[1])
         if page is not None and page is self._defense:
             page.accept_service_poll(result, revision)
         if message != self._last_service_message:
@@ -97,7 +157,7 @@ class Desktop:
             main_log(t(message))
         # A failed query, startup grace period or different deployment is not an outage.
         if result.get('ok') is True and result.get('deployment_matches') is True:
-            if state == 'running' and result.get('ready') is True:
+            if state == 'running' and (result.get('ready') is True or result.get('file_guard_active')):
                 self._service_was_ready = True
                 self._unhealthy_samples = 0
             elif state == 'stopped' or (state == 'running' and result.get('ready') is False
@@ -222,6 +282,7 @@ class Desktop:
                     settings_page = SettingsPage(open_scan=lambda: navigate('scan', 'vt'),
                                                  on_saved=self._vt.refresh_key_status,
                                                  on_popup_preview=popup_preview.show,
+                                                 on_developer_change=self._scan.set_developer_mode,
                                                  restricted_reason=self._restricted_reason)
                     with settings_card('主动防御设置', icon='security'), settings_card_body():
                         self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
@@ -261,6 +322,7 @@ class Desktop:
                 return
             previous = current_page
             current_page = name
+            self._home_active = name == 'home'
             navigation_id += 1
             visit = navigation_id
             if previous is not None:
@@ -342,23 +404,39 @@ class Desktop:
         ui.notify('未获得管理员授权，手动扫描与隔离功能已禁用。',
                   type='warning', position='bottom-right', timeout=6500, close_button='关闭')
 
+    async def _refresh_resources(self):
+        if self._stopping or not self._home_active:
+            return
+        try:
+            values = await asyncio.to_thread(_resource_sample)
+        except Exception:
+            values = {}
+        if not self._stopping and self._home_active:
+            title, detail = _resource_card(values)
+            self._resource_title.set_text(title)
+            self._resource_detail.set_text(detail)
+
     def _render_home(self, open_scan):
+        self._home_active = True
         with ui.card().classes('vw-card vw-hero gap-3'):
             ui.label('本机安全工作台').classes('vw-kicker')
-            ui.label('扫描这台电脑').classes('vw-title')
-            ui.label('用 ClamAV 离线检查本机文件，结果留在本机。').classes('vw-muted text-base')
+            self._home_title = ui.label(self._home_state[0]).classes('vw-title')
+            self._home_note = ui.label(self._home_state[1]).classes('vw-muted text-base')
             ui.button('打开病毒扫描', icon='arrow_forward', on_click=open_scan).props('rounded unelevated no-caps').classes('mt-2 px-4')
         with ui.element('div').classes('vw-pills'):
             for icon, label, detail in (
                 ('computer', '仅在本机', '独立桌面窗口'),
                 ('shield', 'ClamAV', '离线扫描引擎'),
-                ('visibility', '默认只报告', '自动隔离需在设置中确认开启'),
+                ('memory', '资源占用', '正在读取…'),
             ):
                 with ui.column().classes('vw-pill gap-1'):
                     with ui.row().classes('items-center gap-2'):
                         ui.icon(icon, size='19px').classes('text-primary')
-                        ui.label(label).classes('font-semibold')
-                    ui.label(detail).classes('vw-muted text-sm')
+                        heading = ui.label(label).classes('font-semibold')
+                    note = ui.label(detail).classes('vw-muted text-sm')
+                    if icon == 'memory':
+                        self._resource_title, self._resource_detail = heading, note
+        ui.timer(5, self._refresh_resources, immediate=True)
         with ui.card().classes('vw-card gap-2'):
             with ui.row().classes('items-center gap-2'):
                 ui.icon('notes', size='21px').classes('text-primary')

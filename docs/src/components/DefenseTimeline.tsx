@@ -1,152 +1,67 @@
-import { FileTag, Icon, RiskBadge } from "./bits";
+import { useEffect, useState } from "react";
+import { Icon } from "./bits";
 
-const STAGES = [
-  {
-    num: "01",
-    title: "观察新进程",
-    desc: "记录进程名、来源路径、父进程和启动时间，只做记录，不先下结论。",
-    items: ["进程名与来源路径", "父进程与启动时间"],
-  },
-  {
-    num: "02",
-    title: "结合白名单和行为评分判断",
-    desc: "已在白名单里的直接放行；不在白名单的，按行为线索累积分值。",
-    items: ["白名单命中 → 放行", "未命中 → 按行为评分排序"],
-  },
-  {
-    num: "03",
-    title: "按风险记录、提醒或处置",
-    desc: "低风险只写入日志，中风险弹出提醒，高风险才考虑阻断，处置权仍在你手上。",
-    items: ["记录 / 提醒 / 处置", "每条结论都可回看"],
-  },
-];
+type Phase = "paused" | "waiting" | "released" | "expired";
+
+// The illustrated files and process are local examples, never system data.
+function Folder() {
+  return <svg className="folder-art" viewBox="0 0 420 210" aria-hidden="true">
+    <defs>
+      <linearGradient id="face" x2="0.3" y2="1"><stop stopColor="#58cab9"/><stop offset="1" stopColor="#078376"/></linearGradient>
+      <pattern id="lines" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><path stroke="#fff" opacity=".28" d="M0 0v5"/></pattern>
+    </defs>
+    <g transform="rotate(-7 210 110)">
+      <path fill="#12635b" stroke="#0c514b" strokeWidth="2" d="M92 159 75 42q-1-10 10-10h76l23 20h136q12 0 12 12l7 104Z"/>
+      <g transform="rotate(14 230 110)">
+        <rect x="159" y="11" width="145" height="147" rx="6" fill="#f9fcf8" stroke="#458d85" strokeWidth="2"/>
+        <path d="M177 32h69m-69 10h101m-101 11h72" stroke="#8cb7ae" strokeWidth="4"/>
+      </g>
+      <path fill="#d6ece5" stroke="#458d85" strokeWidth="2" d="M108 68h204v101H108z"/>
+      <path id="front" fill="url(#face)" stroke="#0b665d" strokeWidth="2" d="M92 171l13-81q2-10 13-10h91l22-15h117q10 0 8 11l-18 98q-2 9-11 9H103q-13 0-11-12Z"/>
+      <use href="#front" fill="url(#lines)" opacity=".12"/>
+      <path d="M120 99h47m-48 9h27" stroke="#ddfff3" strokeWidth="4"/>
+    </g>
+    <g transform="translate(315 57)"><circle r="35" fill="#ffbc55" stroke="#754516" strokeWidth="2"/><circle r="28" fill="none" stroke="#ffe7af" strokeWidth="2"/><path d="M-7-12v24M7-12v24" stroke="#523511" strokeWidth="8"/></g>
+  </svg>;
+}
 
 export default function DefenseTimeline() {
-  return (
-    <div className="border border-rule bg-panel">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-4 py-3 md:px-6">
-        <span className="font-mono text-[11px] tracking-[0.16em] text-graphite uppercase">
-          Process timeline · 进程时间线
-        </span>
-        <span className="font-mono text-[11px] text-mist">主动防御 · 程序运行之后</span>
+  const [phase, setPhase] = useState<Phase>("paused");
+  const [seconds, setSeconds] = useState(30);
+  const [round, setRound] = useState(0);
+  const done = phase === "released" || phase === "expired";
+  useEffect(() => {
+    if (done) return;
+    const deadline = Date.now() + 30000;
+    const timer = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setSeconds(left);
+      if (!left) setPhase("expired");
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [done, round]);
+
+  function replay() {
+    setSeconds(30);
+    setRound(n => n + 1);
+    setPhase("paused");
+  }
+  const title = { paused: "已暂停批量删除", waiting: "等待自动恢复", released: "已放行这一次", expired: "程序已自动恢复" }[phase];
+  return <section className="stage" aria-label="批量删除拦截模拟">
+    <div className="stage-top"><span><i/> 交互演示</span><button onClick={replay}><Icon name="refresh"/>重新演示</button></div>
+    <Folder/>
+    <div className="notice">
+      <div className="notice-head"><span className={done ? "symbol restored" : "symbol"}><Icon name={done ? "arrow" : "alert"}/></span>
+        <h2 aria-live="polite">{title}</h2><span className="timer">{done ? "结束" : `${seconds} 秒`}</span>
       </div>
-
-      {/* 三个阶段 */}
-      <ol className="relative px-4 py-6 md:px-6 md:py-8">
-        <span
-          aria-hidden
-          className="draw-x absolute top-[38px] right-6 left-6 hidden h-px bg-rule md:block"
-        />
-        <div className="grid gap-7 md:grid-cols-3 md:gap-6">
-          {STAGES.map((s, i) => (
-            <li key={s.num} className="relative">
-              <div className="flex items-center gap-3">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center border border-seal bg-seal font-mono text-[11px] font-medium text-paper">
-                  {s.num}
-                </span>
-                {i < STAGES.length - 1 && (
-                  <span
-                    aria-hidden
-                    className="hidden h-px flex-1 bg-rule md:block"
-                  />
-                )}
-              </div>
-              <h4 className="mt-3.5 text-[15.5px] leading-snug font-bold text-ink">
-                {s.title}
-              </h4>
-              <p className="mt-2 text-[13.5px] leading-[1.8] text-graphite">{s.desc}</p>
-              <ul className="mt-3 space-y-1.5">
-                {s.items.map((it) => (
-                  <li
-                    key={it}
-                    className="flex items-start gap-2 font-mono text-[11.5px] text-mist"
-                  >
-                    <Icon name="dash" className="mt-[3px] h-3 w-3 shrink-0" />
-                    {it}
-                  </li>
-                ))}
-              </ul>
-            </li>
-          ))}
-        </div>
-      </ol>
-
-      {/* 示例事件 */}
-      <div className="border-t border-rule bg-paper/70 px-4 py-6 md:px-6">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="font-mono text-[11px] tracking-[0.16em] text-caution uppercase">
-            示例 · Example event
-          </span>
-          <span className="h-px flex-1 bg-rule" />
-        </div>
-
-        <div className="mt-4 border border-caution/45 bg-caution-tint/60">
-          {/* 事件行 */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-caution/35 px-4 py-3">
-            <span className="font-mono text-[12px] text-graphite">14:02:11</span>
-            <RiskBadge level="caution" />
-            <span className="min-w-0 flex-1 font-mono text-[12.5px] break-all text-ink">
-              Downloads / setup.exe → powershell.exe
-            </span>
-          </div>
-
-          {/* 注释引线 */}
-          <div className="relative px-4 py-4 pl-10 md:pl-12">
-            <span
-              aria-hidden
-              className="absolute top-4 bottom-4 left-[18px] w-px bg-caution/50 md:left-[26px]"
-            />
-            <span
-              aria-hidden
-              className="absolute top-[22px] left-[18px] h-px w-3 bg-caution/50 md:left-[26px] md:w-5"
-            />
-            <p className="font-mono text-[11px] tracking-[0.14em] text-caution uppercase">
-              为什么这个进程值得留意
-            </p>
-            <p className="mt-2 max-w-[62ch] text-[14px] leading-[1.85] text-ink">
-              它从下载目录启动，又尝试写入开机启动项。VirusWise 根据这两条
-              <strong className="font-bold">行为线索</strong>
-              标记为「留意」。
-            </p>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <FileTag dir="" name="setup.exe" tone="caution" />
-              <span className="font-mono text-[11.5px] text-graphite">
-                依据：来源路径 + 启动项写入
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* 风险图例：图标 + 文字 */}
-        <div className="mt-5 grid gap-3 sm:grid-cols-3">
-          {[
-            {
-              level: "normal" as const,
-              text: "记录到日志，不打扰你",
-            },
-            {
-              level: "caution" as const,
-              text: "弹出提醒，等你判断",
-            },
-            {
-              level: "stop" as const,
-              text: "阻断该动作并保留证据",
-            },
-          ].map((r) => (
-            <div
-              key={r.level}
-              className="flex items-start gap-2.5 border border-rule bg-panel px-3 py-3"
-            >
-              <RiskBadge level={r.level} />
-              <span className="text-[13px] leading-[1.7] text-graphite">{r.text}</span>
-            </div>
-          ))}
-        </div>
-
-        <p className="mt-4 border-l-[3px] border-seal bg-seal-tint/55 px-4 py-3 text-[14px] leading-[1.8] text-seal">
-          收到「留意」提醒时，可以先核对程序来源，再决定是否继续运行。
-        </p>
-      </div>
+      <div className="process"><Icon name="file"/> cleanup-demo.exe <span>模拟程序</span></div>
+      <p>{done ? "程序可以继续删除文件。此次演示未改动你的电脑。" : phase === "waiting" ? "倒计时结束后，程序将自动恢复，可能继续删除。" : "1 秒内已删除 5 个文件。恢复后，程序可能继续删除。"}</p>
+      <div className="actions">{done ? <button className="primary small" onClick={replay}>再试一次 <Icon name="refresh"/></button> : <>
+        <button className="plain" disabled={phase === "waiting"} onClick={() => setPhase("waiting")}>{phase === "waiting" ? "等待中…" : "等待自动恢复"}</button>
+        <button className="primary small" onClick={() => setPhase("released")}>仅本次放行</button>
+      </>}</div>
+      <div className="meter" style={{width: `${done ? 0 : seconds / 30 * 100}%`}}/>
     </div>
-  );
+    <div className="caption">模拟场景 · 30 秒后自动恢复 · 不读取你的文件</div>
+  </section>;
 }

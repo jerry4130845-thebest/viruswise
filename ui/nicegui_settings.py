@@ -66,6 +66,7 @@ class SettingsPage:
 
     def __init__(self, *, open_scan: Callable[[], None], on_saved: Callable[[], None],
                  on_popup_preview: Callable[[str], None] | None = None,
+                 on_developer_change: Callable[[bool], None] | None = None,
                  restricted_reason: str | None = None):
         self._restricted = restricted_reason is not None
         self._prefs_loaded = False
@@ -84,6 +85,7 @@ class SettingsPage:
         self._autosave_handle: asyncio.TimerHandle | None = None
         self._on_saved = on_saved
         self._on_popup_preview = on_popup_preview
+        self._on_developer_change = on_developer_change
         with ui.row().classes('w-full items-center justify-between gap-2'):
             ui.label(_text('设置', 'Settings')).classes('vw-title')
             self._developer = ui.switch('开发者模式', value=False, on_change=self._toggle_developer)
@@ -170,21 +172,22 @@ class SettingsPage:
                 ui.button(icon='close', on_click=self._multicore_consent.close).props(
                     f'flat round dense aria-label="{_text("关闭", "Close")}"')
             ui.label(_text(
-                '开启后，ClamAV 在一个隔离扫描进程中共享一份病毒库，在所选上限内动态调整扫描线程数。'
-                '若引擎不支持、资源不足或只扫描一个文件，将自动改用串行扫描。',
-                'ClamAV shares one signature database in a single isolated scan process. It adjusts the thread '
-                'count within the selected limit. Scans run serially if the engine lacks support, '
+                '开启后，ClamAV 可以同时扫描多个文件，使用的线程数不会超过设定上限。'
+                '若引擎不支持、资源不足或只扫描一个文件，会逐个扫描文件。',
+                'ClamAV can scan several files at once within your thread limit. '
+                'Files are scanned one at a time if the engine lacks support, '
                 'resources are limited, or only one file is selected.',
             ))
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button(_text('取消', 'Cancel'), on_click=self._multicore_consent.close).props('flat rounded autofocus')
                 ui.button(_text('确认开启', 'Enable'), on_click=self._confirm_multicore).props('rounded unelevated')
-        self._developer_options = settings_card('弹窗预览')
+        self._developer_options = settings_card('开发者选项')
         with self._developer_options, settings_card_body():
+            ui.label('「扫描详情」中已显示 ClamAV 性能诊断。关闭开发者模式即可隐藏。').classes('vw-muted text-sm')
             ui.label('只显示模拟告警，不执行实际操作。').classes('vw-muted text-sm')
             with ui.row().classes('w-full items-center gap-3'):
                 self._preview_kind = ui.select(_PREVIEW_TYPES, value='defense', label='预览类型').classes('w-48')
-                self._preview_button = ui.button('PopupPreview', icon='preview', on_click=self._preview)
+                self._preview_button = ui.button('预览弹窗', icon='preview', on_click=self._preview)
                 self._preview_button.props('rounded unelevated no-caps')
         self._toggle_developer()
         self.refresh()
@@ -324,6 +327,8 @@ class SettingsPage:
         enabled = self._developer.value is True
         self._developer_options.set_visibility(enabled)
         self._preview_button.set_enabled(enabled and self._on_popup_preview is not None)
+        if self._on_developer_change is not None:
+            self._on_developer_change(enabled)
 
     def _preview(self) -> None:
         kind = self._preview_kind.value

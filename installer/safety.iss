@@ -395,12 +395,19 @@ var
   Path: String;
   H: THandle;
   Info: TFileInformation;
+  I, ErrorCode: Integer;
 begin
   if UpgradeLock <> 0 then Exit;
   Path := Base + '\.viruswise-update.lock';
   if not CheckedPath(Path, False) then
     RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Path]));
-  H := WinOpenFile(Path, $40000000, 0, 0, 3, $00200000, 0);
+  for I := 0 to 50 do begin
+    H := WinOpenFile(Path, $40000000, 0, 0, 3, $00200000, 0);
+    if H <> THandle(-1) then Break;
+    ErrorCode := DLLGetLastError;
+    if ((ErrorCode <> 32) and (ErrorCode <> 33)) or (I = 50) then Break;
+    Sleep(100);
+  end;
   if H = THandle(-1) then
     RaiseException(FmtMessage(CustomMessage('VWFileInUse'), [Path]));
   try
@@ -731,6 +738,37 @@ begin
     ServiceRestoreSelected := RestoreBox.Checked;
   finally
     Dialog.Free;
+  end;
+end;
+
+procedure PrepareServiceLock(Base: String);
+var H: THandle; Info: TFileInformation; Path, Expected: String;
+begin
+  if not IsMachineMode or WizardSilent then Exit;
+  Path := Base + '\.viruswise-update.lock';
+  { Pin a shared reader while prompting. An existing exclusive updater wins. }
+  H := WinOpenFile(Path, $80000000, 1, 0, 3, $00200000, 0);
+  if H = THandle(-1) then RaiseException(FmtMessage(CustomMessage('VWFileInUse'), [Path]));
+  try
+    if not WinFileInformation(H, Info) then
+      RaiseException(FmtMessage(CustomMessage('VWFileInfoUnavailable'), [Path]));
+    if (Info.Links <> 1) or ((Info.Attributes and (AttrReparse or AttrDirectory)) <> 0) then
+      RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Path]));
+    if CheckedPath(Base + '\.viruswise-update.pending', False) or
+       CheckedPath(Base + '\' + MRWorkLeaf, True) or RegValueExists(HKA, Manifest, MRAnchor) then Exit;
+    if not InspectUpgradeService then Exit;
+    if VWSOld.State <> 4 then Exit;
+    Path := Base + '\VirusWise.exe';
+    if not RegQueryStringValue(HKA, Manifest + '\Files', 'VirusWise.exe', Expected) then
+      RaiseException(FmtMessage(CustomMessage('VWUnownedFile'), [Path]));
+    if CompareText(GetSHA256OfFile(Path), Expected) <> 0 then
+      RaiseException(FmtMessage(CustomMessage('VWModifiedFile'), [Path]));
+    ConfirmServiceUpgrade;
+    ServiceUpgrade := True;
+    ServiceChangeStarted := True;
+    StopForUpgradeLock;
+  finally
+    WinCloseFile(H);
   end;
 end;
 
@@ -1186,6 +1224,11 @@ var
 begin
   Result := '';
   TraceUpgrade('prepare.enter');
+  if ServiceChangeStarted or ServiceRestoreFailed then begin
+    Result := UpgradeText('Service recovery is incomplete. Exit Setup and check the service.',
+      '服务恢复未完成，请退出安装向导并检查服务。');
+    Exit;
+  end;
   UpgradeApproved := False;
   ServiceUpgrade := False;
   ServiceRestoreSelected := False;
@@ -1215,16 +1258,21 @@ begin
         if not VerifyMachineUpgradePath(Base + '\.viruswise-update.lock', True) then
           RaiseException(FmtMessage(CustomMessage('VWPathNotVerified'), [Base + '\.viruswise-update.lock']));
       end;
+      PrepareServiceLock(Base);
       AcquireUpgradeLock(Base);
       UpgradeApproved := True;
       TraceUpgrade('prepare.locked');
       if CheckedPath(Base + '\.viruswise-update.pending', False) or
-         CheckedPath(Base + '\' + MRWorkLeaf, True) or RegValueExists(HKA, Manifest, MRAnchor) then
+         CheckedPath(Base + '\' + MRWorkLeaf, True) or RegValueExists(HKA, Manifest, MRAnchor) then begin
+        if ServiceChangeStarted then RaiseException(CustomMessage('VWManualRecoveryRequired'));
         MRRecoverInterrupted(Base);
-      if IsMachineMode and not WizardSilent then
-        ServiceUpgrade := InspectUpgradeService
-      else
-        CheckNamedService;
+      end;
+      if not ServiceChangeStarted then begin
+        if IsMachineMode and not WizardSilent then
+          ServiceUpgrade := InspectUpgradeService
+        else
+          CheckNamedService;
+      end;
       if UpgradeAdditions = nil then UpgradeAdditions := TStringList.Create;
       if UpgradePage <> nil then UpgradePage.Show;
     end else
@@ -1239,13 +1287,14 @@ begin
     finally
       if Existing and (UpgradePage <> nil) then UpgradePage.Hide;
     end;
-    if ServiceUpgrade then ConfirmServiceUpgrade;
+    if ServiceUpgrade and not ServiceChangeStarted then ConfirmServiceUpgrade;
     TraceUpgrade('prepare.ready');
   except
     Result := GetExceptionMessage;
     TraceUpgrade('prepare.failed: ' + Result);
     UpgradeApproved := False;
     ReleaseUpgradeLock;
+    if ServiceChangeStarted then RecoverService;
   end;
 end;
 

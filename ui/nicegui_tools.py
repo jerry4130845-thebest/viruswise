@@ -12,6 +12,7 @@ from core import cleanup_actions, cleanup_rules, disk_health
 from core.scanning import maintenance_gate
 from ui import nicegui_legacy_tools
 from ui.i18n import t
+from ui.octopus_icon import OCTOPUS_ICON
 
 
 _WINDOWS = sys.platform == 'win32'
@@ -75,7 +76,7 @@ class ToolsPage:
                 self._nav = {}
                 for section, label, icon in (
                     ('overview', '小工具', 'build'), ('cleanup', '垃圾清理', 'cleaning_services'),
-                    ('suite', '2345 全家桶卸载', 'apps'), ('disk', '硬盘健康', 'storage'),
+                    ('suite', '2345 全家桶卸载', OCTOPUS_ICON), ('disk', '硬盘健康', 'storage'),
                 ):
                     self._nav[section] = _button(label, icon, lambda section=section: self._show(section), flat=True)
         for name, render in (('overview', self._render_overview), ('cleanup', self._render_cleanup),

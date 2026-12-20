@@ -367,7 +367,7 @@ def _summary_text(outcome):
         return '\n'.join(lines)
     daily = (report.get('database') or {}).get('daily.cvd') or {}
     version = daily.get('version')
-    lines.append(f"日库版本：{version if version is not None else '未获取'}")
+    lines.append(f"每日病毒库版本：{version if version is not None else '未获取'}")
     return '\n'.join(lines)
 
 
@@ -429,10 +429,10 @@ def _quick_profile(stats):
     return lines
 
 
-def _format_details(outcome):
+def _format_diagnostics(outcome):
     report = outcome.get('clamav') or {}
     stats = report.get('statistics') or {}
-    lines = [_summary_text(outcome)]
+    lines = []
     actual_mode = _scan_mode_text(report)
     if actual_mode and (stats.get('batches') or report.get('parallel_fallback_reason') == 'no_batches'):
         lines.append(actual_mode)
@@ -465,14 +465,21 @@ def _format_details(outcome):
                          f" · 工作线程 {_metric(item, 'workers')} · {status} · {item['path']}")
             phases = item.get('phases') or {}
             lines.append('  ' + ' · '.join(f"{name} {_metric(phases, key, ' ms')}" for key, name in _QUICK_PHASES))
-    if stats.get('unconfirmed_files'):
-        lines.append(f"目标中尚未确认：{stats['unconfirmed_files']:,} 项")
-    if report.get('engine_version'):
-        lines.append(f"引擎版本：{report['engine_version']}")
     if report.get('exit_code') is not None:
         lines.append(f"引擎退出码：{report['exit_code']}")
     for name, data in (report.get('database') or {}).items():
         lines.append(f"{name} · 版本 {data.get('version', '—')} · {data.get('build_time', '—')}")
+    return '\n'.join(lines)
+
+
+def _format_details(outcome):
+    report = outcome.get('clamav') or {}
+    stats = report.get('statistics') or {}
+    lines = [_summary_text(outcome)]
+    if stats.get('unconfirmed_files'):
+        lines.append(f"目标中尚未确认：{stats['unconfirmed_files']:,} 项")
+    if report.get('engine_version'):
+        lines.append(f"引擎版本：{report['engine_version']}")
     for name, data in (report.get('volumes') or {}).items():
         lines.append(f"{name}  {_counts(data.get('scanned', 0), data.get('hits', 0), data.get('skipped', 0))}")
     skips = report.get('skip_counts') or {}
@@ -497,6 +504,8 @@ class ScanPage:
                  on_quarantine_changed=None, open_suite=None):
         self._restricted_reason = restricted_reason
         self._workspace_available = workspace_available
+        self._developer_enabled = False
+        self._report_text = self._diagnostic_text = ''
         self._task = None
         self._worker = None
         self._setup_worker = self._setup_task = None
@@ -649,6 +658,16 @@ class ScanPage:
         self._pick_folder.set_enabled(idle)
         self._start.set_enabled(self._can_start() and (bool(self._paths) or mode in ('full', 'quick')))
         self._cancel_button.set_enabled(bool(self._task and not self._task.cancel.is_set()))
+
+    def set_developer_mode(self, enabled: bool) -> None:
+        self._developer_enabled = enabled
+        self._refresh_details()
+
+    def _refresh_details(self):
+        text = self._report_text
+        if self._developer_enabled and self._diagnostic_text:
+            text += '\n\n扫描诊断\n' + self._diagnostic_text
+        self._details.set_text(text)
 
     def _render_targets(self):
         self._targets.clear()
@@ -864,6 +883,8 @@ class ScanPage:
         self._summary.set_text('扫描进行中…')
         self._details_dialog.close()
         self._details_button.disable()
+        self._report_text = self._diagnostic_text = ''
+        self._refresh_details()
         self._result_task_id = task.id
         self._result_rows = {}
         self._candidates = {}
@@ -1009,7 +1030,9 @@ class ScanPage:
         self._summary.set_text(message)
         if mode == 'quick':
             self._render_quick_info(outcome)
-        self._details.set_text(_format_details(outcome))
+        self._report_text = _format_details(outcome)
+        self._diagnostic_text = _format_diagnostics(outcome)
+        self._refresh_details()
         self._details_button.enable()
         self._result_rows = {}
         self._candidates = {}
