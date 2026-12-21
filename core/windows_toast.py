@@ -186,20 +186,25 @@ def helper():
         import win32api, win32security
         from .process_pause import _token_identity
         with _stage(30):
-            identity, title, body, warning, deadline = json.loads(os.environ.pop(_PAYLOAD))
+            payload = json.loads(os.environ.pop(_PAYLOAD))
+            if len(payload) == 5:  # Original service payloads always opened the security log.
+                payload.append("security")
+            identity, title, body, warning, deadline, page = payload
+            if page not in ("security", "home"):
+                raise ValueError("Unsupported service notification destination")
         with _stage(31):
             with closing(win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)) as token:
                 current = _token_identity(token, win32security)
         if not current[1] or list(current) != identity or type(warning) is not bool:
             raise DeliveryError(46)
-        return _ACCEPTED if show(title, body, warning, "security", deadline) else 37
+        return _ACCEPTED if show(title, body, warning, page, deadline) else 37
     except DeliveryError as exc:
         return exc.exit_code()
     except Exception as exc:
         return DeliveryError(49, _reason(exc)).exit_code()
 
 
-def send_session(identity, title, body, warning):
+def send_session(identity, title, body, warning, *, page="security"):
     """Service only. Never run the renderer with a SYSTEM token or inherited handles."""
     with _stage(40):
         from utils.user_storage import deployment_mode
@@ -217,7 +222,7 @@ def send_session(identity, title, body, warning):
         with _stage(42):
             env = win32profile.CreateEnvironmentBlock(token, False)
             env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-            env[_PAYLOAD] = json.dumps([identity, title, body, warning, time.monotonic() + 6])
+            env[_PAYLOAD] = json.dumps([identity, title, body, warning, time.monotonic() + 6, page])
         with _stage(43):
             startup = win32process.STARTUPINFO()
             startup.lpDesktop = r"winsta0\default"

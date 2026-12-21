@@ -497,7 +497,8 @@ class DefensePage:
             self._legacy_note = ui.label().classes(_TEXT_STYLE)
             self._upgrade_watch = ui.button('为仅监控的项目启用暂停', on_click=self._upgrade_policy).props(_ACTION_STYLE)
             ui.label('新开启的监控默认会在达到阈值时尝试暂停程序。仅限授权账户从资源管理器直接启动、身份可核实且不在白名单中的程序。'
-                     '30 秒内未处理，程序会自动恢复，可能继续删除或修改文件。').classes(_TEXT_STYLE)
+                     '默认 30 秒后自动恢复，程序可能继续删除或修改文件。可续挂一次，将剩余时间设为 5 分钟，'
+                     '或确认后结束该进程。').classes(_TEXT_STYLE)
             ui.label('如需更换授权账户，请先停止两项监控并等待保存。'
                      '在设定时间内，同一进程删除或修改的不同文件数达到对应阈值即可触发暂停，无需累计积分。').classes(_TEXT_STYLE)
             with ui.row().classes('flex-wrap items-center gap-3'):

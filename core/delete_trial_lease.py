@@ -1,57 +1,120 @@
 """One bounded, revocable deletion trial. The caller retains the pinned handle."""
 import ctypes
+from contextlib import closing
 from ctypes import wintypes as w
 import math
 import ntpath
 import threading
 import time
 
-from .process_pause import ProcessPause
+from .process_pause import ProcessPause, _token_identity
 
 
-def _prompt(session, label, deadline, kind='批量删除'):
+_BATCH = ('批量删除', '批量修改')
+
+
+def _prompt(session, label, deadline, kind='批量删除', *, extended=False, alive=lambda: True):
     # Never fall back to the service desktop or another logged-in session.
     import win32ts
     server = win32ts.WTS_CURRENT_SERVER_HANDLE
-    if win32ts.WTSQuerySessionInformation(server, session, win32ts.WTSConnectState) != win32ts.WTSActive:
-        return '目标会话未连接'
     send = ctypes.WinDLL('wtsapi32', use_last_error=True).WTSSendMessageW
     send.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.DWORD, w.LPWSTR, w.DWORD,
                      w.DWORD, w.DWORD, ctypes.POINTER(w.DWORD), w.BOOL]
     send.restype = w.BOOL
     title = 'VirusWise · 主动防御'
-    text = (f'{label} 因{kind}被暂停，最多 30 秒。是否提前放行？\n'
-            '恢复后程序可能继续该操作。选择“否”将等待自动恢复。')
-    response = w.DWORD()
-    timeout = math.ceil(deadline - time.monotonic())
-    if timeout <= 0:
-        return '提醒已过期'
-    if not send(None, session, title, len(title.encode('utf-16-le')), text, len(text.encode('utf-16-le')),
-                0x124, timeout, ctypes.byref(response), True):  # YESNO, question, default No
-        return f'提醒失败（Windows {ctypes.get_last_error()}）'
-    return {6: '用户提前放行', 7: '用户选择等待', 32000: '提醒超时'}.get(response.value, '未确认用户选择')
+
+    def ask(text, style):
+        if win32ts.WTSQuerySessionInformation(server, session, win32ts.WTSConnectState) != win32ts.WTSActive:
+            return '目标会话未连接'
+        timeout = math.ceil(deadline - time.monotonic())
+        if timeout <= 0 or not alive():
+            return '提醒已过期'
+        response = w.DWORD()
+        if not send(None, session, title, len(title.encode('utf-16-le')), text, len(text.encode('utf-16-le')),
+                    style, timeout, ctypes.byref(response), True):
+            return f'提醒失败（Windows {ctypes.get_last_error()}）'
+        if not alive() or time.monotonic() >= deadline:
+            return '提醒已过期'
+        if win32ts.WTSQuerySessionInformation(server, session, win32ts.WTSConnectState) != win32ts.WTSActive:
+            return '目标会话未连接'
+        return {6: '是', 7: '否', 2: '取消', 32000: '提醒超时'}.get(response.value, '未确认用户选择')
+
+    if kind not in _BATCH:
+        reply = ask(f'{label} 因{kind}被暂停，最多 30 秒。是否提前放行？\n'
+                    '恢复后程序可能继续该操作。选择“否”将等待自动恢复。', 0x124)
+        return {'是': '用户提前放行', '否': '用户选择等待'}.get(reply, reply)
+
+    header = f'{label} 因{kind}被暂停。'
+    while True:
+        more = '结束进程…' if extended else '更多处置（继续挂起或结束进程）'
+        left = max(0, math.ceil(deadline - time.monotonic()))
+        reply = ask(f'{header}剩余约 {left} 秒。\n是：仅本次放行，程序可能继续操作。\n'
+                    f'否：{more}。\n取消：等待自动恢复。', 0x223)  # YESNOCANCEL, default Cancel
+        if reply != '否':
+            return {'是': '用户提前放行', '取消': '用户选择等待'}.get(reply, reply)
+        if not extended:
+            reply = ask(f'{header}\n是：将剩余挂起时间设为 5 分钟（仅一次）。\n'
+                        '否：结束进程…\n取消：返回处置。', 0x223)
+            if reply == '是':
+                return '继续挂起'
+            if reply == '取消':
+                continue
+            if reply != '否':
+                return reply
+        reply = ask(f'{header}确认结束该进程？未保存的数据可能丢失。\n否或取消：返回处置。', 0x133)
+        if reply == '是':
+            return '确认结束进程'
+        if reply not in ('否', '取消'):
+            return reply
 
 
-def _wait(pause, session, label, cancel, validate, kind):
-    # The blocking WTS call owns no process handles. Late replies cannot
-    # release a later lease, even if the PID or session number is reused.
+def _active_logon(session, logon):
+    import win32security as security
+    import win32ts as wts
+    if wts.WTSQuerySessionInformation(wts.WTS_CURRENT_SERVER_HANDLE, session, wts.WTSConnectState) != wts.WTSActive:
+        return False
+    with closing(wts.WTSQueryUserToken(session)) as token:
+        return _token_identity(token, security) == logon
+
+
+def _question(pause, session, label, cancel, kind, extended, logon):
+    # A worker owns no process handles. Its reply belongs to this deadline only.
+    deadline = pause.deadline
     answer = []
+
+    def alive():
+        return (pause.active and not cancel.is_set() and pause.deadline == deadline
+                and time.monotonic() < deadline)
 
     def notify():
         try:
             from core.delete_trial_channel import ask_desktop
-            def alive():
-                return pause.active and not cancel.is_set() and time.monotonic() < pause.deadline
-
-            reply = ask_desktop(session, f'{label} · {kind}', pause.deadline, alive)
+            message = f'{label} · {kind}'
+            if kind in _BATCH:
+                if not _active_logon(session, logon):
+                    answer.append('目标登录会话已变化')
+                    return
+                reply = ask_desktop(session, message, deadline, alive, controls=True, extended=extended, logon=logon)
+            else:
+                reply = ask_desktop(session, message, deadline, alive)
             if reply:
                 answer.append(reply)
             elif alive():
-                answer.append(_prompt(session, label, pause.deadline, kind))
+                def wts_alive():
+                    return alive() and (kind not in _BATCH or _active_logon(session, logon))
+
+                answer.append(_prompt(session, label, deadline, kind, extended=extended, alive=wts_alive))
         except Exception as exc:
             answer.append(f'提醒失败（{type(exc).__name__}）')
 
     threading.Thread(target=notify, daemon=True, name='VirusWise trial question').start()
+    return deadline, answer
+
+
+def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon):
+    extended = False
+    retries = 1
+    deadline, answer = _question(pause, session, label, cancel, kind, extended, logon)
     while True:
         note = answer[0] if answer else '未收到提醒答复'
         if cancel.is_set():
@@ -61,10 +124,48 @@ def _wait(pause, session, label, cancel, validate, kind):
         remaining = pause.deadline - time.monotonic()
         if remaining <= 0 or not pause.active:
             return f'到期自动恢复；{note}'
+        if kind in _BATCH and note in ('用户提前放行', '继续挂起', '确认结束进程'):
+            from core.service_command_guard import _checked_logon
+            try:
+                authorized = _checked_logon(handle, logon[0]) == logon
+            except Exception:
+                authorized = False
+            if not authorized:
+                answer = ['登录会话变更或无法核验，拒绝处置']
+                continue
         if validate() is not True:
             return f'依据失效；{note}'
+        if cancel.is_set() or not pause.active or time.monotonic() >= deadline:
+            continue
         if note == '用户提前放行':
             return note
+        if kind in _BATCH and note == '继续挂起' and not extended:
+            try:
+                pause.extend_once(deadline=deadline)
+            except Exception as exc:
+                answer = [f'续挂失败（{type(exc).__name__}）']
+                continue
+            extended = True
+            report('extended', '已继续挂起，剩余时间设为 300 秒')
+            deadline, answer = _question(pause, session, label, cancel, kind, extended, logon)
+            continue
+        if kind in _BATCH and note == '确认结束进程':
+            try:
+                exited = pause.terminate_confirmed(handle, pid=pid, deadline=deadline)
+            except Exception as exc:
+                message = f'结束进程失败（{type(exc).__name__}）'
+            else:
+                if exited:
+                    return '已确认目标进程退出（用户确认结束）'
+                message = '已请求结束进程，未确认退出'
+            report('error', message)
+            # Never replay the decision or release early on a failed termination.
+            answer = [message]
+            if (retries and not cancel.is_set() and pause.active and time.monotonic() < deadline
+                    and not pause.target_exited() and validate() is True):
+                retries -= 1
+                deadline, answer = _question(pause, session, label, cancel, kind, extended, logon)
+            continue
         cancel.wait(min(remaining, 0.1))
 
 
@@ -84,9 +185,11 @@ def _release(pause):
     return f'{retry}已释放本次暂停；{state}'
 
 
-def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.Event, validate, report, *, kind='批量删除'):
+def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.Event, validate, report,
+              *, kind='批量删除', logon=None):
     """Called on a dedicated worker. validate() rechecks the caller's evidence."""
-    if type(session) is not int or not 0 < session < 0xffffffff or cancel.is_set():
+    if (type(session) is not int or not 0 < session < 0xffffffff or cancel.is_set()
+            or (kind in _BATCH and (not logon or logon[1] != session))):
         report('final', '未暂停：无效目标会话或已撤回')
         return
     label = ''.join(c for c in ntpath.basename(name) if c.isprintable())[:96] + f' (PID {pid})'
@@ -97,8 +200,8 @@ def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.
         return
     reason = '处置中断'
     try:
-        report('paused', '已暂停，最迟 30 秒释放本次暂停')
-        reason = _wait(pause, session, label, cancel, validate, kind)
+        report('paused', '已暂停，默认 30 秒自动恢复' if kind in _BATCH else '已暂停，最迟 30 秒释放本次暂停')
+        reason = _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon)
     except Exception as exc:
         reason = f'处置中断（{type(exc).__name__}）'
     finally:

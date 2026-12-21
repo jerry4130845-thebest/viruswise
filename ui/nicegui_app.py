@@ -121,6 +121,12 @@ class Desktop:
         self._service_timer = app.timer(5, self._poll_service_log)
         app.on_shutdown(self.shutdown)
         self._service_alerts = None
+        self._privacy_monitor = None
+        try:
+            from core.privacy_monitor import start_privacy_monitor
+            self._privacy_monitor = start_privacy_monitor()
+        except (ImportError, OSError, RuntimeError, ValueError):
+            main_log('隐私提醒未能启动。')
 
     async def _poll_service_log(self):
         if self._stopping:
@@ -197,6 +203,8 @@ class Desktop:
         clear_event_sink(self._sink)
         self._pump.deactivate()
         self._service_timer.deactivate()
+        if self._privacy_monitor is not None:
+            await asyncio.to_thread(self._privacy_monitor.close)
         self._download_alert.close()
         self._website_alert.close()
         self._website_test_alert.close()

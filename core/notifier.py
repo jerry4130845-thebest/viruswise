@@ -40,10 +40,10 @@ def route(level, toast, fallback, report=None):
     return fallback()
 
 
-def service_notice(identity, title, body, level, fallback, report=None):
+def service_notice(identity, title, body, level, fallback, report=None, *, page="security"):
     def send(warning):
         from .windows_toast import send_session
-        return send_session(identity, title, body, warning)
+        return send_session(identity, title, body, warning, page=page)
     return route(level, send, fallback, report)
 
 

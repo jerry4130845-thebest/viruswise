@@ -8,6 +8,7 @@ import psutil
 from core.delete_trial_identity import claim, pin_business
 from core.delete_trial_lease import run_lease
 from core.process_pause import PauseUnavailable
+from core.service_command_guard import _checked_logon
 
 
 class FileGuard:
@@ -51,6 +52,8 @@ class FileGuard:
 
     def evidence(self, kind, action, key, owner, count, stamp):
         # No process queries, registry reads, logging or UI on the matcher thread.
+        if kind not in ('delete', 'modify'):
+            return
         if action == 'loss':
             self._disable(kind)
             return
@@ -81,7 +84,7 @@ class FileGuard:
         kind, key = token
         pid = owner[0]
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
-        reason = '批量删除' if kind == 'delete' else '批量修改'
+        reason = {'delete': '批量删除', 'modify': '批量修改'}[kind]
         prefix = f'VirusWise: [安全事件] id={key} {name}（PID {pid}）{reason} {count} 个不同路径'
         action = '未暂停'
 
@@ -105,10 +108,13 @@ class FileGuard:
                 with claim(pid, psutil.Process(pid).create_time()) as owned:
                     if not owned or not valid() or time.perf_counter() - stamp > 2:
                         return
+                    logon = _checked_logon(handle, self.sid)
+                    if logon[1] != session:
+                        return
                     # Confirm the audit sink before any reversible intervention.
                     report('hit', '已核验，准备暂停')
                     if valid():
-                        run_lease(handle, pid, session, name, cancel, valid, report, kind=reason)
+                        run_lease(handle, pid, session, name, cancel, valid, report, kind=reason, logon=logon)
         except (PauseUnavailable, psutil.Error, OSError, ValueError):
             # Whitelisted, critical, exited and unverified targets are not incidents.
             return

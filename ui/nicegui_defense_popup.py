@@ -10,10 +10,13 @@ _pending = {}
 
 
 class Popup:
-    def __init__(self, message, deadline):
+    def __init__(self, message, deadline, *, controls=False, extended=False):
         self.nonce = uuid4().hex
         self.message = message
         self.deadline = deadline
+        self.controls = controls is True and message.rpartition(' · ')[2] in ('批量删除', '批量修改')
+        self.extended = self.controls and extended
+        self.confirm_counter = None
         self.client = self.counter = self.choice = None
         self.closed = False
 
@@ -33,13 +36,26 @@ class Popup:
                 pass
 
     def decide(self, action):
+        if action == 'extend' and (not self.controls or self.extended):
+            return
+        if action == 'terminate' and not self.controls:
+            return
         if not self.closed and self.choice is None and monotonic() < self.deadline:
             self.choice = action
+
+    def countdown(self):
+        seconds = max(0, ceil(self.deadline - monotonic()))
+        if self.extended:
+            return f'已续挂 · {seconds // 60}:{seconds % 60:02d} 后自动恢复'
+        return f'{seconds} 秒后自动恢复'
 
     async def visible(self):
         if self.closed or self.client is None or not self.client.has_socket_connection:
             return False
-        self.counter.set_text(f'{max(0, ceil(self.deadline - monotonic()))} 秒后自动恢复')
+        text = self.countdown()
+        self.counter.set_text(text)
+        if self.confirm_counter is not None:
+            self.confirm_counter.set_text(text)
         return await self.client.run_javascript(
             '''document.visibilityState === 'visible' &&
                !!document.querySelector('.vw-defense-ready')?.getClientRects().length''', timeout=.45) is True
@@ -71,10 +87,28 @@ def register_popup():
             ui.icon(icon, size='22px').style(f'background:{ALERT_TINT};color:{ALERT_PRIMARY};'
                                              'border-radius:50%;padding:6px')
             ui.label(title).style('font-weight:700;font-size:clamp(16px,5vw,20px)')
-        popup.counter = ui.label().style(f'color:{ALERT_MUTED}')
+        popup.counter = ui.label(popup.countdown()).style(f'color:{ALERT_MUTED}')
         ui.label(name or popup.message).classes('vw-defense-name')
         ui.label('恢复后，程序可能继续原操作。').style(f'color:{ALERT_MUTED};font-size:13px')
+        if popup.controls:
+            def terminate():
+                if confirm.value:
+                    popup.decide('terminate')
+
+            with ui.dialog() as confirm, ui.card().classes('w-full gap-2'):
+                ui.label('确定结束此进程？未保存的数据可能丢失。')
+                ui.label(name).classes('vw-defense-name')
+                popup.confirm_counter = ui.label(popup.countdown()).style(f'color:{ALERT_MUTED}')
+                with ui.row().classes('vw-defense-buttons flex-nowrap'):
+                    ui.button('取消', on_click=confirm.close).props('flat autofocus no-caps')
+                    ui.button('确认结束', color='negative', on_click=terminate).props('unelevated no-caps')
         with ui.row().classes('vw-defense-buttons vw-defense-ready flex-nowrap'):
-            ui.button('等待自动恢复', on_click=lambda: popup.decide('wait')).props('flat no-caps')
+            if popup.controls:
+                ui.button('结束进程', color='negative', on_click=confirm.open).props('flat no-caps')
+                if not popup.extended:
+                    ui.button('继续挂起', on_click=lambda: popup.decide('extend')).props('flat no-caps').tooltip(
+                        '将剩余时间设为 5 分钟，仅限一次')
+            else:
+                ui.button('等待自动恢复', on_click=lambda: popup.decide('wait')).props('flat no-caps')
             ui.button('仅本次放行', color=ALERT_PRIMARY, on_click=lambda: popup.decide('release')).props('unelevated no-caps')
         popup.client = ui.context.client

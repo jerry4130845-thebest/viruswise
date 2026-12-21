@@ -243,7 +243,9 @@ class _ServiceAlerts:
         import asyncio
         from time import monotonic
         from ui.nicegui_defense_popup import Popup
-        popup = self.dialog = Popup(item['message'], item['deadline'])
+        popup = self.dialog = Popup(item['message'], item['deadline'],
+                                    controls=item.get('controls') is True,
+                                    extended=bool(item.get('extended')))
         popup.open()
         shown = False
         until = min(item['until'], item['deadline'])

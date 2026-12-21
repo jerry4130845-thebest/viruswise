@@ -42,16 +42,23 @@ def _client(pipe):
     import psutil
     pid = win32pipe.GetNamedPipeClientProcessId(pipe)
     with closing(win32api.OpenProcess(0x101000, False, pid)) as proc:
+        try:
+            client = psutil.Process(pid)
+            peer = pid, client.create_time()
+            image = client.exe()
+        except psutil.Error as exc:
+            raise PermissionError('Desktop process unavailable') from exc
         with closing(sec.OpenProcessToken(proc, sec.TOKEN_QUERY)) as token:
             sid, session, _ = _token_identity(token, sec)
             if (not session or not sec.GetTokenInformation(token, sec.TokenElevation)
                     or not getattr(sys, 'frozen', False)
-                    or os.path.normcase(psutil.Process(pid).exe()) != os.path.normcase(sys.executable)):
+                    or os.path.normcase(image) != os.path.normcase(sys.executable)):
                 raise PermissionError('Expected same installed admin desktop')
             with closing(win32ts.WTSQueryUserToken(session)) as active:
-                if _token_identity(active, sec)[:2] != (sid, session):
+                logon = _token_identity(active, sec)
+                if logon[:2] != (sid, session):
                     raise PermissionError('Not the current interactive account')
-            return sid, session
+            return logon, peer
 
 
 class AlertChannel:
@@ -78,8 +85,8 @@ class AlertChannel:
                     try:
                         deadline = monotonic() + 0.8
                         data = _read(pipe, 4096, deadline, self.stop)
-                        sid, session = _client(pipe)
-                        result = self.guard.control(json.loads(data), session)
+                        logon, peer = _client(pipe)
+                        result = self.guard.control(json.loads(data), logon[1], logon=logon, peer=peer)
                         _write(pipe, json.dumps(result, ensure_ascii=False).encode(), deadline, self.stop)
                         _read(pipe, 1, deadline, self.stop)
                     except _Stopped:
@@ -106,7 +113,10 @@ def start_alerts():
     return channel
 
 
-def ask_desktop(session, message, deadline, alive):
+def ask_desktop(session, message, deadline, alive, *, controls=False, extended=False, logon=None):
     bridge = _bridge
     if bridge is not None and alive():
-        return bridge.ask(session, message, deadline, alive)
+        # Use the logon pinned to the target, never a replacement user of the same WTS number.
+        if controls and (not logon or logon[1] != session):
+            return None
+        return bridge.ask(session, message, deadline, alive, controls=controls, extended=extended, logon=logon)

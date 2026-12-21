@@ -1019,7 +1019,7 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         monitor = pipeline = guard = publisher = baseline = None
         published_at = None
         cmd_audit = pause_endpoint = file_observation = None
-        software = alerts = account = None
+        software = alerts = account = privacy = None
 
         def file_authorized():
             return bool(self.is_running and account and self.whitelist and
@@ -1130,6 +1130,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             from core.security_history import log_event
             account = baseline.user_sid if baseline else getattr(self.whitelist, 'desktop_sid', None)
             try:
+                from core.privacy_monitor import start_privacy_monitor
+                privacy = start_privacy_monitor(service=True)
+            except Exception:
+                servicemanager.LogInfoMsg('VirusWise: privacy monitoring unavailable.')
+            try:
                 from core.delete_trial_channel import start_alerts
                 alerts = start_alerts()
             except Exception:
@@ -1219,6 +1224,11 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         finally:
             self.is_running = False
             clear_readiness()
+            if privacy is not None:
+                try:
+                    privacy.close()
+                except Exception:
+                    servicemanager.LogInfoMsg('VirusWise: privacy monitoring shutdown failed.')
             try:
                 if guard is not None:
                     guard.close()

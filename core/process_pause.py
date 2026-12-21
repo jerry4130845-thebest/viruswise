@@ -14,6 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager
 
 DEFAULT_PAUSE_SECONDS = 30.0
+EXTENDED_PAUSE_SECONDS = 300.0
 
 
 class PauseUnavailable(RuntimeError):
@@ -209,6 +210,8 @@ class ProcessPause:
         self._kernel = k
         self._verified_handle = verified_handle
         self._expected_pid = expected_pid
+        self._cancel = cancel
+        self._extended = False
         self._state = None
         self._lock = threading.Lock()
         self._closed = threading.Event()
@@ -246,7 +249,7 @@ class ProcessPause:
             remaining = self.deadline - time.monotonic()
             if remaining <= 0 or (cancel is not None and cancel.is_set()):
                 try:
-                    self.close()
+                    self._close_if_due()
                 except OSError:
                     self._closed.wait(0.25)
             else:
@@ -264,15 +267,26 @@ class ProcessPause:
         with self._lock:
             return self._state is not None
 
+    def extend_once(self, *, deadline):
+        """Reset the remaining time without releasing the original state handle."""
+        with self._lock:
+            now = time.monotonic()
+            if (self._state is None or self._extended or deadline != self.deadline
+                    or now >= deadline or (self._cancel is not None and self._cancel.is_set())
+                    or self.target_exited()):
+                raise PauseUnavailable('Pause expired, revoked or already extended')
+            self.deadline = now + EXTENDED_PAUSE_SECONDS
+            self._extended = True
+
     def terminate_confirmed(self, pinned, *, pid, deadline):
         """One confirmed desktop decision; never terminate by PID alone."""
         from ctypes import wintypes as w
-        import time
         import win32api
         if pinned != self._verified_handle or pid != self._expected_pid:
             raise PauseUnavailable('Not the paused process')
         k = self._kernel
-        compare = k.CompareObjectHandles
+        # CompareObjectHandles is exported by KernelBase, not Kernel32 on Windows 11.
+        compare = ctypes.WinDLL("kernelbase", use_last_error=True).CompareObjectHandles
         compare.argtypes = [w.HANDLE, w.HANDLE]
         compare.restype = w.BOOL
         # Only request termination after the user explicitly confirms. The
@@ -284,7 +298,8 @@ class ProcessPause:
                 if (self._state is None or not compare(pinned, int(target))
                         or k.GetProcessId(pinned) != pid or k.WaitForSingleObject(pinned, 0) != 258
                         or not k.IsProcessCritical(pinned, ctypes.byref(critical)) or critical.value
-                        or not time.monotonic() < deadline):
+                        or (self._cancel is not None and self._cancel.is_set())
+                        or deadline != self.deadline or not time.monotonic() < deadline):
                     raise PauseUnavailable('Pause expired or process identity changed')
                 win32api.TerminateProcess(target, 1)
             return k.WaitForSingleObject(pinned, 1500) == 0
@@ -292,8 +307,15 @@ class ProcessPause:
             target.Close()
 
     def close(self):
+        self._close_if_due(force=True)
+
+    def _close_if_due(self, *, force=False):
         with self._lock:
             if self._state is None:
+                return
+            # The watchdog may have observed the old deadline before an extension.
+            if (not force and time.monotonic() < self.deadline
+                    and (self._cancel is None or not self._cancel.is_set())):
                 return
             if not self._kernel.CloseHandle(self._state):
                 raise ctypes.WinError(ctypes.get_last_error())

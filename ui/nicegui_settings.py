@@ -125,6 +125,15 @@ class SettingsPage:
                                  DESKTOP_CLOSE_ACTION_KEY: self._close_action, TRAY_ALERT_KEY: self._prefer_alerts}
         for key, select in self._desktop_selects.items():
             select.on_value_change(partial(self._desktop_changed, key))
+        with settings_card('隐私保护', icon='privacy_tip'), settings_card_body():
+            self._privacy_syncing = False
+            self._privacy_switches = {}
+            for device, label in (('microphone', '麦克风使用提醒'), ('webcam', '摄像头使用提醒')):
+                switch = ui.switch(label, value=True, on_change=partial(self._privacy_changed, device))
+                self._privacy_switches[device] = switch
+            ui.label('当 Windows 检测到应用开始使用设备时发送通知。关闭提醒不会更改设备权限。'
+                     'VirusWise 不录音，也不采集摄像头画面。').classes('vw-muted text-sm')
+            self._privacy_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with settings_card('扫描设置', icon='tune'), settings_card_body():
             self._sensitive = ui.switch(t('高灵敏模式'), value=False, on_change=self._sensitive_changed)
             ui.label('仅调整 VirusTotal 的命中判定；不改变 ClamAV 的检测规则。').classes('vw-muted text-sm')
@@ -341,9 +350,44 @@ class SettingsPage:
         self._consent.close()
         self._multicore_consent.close()
 
+    def _refresh_privacy(self) -> None:
+        from core.privacy_monitor import read_preferences
+
+        try:
+            mic, camera = read_preferences()
+        except (OSError, ValueError, RuntimeError):
+            for switch in self._privacy_switches.values():
+                switch.disable()
+            self._privacy_status.set_text('无法读取隐私设置，请稍后重新打开设置页。')
+            return
+        self._privacy_syncing = True
+        try:
+            for device, value in (('microphone', mic), ('webcam', camera)):
+                self._privacy_switches[device].set_value(value)
+                self._privacy_switches[device].enable()
+            self._privacy_status.set_text('')
+        finally:
+            self._privacy_syncing = False
+
+    def _privacy_changed(self, device, event) -> None:
+        if self._privacy_syncing or type(event.value) is not bool or not self._privacy_switches[device].enabled:
+            return
+        from core.privacy_monitor import save_preference
+
+        try:
+            saved = save_preference(device, event.value)
+        except (OSError, ValueError, RuntimeError):
+            saved = False
+        if not saved:
+            self._refresh_privacy()
+            self._privacy_status.set_text('设置未保存，请检查当前账户的写入权限。')
+        else:
+            self._privacy_status.set_text('已保存。')
+
     def refresh(self) -> None:
         """Reload saved preferences and key presence; discard unsaved key input."""
         self.dismiss_consent()
+        self._refresh_privacy()
         self._replacement.set_value('')
         if self._sb_input.client.has_socket_connection:
             self._sb_input.client.run_javascript(
