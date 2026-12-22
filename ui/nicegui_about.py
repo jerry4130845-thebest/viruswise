@@ -153,6 +153,16 @@ class AboutPanel:
             self._download_status = ui.label().classes('text-sm break-all').props('role=status')
             self._cancel_button = ui.button('取消下载', on_click=self._cancel_download).props('flat')
             self._cancel_button.set_visibility(False)
+        with ui.card().classes('vw-card w-full items-center gap-2 text-center'):
+            ui.label('贡献与致谢').classes('vw-muted text-sm')
+            with ui.row().classes('items-center justify-center gap-2 text-lg font-semibold'):
+                ui.label('Made with')
+                ui.label('♥').style('color:#e05262;font-size:1.4em').props('aria-label=爱心')
+                ui.label('by Jerry')
+            ui.label('With help from ChatGPT · DeepSeek · Qwen').classes('vw-muted')
+            ui.label('第一版，是 Jerry 和网页版 ChatGPT 一起写的一个黑框框，只会用 VirusTotal 扫描文件。'
+                     '后来有了 DeepSeek 和千问的帮助，最后又在 DSH 里和 ChatGPT 重逢。').classes(
+                         'vw-muted text-sm max-w-xl leading-relaxed')
         with ui.dialog() as self._install_dialog, ui.card().classes('vw-card max-w-full'):
             self._install_prompt = ui.label().classes('break-all')
             with ui.row():

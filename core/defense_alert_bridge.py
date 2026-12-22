@@ -16,7 +16,12 @@ class AlertBridge:
             self.pending.clear()
             self.lock.notify_all()
 
-    def ask(self, session, message, deadline, alive, *, controls=False, extended=False, logon=None):
+    def ask(self, session, message, deadline, alive, *, controls=False, extended=False, logon=None,
+            diagnostics=None):
+        def fallback(reason):
+            if diagnostics is not None:
+                diagnostics.append(reason)
+
         # Allow a single modal per session. Other leases can use WTS independently.
         batch = controls is True and message.rpartition(' · ')[2] in ('批量删除', '批量修改')
         if batch and logon is None:
@@ -24,21 +29,25 @@ class AlertBridge:
         token = secrets.token_hex(24)
         offer = dict(token=token, message=message, deadline=deadline,
                      controls=batch, extended=batch and extended is True, logon=logon, peer=None,
-                     until=monotonic() + 2.5, shown=False, action=None)
+                     until=monotonic() + 2.5, polled=False, shown=False, action=None)
         with self.lock:
             if self.closed or session in self.pending:
-                return None
+                return fallback('通道已关闭' if self.closed else '同会话已有处置窗口')
             self.pending[session] = offer
             try:
                 while alive() and not self.closed:
                     if offer['action']:
+                        if offer['action'] == 'fallback':
+                            return fallback('桌面请求回退（显示后）' if offer['shown'] else '桌面请求回退（未显示）')
                         return {'release': '用户提前放行', 'wait': '用户选择等待',
                                 'extend': '继续挂起', 'terminate': '确认结束进程'}.get(offer['action'])
                     left = min(offer['until'], deadline) - monotonic()
                     if left <= 0:
-                        break
+                        if offer['shown']:
+                            return fallback('窗口心跳超时')
+                        return fallback('首次渲染确认超时' if offer['polled'] else '未收到合格桌面轮询')
                     self.lock.wait(min(left, .15))
-                return None
+                return fallback('通道关闭或处置失效')
             finally:
                 self.pending.pop(session, None)
 
@@ -58,6 +67,7 @@ class AlertBridge:
                         return None
                     item['peer'] = peer
             if request == {'action': 'poll'}:
+                item['polled'] = True
                 return {k: item[k] for k in ('token', 'message', 'deadline', 'until', 'controls', 'extended')}
             if request.keys() != {'action', 'token'} or request['token'] != item['token']:
                 return None

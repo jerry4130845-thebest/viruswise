@@ -16,6 +16,7 @@ from ui.nicegui_defense_alert import DefenseAlert
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
 from ui.nicegui_scan import ScanPage
+from ui.nicegui_selfcheck import HomeCheck
 from ui.nicegui_popup_preview import PopupPreview
 from ui.nicegui_quarantine import PENDING_TITLE, QuarantinePage
 from ui.nicegui_settings import SettingsPage, settings_card, settings_card_body
@@ -116,8 +117,8 @@ class Desktop:
         self._home_state = ('正在检查保护状态…', '正在查询 Windows 防御服务。')
         self._home_title = None
         self._last_service_message = None
-        self._service_was_ready = False
-        self._unhealthy_samples = 0
+        self._check = None
+        self._service_query = None
         self._service_timer = app.timer(5, self._poll_service_log)
         app.on_shutdown(self.shutdown)
         self._service_alerts = None
@@ -133,11 +134,20 @@ class Desktop:
             return
         page = self._defense
         revision = page._service_revision if page is not None else None
+        if page is not None and page._service_busy:
+            return
+        if self._service_query is None or self._service_query.done():
+            self._service_query = asyncio.create_task(asyncio.to_thread(display_service_status, include_history=True))
+        else:
+            # The timer and a manual check may overlap. Only one publishes this sample.
+            with suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(self._service_query), 4)
+            return
         try:
-            result = await asyncio.to_thread(display_service_status)
-        except (ImportError, OSError, RuntimeError, ValueError):
+            result = await asyncio.wait_for(asyncio.shield(self._service_query), 4)
+        except Exception:
             result = {}
-        if self._stopping:
+        if self._stopping or (page is not None and (page._service_busy or page._service_revision != revision)):
             return
         if not isinstance(result, dict):
             result = {}
@@ -161,22 +171,11 @@ class Desktop:
         if message != self._last_service_message:
             self._last_service_message = message
             main_log(t(message))
-        # A failed query, startup grace period or different deployment is not an outage.
-        if result.get('ok') is True and result.get('deployment_matches') is True:
-            if state == 'running' and (result.get('ready') is True or result.get('file_guard_active')):
-                self._service_was_ready = True
-                self._unhealthy_samples = 0
-            elif state == 'stopped' or (state == 'running' and result.get('ready') is False
-                                       and result.get('readiness') != 'delay_waiting'):
-                self._unhealthy_samples += 1
-                if self._service_was_ready and self._unhealthy_samples >= 2:
-                    from core.notifier import Level, notifier
-                    notifier.send('防护状态变化', message, level=Level.WARNING, page='home')
-                    self._service_was_ready = False
-            else:
-                self._unhealthy_samples = 0
-        else:
-            self._unhealthy_samples = 0
+        if self._check is not None:
+            intent = page._service_intent if page is not None else None
+            if page is not None:
+                page._service_intent = None
+            self._check.observe(result, intent)
 
     def _read_logs(self):
         for _ in range(100):
@@ -387,6 +386,8 @@ class Desktop:
                         ui.timer(0.01, self._security.refresh, once=True)
                     else:
                         navigate(target)
+                        if target == 'home' and self._check.warned:
+                            self._check.panel.open()
                     if app.native.main_window is not None:
                         app.native.main_window.show()
                         app.native.main_window.restore()
@@ -398,7 +399,7 @@ class Desktop:
             if self._service_alerts is not None:
                 self._service_alerts.close()
             self._service_alerts = install_alerts(self._client)
-            self._client.on_disconnect(self._service_alerts.close)
+            self._client.on_delete(self._service_alerts.close)
         if self._defense_alert is not None:
             self._client.on_disconnect(self._defense_alert.close)
             self._defense_alert.start()
@@ -445,6 +446,7 @@ class Desktop:
                     if icon == 'memory':
                         self._resource_title, self._resource_detail = heading, note
         ui.timer(5, self._refresh_resources, immediate=True)
+        self._check = HomeCheck(self)
         with ui.card().classes('vw-card gap-2'):
             with ui.row().classes('items-center gap-2'):
                 ui.icon('notes', size='21px').classes('text-primary')

@@ -38,12 +38,21 @@ def notify_changes(message, stop):
 
 _hidden = None
 _popup_sender = None
+_popup_ready = None
+
+
+def popup_available():
+    return _popup_sender is not None and _popup_ready is not None and _popup_ready.is_set()
 
 
 def popup_command(nonce, until):
-    if _popup_sender is None:
+    from queue import Full
+    if not popup_available():
         raise RuntimeError('No native popup host')
-    _popup_sender.send((nonce, until))
+    try:
+        _popup_sender.put_nowait((nonce, until))
+    except Full as exc:
+        raise RuntimeError('Popup host busy') from exc
 
 
 def tray_hidden():
@@ -51,79 +60,144 @@ def tray_hidden():
 
 
 class TrayStartup:
-    """Keep the Event out of NiceGUI's pre-spawn pickle probe."""
+    """Keep shared objects out of NiceGUI's pre-spawn pickle probe."""
 
-    def __init__(self, exit_requested, hidden=None, popup=None):
-        global _hidden, _popup_sender
-        from multiprocessing import Event, Pipe
+    def __init__(self, exit_requested, hidden=None, popup=None, ready=None):
+        global _hidden, _popup_sender, _popup_ready
+        from multiprocessing import Event, Queue
         if exit_requested is not None and popup is None:
-            popup, _popup_sender = Pipe(duplex=False)
+            popup = _popup_sender = Queue(maxsize=8)
+            popup.cancel_join_thread()
+            ready = _popup_ready = Event()
         self.popup = popup
+        self.ready = ready
         self.exit_requested = exit_requested
         _hidden = Event() if hidden is None and exit_requested is not None else hidden
         self.hidden = _hidden
 
     def __reduce__(self):
         from multiprocessing.context import get_spawning_popen
-        return TrayStartup, ((self.exit_requested, self.hidden, self.popup)
-                             if get_spawning_popen() is not None else (None, None, None))
+        return TrayStartup, ((self.exit_requested, self.hidden, self.popup, self.ready)
+                             if get_spawning_popen() is not None else (None, None, None, None))
 
     def __call__(self):
         install_tray(self.exit_requested)
         if self.popup is not None:
-            from threading import Thread
-            Thread(target=_popup_host, args=(self.popup, self.exit_requested),
-                   daemon=True, name='VirusWise alert host').start()
+            import webview
+            from System import Action
+            form = webview.windows[0].native
+            form.BeginInvoke(Action(lambda: _popup_host(form, self.popup, self.ready, self.exit_requested)))
 
 
-def _popup_host(pipe, exiting):
-    """Native child: open only a same-origin view, never receive a service token."""
+def _popup_host(main, commands, ready, exiting):
+    """Run on the existing WinForms dispatcher. Never receive a service token."""
     import re
-    import webview
+    from queue import Empty
     from time import monotonic
-    from urllib.parse import urlsplit
-    from ui.nicegui_download_alert import _WindowsDesktop, _bounds
+    from System.Windows.Forms import Timer
 
-    main = webview.windows[0]
-    native = _WindowsDesktop()
-    current = window = None
+    timer = Timer()
+    timer.Interval = 60
+    window = current = None
     expires = 0
-    try:
-        while not exiting.is_set() and not main.events.closed.is_set():
-            if window is not None and monotonic() >= expires:
-                window.destroy()
-                current = window = None
-            if not pipe.poll(.15):
-                continue
-            nonce, until = pipe.recv()
+
+    def shutdown(*_):
+        ready.clear()
+        timer.Dispose()
+        if window is not None:
+            window.Dispose()
+
+    def tick(*_):
+        nonlocal window, current, expires
+        if exiting.is_set():
+            timer.Stop()
+            ready.clear()
+            return
+        try:
+            if window is not None and (window.IsDisposed or monotonic() >= expires):
+                window.Dispose()
+                window = current = None
+            nonce, until = commands.get_nowait()
             if not re.fullmatch('[0-9a-f]{32}', nonce):
-                continue
+                return
             if not until:
                 if nonce == current:
                     expires = 0
-                continue
+                return
             if until <= monotonic():
-                continue
+                return
             if window is not None:
-                window.destroy()
-                current = window = None
-            origin = urlsplit(main.get_current_url())
-            if origin.scheme != 'http' or origin.hostname != '127.0.0.1' or not origin.port:
-                continue
-            x, y, width, height = _bounds(native.work_area(), 96)
-            url = f'http://127.0.0.1:{origin.port}/defense-notice/{nonce}'
-            window = webview.create_window('VirusWise · 主动防御', url=url, x=x, y=y,
-                width=width, height=height, frameless=True, easy_drag=False, resizable=False,
-                focus=False, on_top=True, background_color='#fbfdff')
+                window.Dispose()
+                window = current = None
+            window = _create_popup(main, nonce)
             current, expires = nonce, until
-    except (EOFError, OSError):
-        pass
+        except Empty:
+            pass
+        except Exception as exc:
+            _LOG.warning('Defense popup host failed (%s)', type(exc).__name__)
+
+    timer.Tick += tick
+    main.FormClosed += shutdown
+    timer.Start()
+    ready.set()
+
+
+def _create_popup(main, nonce):
+    # pywebview clears all cookies when initializing each private Edge window.
+    # Reuse the authenticated profile without running that initializer again.
+    from urllib.parse import urlsplit
+    import win32con
+    import win32gui
+    from System.Windows.Forms import DockStyle, Form, FormBorderStyle, FormStartPosition, Screen
+    from Microsoft.Web.WebView2.WinForms import WebView2
+    from ui.nicegui_download_alert import _bounds
+
+    origin = urlsplit(str(main.webview.Source))
+    if origin.scheme != 'http' or origin.hostname != '127.0.0.1' or not origin.port:
+        raise RuntimeError('Desktop origin unavailable')
+    url = f'http://127.0.0.1:{origin.port}/defense-notice/{nonce}'
+    work = Screen.PrimaryScreen.WorkingArea
+    form = Form()
+    try:
+        form.Text = 'VirusWise · 主动防御'
+        form.FormBorderStyle = getattr(FormBorderStyle, 'None')
+        form.ShowInTaskbar = False
+        form.TopMost = True
+        form.StartPosition = FormStartPosition.Manual
+        form.SetBounds(*_bounds((work.Left, work.Top, work.Right, work.Bottom), 96))
+        view = WebView2()
+        view.CreationProperties = main.webview.CreationProperties
+        view.Dock = DockStyle.Fill
+        form.Controls.Add(view)
+
+        def initialized(sender, args):
+            if form.IsDisposed:
+                return
+            try:
+                if not args.IsSuccess:
+                    raise RuntimeError('WebView2 initialization failed')
+                core = sender.CoreWebView2
+                core.Settings.AreDevToolsEnabled = False
+                core.Settings.AreDefaultContextMenusEnabled = False
+                core.Settings.AreBrowserAcceleratorKeysEnabled = False
+                core.NewWindowRequested += lambda _, event: setattr(event, 'Handled', True)
+                core.DownloadStarting += lambda _, event: setattr(event, 'Cancel', True)
+                core.NavigationStarting += lambda _, event: setattr(event, 'Cancel', event.Uri != url)
+                core.Navigate(url)
+            except Exception as exc:
+                _LOG.warning('Defense WebView2 initialization failed (%s)', type(exc).__name__)
+                form.Close()
+
+        view.CoreWebView2InitializationCompleted += initialized
+        hwnd = form.Handle.ToInt64()
+        style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, style | win32con.WS_EX_NOACTIVATE)
+        form.Show()
+        view.EnsureCoreWebView2Async(None)
+        return form
     except Exception:
-        _LOG.exception('Desktop alert host unavailable')
-    finally:
-        if window is not None and not window.events.closed.is_set():
-            window.destroy()
-        pipe.close()
+        form.Dispose()
+        raise
 
 
 def install_tray(exit_requested=None) -> None:

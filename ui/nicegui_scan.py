@@ -541,7 +541,7 @@ class ScanPage:
                     self._deploy = ui.button('部署 ClamAV', icon='download', on_click=self._request_deploy)
                     self._setup_stop = ui.button('取消 ClamAV 准备', on_click=self._cancel_setup).props('flat')
                 self._custom_paths.set_visibility(self._restricted_reason is None)
-                self._mode = ui.select(_MODES, value='file', label='扫描范围',
+                self._mode = ui.select(_MODES, value='quick', label='扫描范围',
                                        on_change=self._mode_changed).classes('w-48')
                 with ui.row().classes('items-center'):
                     self._pick_file = ui.button('选择文件', on_click=partial(self._pick, folder=False),

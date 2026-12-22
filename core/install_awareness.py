@@ -180,7 +180,8 @@ class Awareness:
             if bundled:
                 details.insert(0, "疑似捆绑安装")
             sent = self.publish(owner, details, update, hint.silent or bundled)
-            self.starts[owner, instance] = (now + 600, hint.product, sent or update)
+            outcome = "update" if update else "sent" if sent else None
+            self.starts[owner, instance] = (now + 600, hint.product, outcome)
 
     def registrations(self, identity, lines, records, publish):
         # Serialize the decision with start delivery, not with WMI intake.
@@ -191,9 +192,11 @@ class Awareness:
             for line in dict.fromkeys(lines):
                 if identity and line in records:
                     aliases = records[line]
-                    if any(user == identity and sent and product in aliases
-                           for (user, _), (_, product, sent) in self.starts.items()):
-                        publish([line], "已在安装开始时提醒或已确认更新")
+                    outcomes = {outcome for (user, _), (_, product, outcome) in self.starts.items()
+                                if user == identity and outcome and product in aliases}
+                    if outcomes:
+                        publish([line], "已合并通知：安装开始时已提醒" if "sent" in outcomes
+                                else "已确认常规更新，仅记录")
                         continue
                 pending.append(line)
             if pending and publish(pending, None):

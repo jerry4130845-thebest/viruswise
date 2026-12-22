@@ -258,6 +258,10 @@ def _collect(state, now, stop, *, sid=None, token=None):
 
 def _active():
     """Only a unique, verified interactive logon may receive a notification."""
+    return _active_status()[0]
+
+
+def _active_status():
     import win32ts as wts
     import win32security as security
     from .process_pause import _token_identity
@@ -265,13 +269,21 @@ def _active():
     sessions = [row['SessionId'] for row in wts.WTSEnumerateSessions(wts.WTS_CURRENT_SERVER_HANDLE)
                 if row['State'] == wts.WTSActive and 0 < row['SessionId'] < 0xffffffff]
     if len(sessions) != 1:
-        return None
+        return None, '未通知：存在多个活动会话' if sessions else '未通知：无活动会话'
     with closing(wts.WTSQueryUserToken(sessions[0])) as token:
         sid, session, auth = _token_identity(token, security)
         if (session == sessions[0] and sid.startswith(('S-1-5-21-', 'S-1-12-1-'))
                 and type(auth) is int and auth not in (0, 0x3e4, 0x3e5, 0x3e7)):
-            return sid, session, auth
-    return None
+            return (sid, session, auth), None
+    return None, '未通知：活动会话身份核验未通过'
+
+
+def _recipient():
+    try:
+        return _active_status()
+    except Exception as exc:
+        from .notifier import _diagnosis
+        return None, f'未通知：活动会话身份读取失败（{_diagnosis(exc)}）'
 
 
 def _user_rows(identity, state, now, stop):
@@ -281,7 +293,7 @@ def _user_rows(identity, state, now, stop):
 
     with closing(wts.WTSQueryUserToken(identity[1])) as token:
         if _token_identity(token, security) != identity:
-            return []
+            raise _SessionChanged
         # Never resolve a user's redirected folders with the service's access rights.
         security.ImpersonateLoggedOnUser(token)
         try:
@@ -293,6 +305,10 @@ def _user_rows(identity, state, now, stop):
                 raise _IdentityLost from exc
 
 
+class _SessionChanged(RuntimeError):
+    pass
+
+
 class _IdentityLost(RuntimeError):
     pass
 
@@ -302,15 +318,17 @@ _TOAST = '已提交 Windows Toast 通知'
 
 
 def _notify(identity, text, *, title='VirusWise · 软件变更', warning=False, report=None):
-    if not identity:
-        return '未通知：无唯一可核验的活动会话'
+    if not identity or not identity[1]:
+        return '未通知：无法归属交互账户（非交互会话）'
     from .notifier import Level, service_notice
-    if _active() != identity:
-        return '未通知：会话已变化'
+    current, reason = _recipient()
+    if current != identity:
+        return reason or '未通知：无法归属当前活动账户或登录会话已变化'
 
     def fallback():
-        if _active() != identity:
-            return '未通知：会话已变化'
+        current, reason = _recipient()
+        if current != identity:
+            return reason or '未通知：会话已变化'
         return _message_box(identity[1], title, text, warning)
 
     level = Level.WARNING if warning else Level.INFO
@@ -344,6 +362,8 @@ def _publish(lines, log, identity, skip=None, *, body=None, **options):
         from .notifier import _diagnosis
         result = f'通知失败：{_diagnosis(exc)}'
     detail = '；'.join([*diagnostics, result])
+    if not skip and len(lines) > 1 and result in (_SENT, _TOAST):
+        detail += f'（已合并通知，共 {len(lines)} 项）'
     for line in lines:
         log(f'VirusWise: [安全事件] id=software-{uuid4().hex} {line.replace("·", "・")} · 仅提醒，不拦截 · {detail}')
     return result in (_SENT, _TOAST)
@@ -358,15 +378,20 @@ def _watch(stop, log, awareness=None):
         while not stop.is_set():
             now = time.time()
             changes = _collect(machine, now, stop)
+            current, skip = _recipient()
+            if current != identity:
+                identity, user = current, Changes()
             try:
-                current = _active()
-                if current != identity:
-                    identity, user = current, Changes()
                 if identity and not stop.is_set():
                     changes.extend(_user_rows(identity, user, now, stop))
             except _IdentityLost:
                 return  # Terminate the worker; do not run another operation as this user.
-            except Exception:
+            except _SessionChanged:
+                skip = '未通知：会话已变化'
+                identity, user = None, Changes()
+            except Exception as exc:
+                from .notifier import _diagnosis
+                skip = f'未通知：用户会话采样失败（{_diagnosis(exc)}）'
                 identity, user = None, Changes()
             if awareness:
                 awareness.snapshot(identity, (
@@ -379,9 +404,9 @@ def _watch(stop, log, awareness=None):
                 if not stop.is_set():
                     if awareness and records:
                         awareness.registrations(identity, lines, records,
-                                                lambda batch, skip: _publish(batch, log, identity, skip))
+                                                lambda batch, merged: _publish(batch, log, identity, skip or merged))
                     else:
-                        _publish(lines, log, identity)
+                        _publish(lines, log, identity, skip)
             stop.wait(8)
     finally:
         pythoncom.CoUninitialize()
@@ -395,7 +420,7 @@ class _Monitor:
             from .install_awareness import Awareness
 
             def publish(owner, details, update, warning):
-                return _publish(['；'.join(details)], log, owner if owner[1] else None,
+                return _publish(['；'.join(details)], log, owner,
                                 '常规更新，仅记录' if update else None,
                                 body='\n'.join(details) + '\n\n仅提醒，不拦截。',
                                 title='VirusWise · 安装感知', warning=warning)

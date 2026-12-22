@@ -131,7 +131,8 @@ class SettingsPage:
             for device, label in (('microphone', '麦克风使用提醒'), ('webcam', '摄像头使用提醒')):
                 switch = ui.switch(label, value=True, on_change=partial(self._privacy_changed, device))
                 self._privacy_switches[device] = switch
-            ui.label('当 Windows 检测到应用开始使用设备时发送通知。关闭提醒不会更改设备权限。'
+            ui.label('检测到应用开始使用设备时写入安全日志。同一应用使用同一设备，10 分钟内只提醒一次。'
+                     '关闭对应开关后不再提醒或记录，不更改设备权限。'
                      'VirusWise 不录音，也不采集摄像头画面。').classes('vw-muted text-sm')
             self._privacy_status = ui.label().props('role=status').classes('vw-muted text-sm')
         with settings_card('扫描设置', icon='tune'), settings_card_body():

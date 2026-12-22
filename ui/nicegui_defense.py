@@ -127,12 +127,13 @@ def _service_action_message(action, result):
                 code, '无法确认服务操作结果；请刷新后检查，不要直接重试。')
 
 
-def display_service_status():
+def display_service_status(*, include_history=False):
     """Keep live file protection separate from boot whitelist readiness."""
     result = service_status()
     if (not isinstance(result, dict) or result.get('ok') is not True
             or result.get('deployment_matches') is not True or result.get('service_state') != 'running'
-            or result.get('readiness') in ('delay_waiting', 'powershell')):
+            or result.get('readiness') == 'delay_waiting'
+            or (not include_history and result.get('readiness') == 'powershell')):
         return result
     try:
         from core.defense_pause_protocol import desktop_defense_history
@@ -142,6 +143,7 @@ def display_service_status():
     if not isinstance(history, dict):
         return result
     state = history.get('file_state', '')
+    result = dict(result, file_state=state, process_state=history.get('process_state'))
     flags = {'observing_etw_running_d': '批量删除', 'observing_etw_running_m': '批量修改',
              'observing_etw_running_dm': '批量删除和修改'}.get(state)
     if flags:
@@ -295,12 +297,11 @@ class SecurityHistoryPage:
         with ui.card().classes('vw-card w-full min-w-0 gap-3'):
             with ui.row().classes('w-full items-center justify-between'):
                 ui.label('安全日志').classes('vw-title')
-                if not self._restricted:
-                    self._refresh = ui.button('刷新', icon='refresh', on_click=self.refresh).props('rounded no-caps')
+                self._refresh = ui.button('刷新', icon='refresh', on_click=self.refresh).props('rounded no-caps')
             if self._restricted:
-                ui.label('仅本部署的管理员可查看安全日志。').classes(_TEXT_STYLE)
-                return
-            ui.label('仅显示安全事件，每个事件保留最新处理结果。').classes(_TEXT_STYLE)
+                ui.label('当前仅显示本账户的隐私记录。查看服务事件需要管理员权限。').classes(_TEXT_STYLE)
+            else:
+                ui.label('仅显示安全事件，每个事件保留最新处理结果。').classes(_TEXT_STYLE)
             self._status = ui.label().props('role=status').classes(_TEXT_STYLE)
             columns = [dict(name=k, field=k, label=v, align='left', style='white-space:normal;overflow-wrap:anywhere')
                        for k, v in (('time', '本地时间'), ('event', '行为与程序'), ('action', '处理'), ('result', '结果'))]
@@ -311,20 +312,27 @@ class SecurityHistoryPage:
         if self._active != active:
             self._activation += 1
             self._active = active
-            if not active and not self._closed and not self._restricted:
+            if not active and not self._closed:
                 self._table.rows = []
                 self._table.update()
                 self._table.set_visibility(False)
                 self._status.set_text('')
 
     def _available(self):
-        return (self._active and not self._closed and not self._restricted
-                and self._client.has_socket_connection and _service_admin())
+        return self._active and not self._closed and self._client.has_socket_connection
+
+    def _read_rows(self):
+        from core.security_history import recent_events, recent_privacy_events
+        if not self._restricted and _service_admin():
+            try:
+                return recent_events(), False
+            except PermissionError:
+                pass
+        return recent_privacy_events(), True
 
     async def refresh(self):
         if not self._available():
             return
-        from core.security_history import recent_events
         activation = self._activation
         async with self._lock:
             if self._activation != activation or not self._available():
@@ -334,8 +342,9 @@ class SecurityHistoryPage:
             self._status.set_text('正在读取 Windows 应用程序日志…')
             try:
                 try:
-                    rows = await run.io_bound(recent_events)
-                    status = f'近期安全事件 {len(rows)} 条（最多 100 条）。'
+                    rows, personal = await run.io_bound(self._read_rows)
+                    scope = '仅本账户隐私记录' if personal else '近期安全事件'
+                    status = f'{scope} {len(rows)} 条（最多 100 条）。'
                 except Exception:
                     rows, status = [], '无法验证本部署的服务或读取应用程序日志。'
                 if self._activation == activation and self._available():
@@ -377,6 +386,7 @@ class DefensePage:
         self._policy_files = []
         self._service_result = None
         self._service_revision = 0
+        self._service_intent = None
         self._service_pending_delete = False
         self._service_busy = False
         self._policy_remove_buttons = []
@@ -853,6 +863,9 @@ class DefensePage:
                 work = partial(operation, allow_system_effects=True)
             self._service_action_status.set_text('正在请求 Windows…')
             result = await run.io_bound(work)
+            if isinstance(result, dict) and (result.get('ok') or result.get('stop_requested')
+                                             or result.get('uninstall_requested')):
+                self._service_intent = action
             if isinstance(result, dict) and result.get('code') == 'pending_delete':
                 self._service_pending_delete = True
             if not self._closed:

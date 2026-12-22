@@ -195,7 +195,7 @@ def serve_pipe(pipe, stop, guard, *, history=None, user_sid=None):
 
 
 @contextmanager
-def _verified_service_peer(pipe, *, require_ready=True):
+def _verified_service_peer(pipe, *, require_ready=True, query_only=False):
     """Pin the running SCM service bound to this connected pipe handle."""
     import win32api
     import win32con
@@ -212,15 +212,32 @@ def _verified_service_peer(pipe, *, require_ready=True):
                 or win32pipe.GetNamedPipeServerProcessId(pipe) != pid
                 or win32pipe.GetNamedPipeServerSessionId(pipe) != 0):
             raise PermissionError('Pipe is not bound to the running service')
-        with closing(win32api.OpenProcess(0x101000, False, pid)) as process:
+        # Alert queries need no synchronization rights on the SYSTEM process.
+        # Keep the process object pinned and verify its token, status and SCM
+        # binding even where the DACL does not grant SYNCHRONIZE to admins.
+        import pywintypes
+        try:
+            handle = win32api.OpenProcess(0x101000, False, pid)
+            can_wait = True
+        except pywintypes.error as exc:
+            if not query_only or exc.winerror != 5:  # ERROR_ACCESS_DENIED
+                raise
+            handle = win32api.OpenProcess(0x1000, False, pid)
+            can_wait = False
+        with closing(handle) as process:
             with closing(security.OpenProcessToken(process, win32con.TOKEN_QUERY)) as token:
                 if _token_identity(token, security)[:2] != ('S-1-5-18', 0):
                     raise PermissionError('Pipe server must be LocalSystem in session zero')
             if require_ready and read_ready_snapshot(pid) is None:
                 raise PermissionError('Service has no fresh authenticated readiness record')
             latest = service.query()
+            if not can_wait:
+                import win32process
+                running = win32process.GetExitCodeProcess(process) == win32con.STILL_ACTIVE
+            else:
+                running = win32event.WaitForSingleObject(process, 0) == win32event.WAIT_TIMEOUT
             if (latest['service_state'] != 'running' or latest['process_id'] != pid
-                    or win32event.WaitForSingleObject(process, 0) != win32event.WAIT_TIMEOUT
+                    or not running or win32pipe.GetNamedPipeServerSessionId(pipe) != 0
                     or win32pipe.GetNamedPipeServerProcessId(pipe) != pid):
                 raise PermissionError('Service instance changed during verification')
             yield
@@ -347,4 +364,3 @@ class ServicePauseEndpoint:
             raise TimeoutError('Pause endpoint did not finish cancelling its worker')
         self._stop.Close()
         self._closed = True
-

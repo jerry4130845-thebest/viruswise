@@ -122,7 +122,8 @@ def _applications(reg, parent, desktop=False):
             except FileNotFoundError:
                 continue
             if kind == end_kind == reg.REG_QWORD and start > 0:
-                yield name.casefold(), (start, stop, label)
+                app = ntpath.normcase(name.replace("#", "/")) if desktop else name
+                yield app.casefold(), (start, stop, label)
 
 
 def _sample(sid, device):
@@ -209,6 +210,11 @@ class _CaptureSessions:
                     return None
             length = self.c.c_ulong(32768)
             buf = self.c.create_unicode_buffer(length.value)
+            family = self.kernel.GetPackageFamilyName
+            family.argtypes = [self.ptr, self.c.POINTER(self.c.c_ulong), self.c.c_wchar_p]
+            if family(int(process), self.c.byref(length), buf) == 0:
+                return buf.value.casefold(), buf.value
+            length.value = len(buf)
             if self.image(int(process), 0, buf, self.c.byref(length)):
                 name = ntpath.basename(buf.value)
                 if name and name.isprintable():
@@ -267,7 +273,8 @@ def _starts(previous, current, since, now):
 def _claim(identity, device, app, start):
     import win32event
     # Linked elevated and filtered tokens may have distinct authentication IDs.
-    key = repr((identity[:2], device, app, start)).encode("utf-8")
+    scope = identity[0] if start == "toast" else identity[:2]
+    key = repr((scope, device, app, start)).encode("utf-8")
     name = "Global\\VirusWise.Privacy." + hashlib.sha256(key).hexdigest()
     # Only the first creation sets this auto-reset event. Exactly one observer
     # consumes it; do not rely on GetLastError surviving Python calls.
@@ -283,13 +290,88 @@ def _notify(service, identity, device, label):
     body = f"{label} 开始使用{_DEVICES[device]}。"
     if service:
         from .windows_toast import send_session
-        return send_session(identity, title, body, False, page="home")
+        return send_session(identity, title, body, False, page="security")
     from .windows_toast import show
-    return show(title, body, False, "home")
+    return show(title, body, False, "security")
 
 
 def _filetime():
     return time.time_ns() // 100 + 116444736000000000
+
+
+class _Activity:
+    """Merge live and registry evidence into one active interval per application."""
+
+    def __init__(self):
+        self.live = self.registry = None
+        self.since = _filetime()
+        self.ended = {}
+        self.claims = {}
+
+    def close(self):
+        for handle in self.claims.values():
+            handle.Close()
+        self.claims.clear()
+
+    def starts(self, identity, device, active):
+        now = _filetime()
+        # Some camera drivers do not produce idle callbacks. Skip the first
+        # poll, but allow the first confirmed stream after an unknown baseline.
+        if active is None and self.live is None:
+            self.live = {}
+        self.ended = {k: t for k, t in self.ended.items() if now - t <= 10 * _SECOND}
+        before = self.live or {}
+        candidates = {}
+        if active is not None:
+            if self.live is not None:
+                for app in before.keys() - active.keys():
+                    self.ended[app] = now
+                    self._release(app)
+                candidates.update((k, v) for k, v in active.items() if k not in before)
+            self.live = dict(active)
+        try:
+            current = _sample(identity[0], device)
+        except (OSError, ValueError):
+            self.registry = None
+        else:
+            if active is None and self.registry:
+                # No callback alone is not a release. A matching Windows stop
+                # can, however, close the last stream even without an idle report.
+                for app in list(before):
+                    old = self.registry.get(app)
+                    row = current.get(app)
+                    if old and not old[1] and row and row[0] == old[0] and row[1] >= old[0]:
+                        self.live.pop(app, None)
+                        self._release(app)
+            # A missing/late stop cannot cancel direct evidence of active use.
+            for app in list(self.claims):
+                if app not in (self.live or {}) and (app not in current or current[app][1]):
+                    self._release(app)
+            for app, start, label in _starts(self.registry, current, self.since, _filetime()):
+                if app in (self.live or {}) or app in before or start <= self.ended.get(app, 0):
+                    continue
+                # A newer start is sufficient even if polling missed the release.
+                self._release(app)
+                candidates[app] = label
+            self.registry = current
+        for app, label in candidates.items():
+            if app in self.claims or len(self.claims) >= 128:
+                continue
+            try:
+                handle = _claim(identity, device, app, "active")
+            except Exception:
+                continue  # An inaccessible shared gate must not create two records.
+            if handle is not None:
+                self.claims[app] = handle
+                yield app, label
+
+    def _release(self, app):
+        handle = self.claims.pop(app, None)
+        if handle is not None:
+            handle.Close()
+
+
+_COOLDOWN = 600
 
 
 class _Monitor:
@@ -297,6 +379,10 @@ class _Monitor:
         self.service = service
         self.stop = threading.Event()
         self._reported = set()
+        self._last_check = None
+        self._states = {key: "unknown" for key in _DEVICES}
+        self._activity = {}
+        self._cooldowns = {}
         self.thread = threading.Thread(target=self._run, name="privacy-monitor", daemon=True)
         self.thread.start()
 
@@ -322,15 +408,28 @@ class _Monitor:
         except Exception:
             pass
 
+    def health(self) -> dict[str, str]:
+        # No hardware or registry calls from self-check/UI threads.
+        states = self._states.copy()
+        if not self.thread.is_alive() and not self.stop.is_set():
+            return {k: "failed" if v != "disabled" else v for k, v in states.items()}
+        if self._last_check is None or time.monotonic() - self._last_check > 30:
+            return {k: "unknown" if v != "disabled" else v for k, v in states.items()}
+        return states
+
+    def _reset(self):
+        for activity in self._activity.values():
+            activity.close()
+        self._activity.clear()
+        self._states = {key: "unknown" for key in _DEVICES}
+
     def _run(self):
         from contextlib import nullcontext
         if self.service:
             from utils.user_storage import deployment_mode
             if deployment_mode() != "machine":
                 return
-        previous = {}
         account = audio = None
-        claims = []
         try:
             try:
                 audio = _CaptureSessions()
@@ -338,20 +437,26 @@ class _Monitor:
                 self._diagnose("音频会话初始化失败，使用 Windows 访问记录", exc)
             while not self.stop.is_set():
                 try:
+                    for key, (expiry, handle) in list(self._cooldowns.items()):
+                        if time.monotonic() >= expiry:
+                            handle.Close()
+                            del self._cooldowns[key]
                     identity = _identity(self.service)
                     if identity != account:
-                        previous.clear()
+                        self._reset()
                         account = identity
                     if identity:
-                        # Query Core Audio on its own MTA thread, outside user impersonation.
-                        active = None
-                        if audio is not None:
-                            try:
-                                active = audio.sample(identity)
-                            except Exception as exc:
-                                self._diagnose("麦克风会话查询失败，使用 Windows 访问记录", exc)
                         with _as_user(identity) if self.service else nullcontext() as token:
-                            notices = self._poll(identity, previous, token, claims, active)
+                            enabled = _user_preferences(token) if self.service else read_preferences()
+                        # Both metadata sources run on this MTA worker, never under impersonation.
+                        live = self._sample_live(identity, enabled, audio)
+                        if self.stop.is_set():
+                            break
+                        if _identity(self.service) != identity:
+                            self._reset()
+                            continue
+                        with _as_user(identity) if self.service else nullcontext() as token:
+                            notices = self._poll(identity, enabled, live, token)
                         for device, label in notices:
                             if self.stop.is_set() or _identity(self.service) != identity:
                                 break
@@ -364,69 +469,81 @@ class _Monitor:
                     return
                 except Exception as exc:
                     self._diagnose("读取隐私提醒状态失败", exc)
-                    previous.clear()
+                    self._reset()
                 self.stop.wait(1)
         finally:
-            for _, _, _, handle in claims:
+            self._reset()
+            for _, handle in self._cooldowns.values():
                 handle.Close()
             if audio is not None:
                 audio.close()
 
-    def _poll(self, identity, previous, token, claims, active=None):
-        notices = []
-        preferences = None
-        live = previous.get("capture")
-        if active is not None:
-            previous["capture"] = active
-        # Keep one shared claim for the entire active period, not a time bucket.
-        for entry in claims[:]:
-            owner, app, expiry, handle = entry
-            ended = app is not None and active is not None and app not in active
-            if owner != identity or ended or (expiry is not None and time.monotonic() >= expiry):
-                handle.Close()
-                claims.remove(entry)
-        for index, device in enumerate(_DEVICES):
-            starts = []
-            if device == "microphone" and active is not None and live is not None:
-                # ConsentStore can report a start one tick before the audio session becomes visible.
-                recent = previous.get("reported_mic", {})
-                starts.extend((app, None, label) for app, label in active.items()
-                              if app not in live and recent.get(app, 0) < time.monotonic())
-            if device == "microphone":
-                previous["reported_mic"] = {k: v for k, v in previous.get("reported_mic", {}).items()
-                                            if v > time.monotonic() and k not in (active or {})}
-            before = _filetime()
+    def _sample_live(self, identity, enabled, audio):
+        live = {key: None for key in _DEVICES}
+        if enabled[0] and audio is not None:
             try:
-                current = _sample(identity[0], device)
-            except (OSError, ValueError):
-                previous.pop(device, None)
-            else:
-                old, since = previous.get(device, (None, before))
-                previous[device] = current, since
-                for app, start, label in _starts(old, current, since, _filetime()):
-                    if device == "microphone":
-                        # A single capture may also be reported by ConsentStore.
-                        path = ntpath.normcase(app.replace("#", "/"))
-                        if path in (active or {}) or path in (live or {}):
-                            continue
-                        previous["reported_mic"][path] = time.monotonic() + 2
-                    starts.append((app, start, label))
-            for app, start, label in starts:
-                if preferences is None:
-                    preferences = _user_preferences(token) if self.service else read_preferences()
-                if not preferences[index] or len(claims) >= 64:
+                live["microphone"] = audio.sample(identity)
+            except Exception as exc:
+                self._diagnose("麦克风会话查询失败，使用 Windows 访问记录", exc)
+        if enabled[1]:
+            try:
+                from .camera_activity import sample
+                live["webcam"] = sample(identity)
+            except Exception as exc:
+                self._diagnose("摄像头会话查询失败，使用 Windows 访问记录", exc)
+        return live
+
+    def _poll(self, identity, enabled, live, token):
+        notices = []
+        states = {}
+        for index, device in enumerate(_DEVICES):
+            if not enabled[index]:
+                states[device] = "disabled"
+                if device in self._activity:
+                    self._activity.pop(device).close()
+                continue
+            states[device] = "active" if live[device] is not None else "unknown"
+            if device not in self._activity:
+                self._activity[device] = _Activity()
+            for app, label in self._activity[device].starts(identity, device, live[device]):
+                # Settings may have changed while waiting for a camera callback.
+                latest = _user_preferences(token) if self.service else read_preferences()
+                if not latest[index] or self.stop.is_set():
                     continue
-                try:
-                    handle = _claim(identity, device, app, start)
-                except Exception:
-                    continue
-                if handle is not None:
-                    if start is None:
-                        claims.append((identity, app, None, handle))
-                    else:
-                        claims.append((identity, None, time.monotonic() + 15, handle))
+                if self._record(identity, device, app, label):
                     notices.append((device, label))
+        self._states = states
+        self._last_check = time.monotonic()
         return notices
+
+    def _record(self, identity, device, app, label):
+        from .security_history import log_privacy, last_privacy_toast, _valid_label
+        if not _valid_label(label):
+            return False
+        sid = identity[0]
+        key = hashlib.sha256(repr((sid, device, app)).encode("utf-8")).hexdigest()
+        toast = False
+        if key not in self._cooldowns and len(self._cooldowns) < 1024:
+            try:
+                gate = _claim(identity, device, app, "toast")
+            except Exception as exc:
+                gate = None
+                self._diagnose("提醒限频状态不可用", exc)
+            if gate is not None:
+                try:
+                    last = last_privacy_toast(sid, key)
+                except Exception as exc:
+                    self._diagnose("无法读取历史限频状态", exc)
+                    last = 0
+                elapsed = time.time() - last / 1000
+                toast = not last or not 0 <= elapsed < _COOLDOWN
+                remaining = _COOLDOWN if toast else _COOLDOWN - elapsed
+                self._cooldowns[key] = time.monotonic() + remaining, gate
+        try:
+            log_privacy(sid, device, label, key, toast)
+        except Exception as exc:
+            self._diagnose("隐私安全日志写入失败", exc)
+        return toast
 
 
 def start_privacy_monitor(*, service=False):

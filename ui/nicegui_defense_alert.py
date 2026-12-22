@@ -184,7 +184,8 @@ class _ServiceAlerts:
         self.client = client
         self.closed = False
         self.dialog = None
-        self.timer = ui.timer(.7, self.poll)
+        self.started = False
+        self.timer = ui.timer(.5, self.poll)
 
     def dismiss(self):
         if self.dialog is not None:
@@ -204,38 +205,59 @@ class _ServiceAlerts:
             body['token'] = token
         return await asyncio.to_thread(alert_request, body)
 
-    def desktop_allowed(self):
-        from ui.nicegui_tray import tray_hidden
+    def health(self):
+        if self.closed or not self.client.has_socket_connection:
+            return 'unknown'
+        if getattr(self.timer, '_is_canceled', False):
+            return 'failed'
+        return 'active' if self.started else 'unknown'
+
+    async def desktop_allowed(self):
+        import asyncio
+        from ui.nicegui_tray import popup_available, tray_hidden
+        if not tray_hidden():
+            return True
         from ui.nicegui_settings import prefer_tray_alerts
-        return not tray_hidden() or prefer_tray_alerts()
+        return popup_available() and await asyncio.to_thread(prefer_tray_alerts)
 
     async def poll(self):
-        import asyncio
         from time import monotonic
+        from utils.logging import main_log
         if self.closed or not self.client.has_socket_connection:
             return
+        self.started = True
         token = None
+        stage = '路由检查'
         try:
+            if not await self.desktop_allowed() or self.closed:
+                return
+            stage = '轮询'
             item = await self.request('poll')
             if self.closed or not item:
                 return
             token = item['token']
-            if (self.desktop_allowed() and not self.closed and
-                    min(item['until'], item['deadline']) > monotonic() + .35):
+            stage = '首次显示期限不足'
+            action = 'fallback'
+            if min(item['until'], item['deadline']) > monotonic() + .35:
+                stage = '窗口显示或心跳'
                 action = await self.present(item)
-            else:
-                action = 'fallback'
             self.dismiss()
             if not self.closed:
-                await self.request(action, token)
-        except Exception:
-            # A missing heartbeat expires on the service even on abrupt exit.
-            self.dismiss()
+                if action == 'fallback':
+                    main_log(f'主动防御提醒：{stage}未完成，交由服务回退。')
+                stage = '提交处置'
+                if await self.request(action, token) is not True:
+                    main_log('主动防御提醒：服务未确认处置，仍由服务计时。')
+        except Exception as exc:
+            # Do not log the offer, URL, process name or service token.
             if token and not self.closed:
+                main_log(f'主动防御提醒：{stage}异常（{type(exc).__name__}），交由服务回退。')
                 try:
                     await self.request('fallback', token)
                 except Exception:
                     pass
+            else:
+                logging.getLogger(__name__).debug('Defense alert %s (%s)', stage, type(exc).__name__)
         finally:
             self.dismiss()
 
@@ -243,27 +265,73 @@ class _ServiceAlerts:
         import asyncio
         from time import monotonic
         from ui.nicegui_defense_popup import Popup
-        popup = self.dialog = Popup(item['message'], item['deadline'],
-                                    controls=item.get('controls') is True,
-                                    extended=bool(item.get('extended')))
-        popup.open()
-        shown = False
+        from ui.nicegui_tray import popup_available, tray_hidden
+        from utils.logging import main_log
+
         until = min(item['until'], item['deadline'])
-        while not self.closed and self.client.has_socket_connection and monotonic() < until:
-            if not self.desktop_allowed():
+        for inline in (False, True):
+            if self.closed or not self.client.has_socket_connection or monotonic() >= until:
                 break
-            if not await popup.visible():
-                if shown:
-                    break
-                await asyncio.sleep(.05)
+            if inline and tray_hidden():
+                break
+            if not inline and not popup_available():
+                main_log('主动防御提醒：独立窗口宿主未就绪。')
                 continue
-            if self.closed or await self.request('shown', item['token']) is not True:
+            popup = self.dialog = Popup(item['message'], item['deadline'],
+                                        controls=item.get('controls') is True,
+                                        extended=bool(item.get('extended')))
+            route = '主窗口' if inline else '独立窗口'
+            shown = False
+            stage = '打开'
+            try:
+                if inline:
+                    popup.open_inline(self.client)
+                else:
+                    popup.open()
+                # Reserve part of the original offer for a same-page retry.
+                first = until if inline or tray_hidden() else until - .65
+                while not self.closed and self.client.has_socket_connection:
+                    remaining = (until if shown else first) - monotonic()
+                    if remaining <= 0:
+                        break
+                    stage = '心跳' if shown else '页面加载'
+                    async with asyncio.timeout(remaining):
+                        if (inline and tray_hidden()) or not await self.desktop_allowed():
+                            return 'fallback'
+                        if popup.client is not None:
+                            stage = '渲染回执' if popup.client.has_socket_connection else '窗口连接'
+                        visible = await popup.visible()
+                    if not visible:
+                        if shown:
+                            break
+                        await asyncio.sleep(.05)
+                        continue
+                    if self.closed or not self.client.has_socket_connection or monotonic() >= until:
+                        return 'fallback'
+                    stage = '心跳' if shown else '首次可见握手'
+                    if await self.request('shown', item['token']) is not True:
+                        main_log(f'主动防御提醒：{route}{stage}未获服务确认。')
+                        return 'fallback'
+                    if self.closed or not self.client.has_socket_connection or popup.closed:
+                        return 'fallback'
+                    if not shown:
+                        main_log(f'主动防御提醒：{route}已显示，服务已确认。')
+                    shown = True
+                    until = min(item['deadline'], monotonic() + 1.5)
+                    if popup.choice:
+                        return popup.choice
+                    await asyncio.sleep(.35)
+            except Exception as exc:
+                if stage == '首次可见握手':
+                    main_log(f'主动防御提醒：{route}首次可见握手异常。')
+                    return 'fallback'
+                stage += f'异常（{type(exc).__name__}）'
+            finally:
+                self.dismiss()
+            if shown:
+                main_log(f'主动防御提醒：{route}{stage}中断。')
                 break
-            shown = True
-            until = min(item['deadline'], monotonic() + 1.5)
-            if popup.choice:
-                return popup.choice
-            await asyncio.sleep(.35)
+            main_log(f'主动防御提醒：{route}{stage}未完成。')
         return 'fallback'
 
 
