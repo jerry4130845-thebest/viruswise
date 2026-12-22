@@ -159,9 +159,11 @@ class AboutPanel:
                 ui.label('Made with')
                 ui.label('♥').style('color:#e05262;font-size:1.4em').props('aria-label=爱心')
                 ui.label('by Jerry')
-            ui.label('With help from ChatGPT · DeepSeek · Qwen').classes('vw-muted')
+            ui.label('With help from ChatGPT · GitHub Copilot · DeepSeek · Qwen').classes('vw-muted')
             ui.label('第一版，是 Jerry 和网页版 ChatGPT 一起写的一个黑框框，只会用 VirusTotal 扫描文件。'
-                     '后来有了 DeepSeek 和千问的帮助，最后又在 DSH 里和 ChatGPT 重逢。').classes(
+                     '在 PyQt6 那段日子里，GitHub Copilot 帮 Jerry 修好了主动防御。'
+                     '一路上还有 DeepSeek 和千问的帮助。界面从 PyQt6 换到 CustomTkinter，'
+                     '最后，Jerry 在 DSH 里和 ChatGPT 重逢，终于用上了心心念念的 NiceGUI。').classes(
                          'vw-muted text-sm max-w-xl leading-relaxed')
         with ui.dialog() as self._install_dialog, ui.card().classes('vw-card max-w-full'):
             self._install_prompt = ui.label().classes('break-all')

@@ -1,3 +1,9 @@
+# VirusWise 3.1.0 Preview 发布准备
+
+范围：仅准备 3.1.0 Preview 版本号与关于页贡献墙，补上 GitHub Copilot 的主动防御救场和 PyQt6 → CustomTkinter → NiceGUI 历程。用户正在编辑的更新说明保留，不提交或发布；看过小爱心、完成安装版复查后再决定 Stable。
+
+结果：版本与 NiceGUI 贡献墙控件验证通过。尚未构建和实机复查。
+
 # 任务规划：VirusWise 隐私日志、拦截窗、自检与贡献墙
 > 状态：源码和隔离验证完成，待 Windows 安装版验收。
 

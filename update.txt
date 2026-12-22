@@ -1,2 +1,6 @@
-New Privacy Protection updated
-新的隐私保护功能
+- 优化隐私保护与设备使用提醒
+- 修复麦克风识别和通知重复问题
+- 改进批量删除、修改防护体验
+- Improved privacy protection and device activity alerts
+- Fixed microphone detection and duplicate notifications
+- Improved protection for bulk delete and modify actions
