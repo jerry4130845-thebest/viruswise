@@ -4,8 +4,10 @@ from time import monotonic
 from uuid import uuid4
 
 from ui.nicegui_theme import (ALERT_SURFACE, ALERT_PRIMARY, ALERT_INK, ALERT_MUTED,
-                              ALERT_FONT, ALERT_BORDER, ALERT_TINT)
+                              ALERT_FONT, ALERT_BORDER)
 
+_PANEL_TINT = '#eff5ff'
+_RELEASE_TINT = '#dcecff'
 _pending = {}
 
 
@@ -78,7 +80,7 @@ def register_popup():
     from nicegui import ui
 
     ui.add_css(f'''
-        .vw-defense-name {{ overflow-wrap:anywhere; overflow:auto; background:{ALERT_TINT};
+        .vw-defense-name {{ overflow-wrap:anywhere; overflow:auto; background:{_PANEL_TINT}; color:{ALERT_INK};
             border-radius:6px; width:100%; padding:6px 9px; flex:1; min-height:1.5em; }}
         .vw-defense-buttons {{ margin-top:auto; width:100%; justify-content:flex-end; gap:6px; }}
         .vw-defense-buttons button {{ font-size:clamp(11px,3.5vw,14px); padding:4px 9px; }}
@@ -106,7 +108,7 @@ def _render(popup):
                    '批量修改': ('edit_note', '已暂停批量修改'),
                    'CMD 下载': ('terminal', '已暂停可疑下载')}.get(reason, ('shield', '主动防御已暂停程序'))
     with ui.row().classes('items-center gap-2 flex-nowrap'):
-        ui.icon(icon, size='22px').style(f'background:{ALERT_TINT};color:{ALERT_PRIMARY};'
+        ui.icon(icon, size='22px').style(f'background:{_PANEL_TINT};color:{ALERT_PRIMARY};'
                                          'border-radius:50%;padding:6px')
         ui.label(title).style('font-weight:700;font-size:clamp(16px,5vw,20px)')
     popup.counter = ui.label(popup.countdown()).style(f'color:{ALERT_MUTED}')
@@ -132,5 +134,6 @@ def _render(popup):
                     '将剩余时间设为 5 分钟，仅限一次')
         else:
             ui.button('等待自动恢复', on_click=lambda: popup.decide('wait')).props('flat no-caps')
-        ui.button('仅本次放行', color=ALERT_PRIMARY, on_click=lambda: popup.decide('release')).props('unelevated no-caps')
+        ui.button('仅本次放行', color=None, on_click=lambda: popup.decide('release')).props(
+            'unelevated no-caps').style(f'background:{_RELEASE_TINT};color:{ALERT_PRIMARY}')
     popup.client = ui.context.client

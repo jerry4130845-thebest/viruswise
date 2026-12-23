@@ -513,11 +513,11 @@ class DefensePage:
                      '在设定时间内，同一进程删除或修改的不同文件数达到对应阈值即可触发暂停，无需累计积分。').classes(_TEXT_STYLE)
             with ui.row().classes('flex-wrap items-center gap-3'):
                 self._policy_threshold = ui.number('批量删除阈值（个）', value=5, min=1, max=_MAX_BATCH_THRESHOLD,
-                                                   step=1, on_change=self._policy_changed)
+                                                   step=1, on_change=self._policy_changed).classes('w-44 max-w-full')
                 self._policy_modify_threshold = ui.number('批量修改阈值（个）', value=10, min=1, max=_MAX_BATCH_THRESHOLD,
-                                                          step=1, on_change=self._policy_changed)
+                                                          step=1, on_change=self._policy_changed).classes('w-44 max-w-full')
                 self._policy_window_seconds = ui.number('统计窗口（秒）', value=1, min=1, max=_MAX_BATCH_SECONDS,
-                                                        step=1, on_change=self._policy_changed)
+                                                        step=1, on_change=self._policy_changed).classes('w-44 max-w-full')
 
     def _can_edit_policy(self):
         return (self._session_available() and _service_admin() and self._policy_loaded
