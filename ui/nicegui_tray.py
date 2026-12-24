@@ -9,7 +9,7 @@ _UNAVAILABLE = '无法收进系统托盘，主窗口将保持打开。可在设�
 __all__ = ['install_tray', 'notify_changes']
 
 
-def notify_changes(message, stop):
+def notify_changes(message, stop, *, title='VirusWise · 软件变更', warning=False):
     """A transient Shell icon also works when the native form has no tray icon."""
     from threading import Thread
 
@@ -24,7 +24,7 @@ def notify_changes(message, stop):
                 gui.Shell_NotifyIcon(gui.NIM_ADD, (hwnd, 1, gui.NIF_ICON | gui.NIF_TIP, 0, icon, 'VirusWise'))
                 try:
                     gui.Shell_NotifyIcon(gui.NIM_MODIFY, (hwnd, 1, gui.NIF_INFO, 0, icon, 'VirusWise',
-                                                         message[:125], 10000, 'VirusWise · 软件变更', 1))
+                                                         message[:125], 10000, title[:63], 2 if warning else 1))
                     stop.wait(12)
                 finally:
                     gui.Shell_NotifyIcon(gui.NIM_DELETE, (hwnd, 1))

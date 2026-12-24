@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style><canvas></canvas><script type="module">
+import {stageSize} from './motion.js';import {DUR,cues} from './timeline.js';
+const {W,H}=stageSize(),el=document.querySelector("canvas"),c=el.getContext("2d"),im=new Image();el.width=W;el.height=H;im.src="assets/gui.png";await im.decode();window.DUR=DUR;
+const ink='#102746',mint='#00a77c',red='#ff594a',paper='#fcf8ed';function box(x,y,w,h,r,f){c.fillStyle=f;c.beginPath();c.roundRect(x,y,w,h,r);c.fill()}function txt(s,x,y,z,f=ink,w=700){c.font=w+' '+z+'px "Microsoft YaHei",Arial';c.fillStyle=f;c.fillText(s,x,y)}function layer(a,fn){c.save();c.globalAlpha*=a;fn();c.restore()}
+window.render=t=>{let p=(a,b)=>{let u=Math.max(0,Math.min(1,(t-a)/(b-a)));return u*u*(3-2*u)}, q=k=>p(...cues[k]),g=q('gui'),d=q('break'),j=q('join'),e=q('end'),h=q('heart'),b=q('boot'),r=d-j; c.setTransform(W/1728,0,0,H/1080,0,0);box(0,0,1728,1080,0,paper);
+for(let y=18;y<1080;y+=34)for(let x=18;x<1728;x+=34)box(x,y,2,2,1,'#1529501d');
+txt('VirusWise',88,100,42);txt('开发手记    /    JERRY',1325,96,25);box(88,138,1552,2,0,ink);
+const cap=(a,s,v,k,f)=>layer(Math.max(0,2*a-1),()=>{c.translate(0,48*(1-a));txt(s,88,388,73);txt(v,86,504,88,f);txt(k,92,600,32,ink,500)});
+cap(1-g,'最开始，','一个黑框框。','Jerry  ×  网页版 ChatGPT',mint);cap(g*(1-j),'主动防御，','卡住了。','PyQt6   /   界面示意',red);cap(j*(1-e),'主动防御，','回来了！','谢谢你，GitHub Copilot。',mint);cap(e,'还挺','好看的。','NiceGUI   /   实机画面',mint);
+c.save();c.translate(1160,532);c.rotate(-.045*(1-g)+.04*r);let scale=.82+.18*b+.045*r;c.scale(scale,scale);let w=800+66*e,H0=502+86*g+(866*im.height/im.width-588)*e; c.translate(-w/2,-H0/2);
+c.shadowColor='#132d5038';c.shadowBlur=42*W/1728;c.shadowOffsetY=22*H/1080;box(0,0,w,H0,26,ink);c.shadowColor='transparent';c.beginPath();c.roundRect(0,0,w,H0,26);c.clip();box(0,0,w,H0,26,'white');layer(1-g,()=>box(0,0,w,H0,26,ink));
+for(let i=0;i<3;i++)box(31+i*32,26,18,18,9,[red,'#ffbf45','#24c798'][i]);txt('VirusWise',145,46,26,`rgb(${252-236*g},${248-209*g},${237-167*g})`);
+layer(1-p(1.55,1.94),()=>{txt('> '+ 'VirusWise'.slice(0,Math.floor(9*b)),54,189,58,'#8bfad3');txt('VirusTotal   /   文件扫描',55,274,38,paper,500);txt('选择一个文件',56,386,32,'#abbfd4')});
+for(let i=0;i<3;i++){let f=p(1.94+i*.11,2.95+i*.11);box(54,320+i*45- f*(195-i*24),f*(220-34*i),8+f*24,10,i?'#dfeaf1':'#7ce1c4')}
+box(52+g*224,420+g*64,24+g*224,43+g*19,4+10*g,'#48deb0');layer(p(2.72,3),()=>txt('主动防御',340,525,30));
+layer(p(2,2.85),()=>{c.translate(445+42*r,273);c.scale(.5+g*.5,.5+g*.5);for(const s of [-1,1])layer(1,()=>{c.translate(s*52*r,s*16*r);c.rotate(s*r*.15);c.scale(s,1);c.fillStyle=`rgb(${255*r},${167-78*r},${124-50*r})`;c.fill(new Path2D('M0 -144 L132 -97 Q143 69 0 150 L0 -144Z'))});layer(1-r,()=>{c.strokeStyle='white';c.lineWidth=23;c.lineCap='round';c.stroke(new Path2D('M-61 -6 L-10 45 L70 -46'))});});
+layer(1,()=>{c.beginPath();c.rect(0,0,w*e,H0);c.clip();c.drawImage(im,0,0,w,H0)});c.restore();
+layer(h,()=>{c.translate(497,465);let z=h*(1+.18*Math.sin(2*Math.PI*h));c.scale(z,z);c.fillStyle='#ee4662';c.fill(new Path2D('M0 37 C-90 -24 -22 -65 0 -24 C22 -65 90 -24 0 37'))});
+box(88,919,1552,4,2,'#ced7d5');let pos=88+1552*(.34*g+.66*e);box(88,919,pos-88,4,2,mint);box(pos-12,909,24,24,12,mint);txt('命令行',88,983,28);txt('PyQt6',575,983,28);txt('CustomTkinter',970,983,28);txt('NiceGUI',1515,983,28);};window.render(0);window.READY=true;</script>

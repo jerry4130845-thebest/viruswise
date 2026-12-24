@@ -1,4 +1,4 @@
-"""Service-owned, bounded decisions for corroborated ETW batches only."""
+"""Bounded decisions for corroborated ETW batches and critical-file events."""
 import ntpath
 import threading
 import time
@@ -63,15 +63,19 @@ class FileGuard:
                 if token in self.active:
                     self.active[token][1].set()
                 return
-            if (action != 'hit' or self.closed or kind in self.disabled or token in self.active
+            critical = action == 'critical_hit'
+            if critical and (not self.policy.get('critical_files') or count != 1):
+                return
+            minimum = 1 if critical else self.policy['threshold' if kind == 'delete' else 'modify_threshold']
+            if (action not in ('hit', 'critical_hit') or self.closed or kind in self.disabled or token in self.active
                     or not self.policy['enforce_' + kind] or len(self.active) >= self.LIMIT
-                    or count < self.policy['threshold' if kind == 'delete' else 'modify_threshold']
+                    or type(count) is not int or count < minimum
                     or not 0 <= time.perf_counter() - stamp <= 1):
                 return
             if any(other[:2] == owner[:2] for other, _, _ in self.active.values()):
                 return
             cancel = threading.Event()
-            worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel),
+            worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel, critical),
                                       name='VirusWise file decision', daemon=True)
             self.active[token] = owner, cancel, worker
             try:
@@ -80,11 +84,11 @@ class FileGuard:
                 del self.active[token]
                 raise
 
-    def _handle(self, token, owner, count, stamp, cancel):
+    def _handle(self, token, owner, count, stamp, cancel, critical=False):
         kind, key = token
         pid = owner[0]
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
-        reason = {'delete': '批量删除', 'modify': '批量修改'}[kind]
+        reason = ('核心文件' if critical else '批量') + {'delete': '删除', 'modify': '修改'}[kind]
         prefix = f'VirusWise: [安全事件] id={key} {name}（PID {pid}）{reason} {count} 个不同路径'
         action = '未暂停'
 

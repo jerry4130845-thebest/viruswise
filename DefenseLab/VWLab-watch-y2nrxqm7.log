@@ -1,0 +1,4 @@
+2026-12-24T19:44:00 [实机只读] 日志：C:\Users\zhenz\Desktop\谁都别动\viruswise\DefenseLab\VWLab-watch-y2nrxqm7.log。Ctrl+C 结束。不会停止、删除或启动服务。
+2026-12-24T19:44:00 [实机只读] 服务状态=stopped PID=None PowerShell 防护就绪=False
+2026-12-24T19:44:22 [实机只读] 服务状态=start_pending PID=None PowerShell 防护就绪=False
+2026-12-24T19:44:24 [实机只读] 服务状态=running PID=16144 PowerShell 防护就绪=False

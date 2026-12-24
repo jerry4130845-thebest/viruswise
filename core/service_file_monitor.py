@@ -50,29 +50,56 @@ def _clean_paths(paths):
     return sorted(clean)
 
 
-def _policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), modify_threshold=10, window_seconds=1,
+def validate_critical_files(paths):
+    """Pure preflight; trusted Windows paths and file handles are checked at pin time."""
+    if not isinstance(paths, (list, tuple)) or len(paths) > MAX_ROOTS:
+        raise ValueError('核心文件列表无效')
+    clean = _clean_paths(paths)
+    if len(clean) != len(paths):
+        raise ValueError('核心文件不能重复')
+    reserved = {'windows', 'windows.old', 'program files', 'program files (x86)', 'programdata',
+                'system volume information', '$recycle.bin', 'recovery', 'boot', 'efi', 'system32',
+                'documents and settings', '$windows.~bt', '$windows.~ws'}
+    for path in clean:
+        parts = path[3:].split('\\')
+        if (len(parts) < 2 or parts[0] in reserved or 'appdata' in parts[:-1]
+                or parts[-1] in {'ntuser.dat', 'usrclass.dat', 'bootmgr', 'boot.ini', 'bcd',
+                                 'pagefile.sys', 'hiberfil.sys', 'swapfile.sys'}):
+            raise ValueError('核心文件不能位于盘根、系统或应用程序目录，也不能是系统保留文件')
+    return clean
+
+
+def _policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), critical_files=(),
+            modify_threshold=10, window_seconds=1,
             enforce_delete=False, enforce_modify=False, enforce_sid=None):
     if type(enforce_delete) is not bool or type(enforce_modify) is not bool:
         raise ValueError('Invalid enforcement switches')
     if enforce_delete or enforce_modify:
         storage._account_sid(enforce_sid)
-        if (enforce_delete and not watch_delete) or (enforce_modify and not watch_modify) or not (roots or files):
+        if ((enforce_delete and not watch_delete) or (enforce_modify and not watch_modify)
+                or not (roots or files or critical_files)):
             raise ValueError('缺少保护范围或相应监控未开启')
     elif enforce_sid is not None:
         raise ValueError('Unexpected enforcement owner')
     if (not isinstance(roots, (list, tuple)) or not isinstance(files, (list, tuple))
-            or len(roots) + len(files) > MAX_ROOTS
+            or not isinstance(critical_files, (list, tuple))
+            or len(roots) + len(files) + len(critical_files) > MAX_ROOTS
             or type(watch_delete) is not bool or type(watch_modify) is not bool
             or type(threshold) is not int or not 1 <= threshold <= 512
             or type(modify_threshold) is not int or not 1 <= modify_threshold <= 512
             or type(window_seconds) is not int or not 1 <= window_seconds <= 60):
         raise ValueError('Invalid file monitoring settings')
     roots, files = _clean_paths(roots), _clean_paths(files)
+    critical_files = validate_critical_files(critical_files)
+    if set(files).intersection(critical_files):
+        raise ValueError('同一文件不能同时列入普通和核心文件')
+    leaves = files + critical_files
     if any(any(_below(root, parent) for parent in roots) for root in roots):
         raise ValueError('Remove overlapping directories')
-    if set(roots).intersection(files) or any(_below(path, file) for file in files for path in roots + files):
+    if set(roots).intersection(leaves) or any(_below(path, file) for file in leaves for path in roots + leaves):
         raise ValueError('A protected file cannot be used as a directory')
-    return dict(roots=roots, files=files, watch_delete=watch_delete, watch_modify=watch_modify,
+    return dict(roots=roots, files=files, critical_files=critical_files,
+                watch_delete=watch_delete, watch_modify=watch_modify,
                 threshold=threshold, modify_threshold=modify_threshold, window_seconds=window_seconds,
                 enforce_delete=enforce_delete, enforce_modify=enforce_modify, enforce_sid=enforce_sid)
 
@@ -111,7 +138,7 @@ def read_file_policy():
         return _policy([], True, True, 5)
     data = json.loads(blob)
     if (not isinstance(data, dict) or not _POLICY_FIELDS <= data.keys()
-            or data.keys() - _POLICY_FIELDS - {'files', 'modify_threshold', 'window_seconds',
+            or data.keys() - _POLICY_FIELDS - {'files', 'critical_files', 'modify_threshold', 'window_seconds',
                                             'enforce_delete', 'enforce_modify', 'enforce_sid'}):
         raise ValueError('Invalid file monitoring policy schema')
     return _policy(**data)
@@ -120,10 +147,19 @@ def read_file_policy():
 def _pin_policy(policy, stack, *, allow_missing_files=False):
     from core.clamav import _Windows, _chain
 
-    roots, files = policy['roots'], policy['files']
+    critical = policy.get('critical_files', [])
+    roots, files = policy['roots'], policy['files'] + critical
     if not roots and not files:
         return
     win = _Windows()
+    if critical:
+        # System folders can be relocated. Do not trust environment variables.
+        reserved = (win.windows_dir(), win.program_files(),
+                    win.known_folder('7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e'),  # ProgramFilesX86
+                    win.known_folder('62ab5d82-fdc1-4dc3-a9dd-070d1d495d97'))  # ProgramData
+        for directory in map(ntpath.normcase, reserved):
+            if any(path == directory or _below(path, directory) for path in critical):
+                raise ValueError('核心文件不能位于系统或程序目录')
     directories = set(roots) | {ntpath.dirname(path) for path in files}
     volumes, pinned = {}, set()
     for directory in sorted(directories):
@@ -157,14 +193,16 @@ def _pin_policy(policy, stack, *, allow_missing_files=False):
             else:
                 if info.links != 1:
                     raise ValueError('Protected files cannot have multiple hard links')
+                if path in critical and info.attributes & 0x4:  # FILE_ATTRIBUTE_SYSTEM
+                    raise ValueError('核心文件不能是系统属性文件')
 
 
-def save_file_policy(roots, watch_delete, watch_modify, threshold=5, *, files=(),
+def save_file_policy(roots, watch_delete, watch_modify, threshold=5, *, files=(), critical_files=(),
                      modify_threshold=10, window_seconds=1, enforce_delete=False, enforce_modify=False):
     sid = account_sid() if enforce_delete or enforce_modify else None
     if sid and read_file_policy()['enforce_sid'] not in (None, sid):
         raise ValueError('请先关闭原账号的处置授权并保存')
-    policy = _policy(roots, watch_delete, watch_modify, threshold, files=files,
+    policy = _policy(roots, watch_delete, watch_modify, threshold, files=files, critical_files=critical_files,
                      modify_threshold=modify_threshold, window_seconds=window_seconds,
                      enforce_delete=enforce_delete, enforce_modify=enforce_modify, enforce_sid=sid)
     with ExitStack() as stack:
@@ -202,7 +240,7 @@ class FileObservation:
     def start(self):
         try:
             self._policy = p = read_file_policy()
-            roots, files = p['roots'], p['files']
+            roots, files = p['roots'], p['files'] + p.get('critical_files', [])
             if not (roots or files) or not (p['watch_modify'] or p['watch_delete']):
                 self._state = 'disabled'
                 return
@@ -242,7 +280,8 @@ class FileObservation:
             threshold = policy['threshold' if kind == 'delete' else 'modify_threshold']
             callback = partial(self._guard.evidence, kind) if self._guard else None
             source = Observer(tuple(policy['roots']), policy['window_seconds'], threshold,
-                              self._log, files=tuple(policy['files']), evidence=callback)
+                              self._log, files=tuple(policy['files']),
+                              critical_files=tuple(policy.get('critical_files', ())), evidence=callback)
             self._sources[kind] = source
             source.start()
         except Exception as exc:

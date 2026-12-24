@@ -4,13 +4,18 @@ const
   VWSBufferSize = 8192;
   VWSRead = $0005;
   VWSNoChange = $FFFFFFFF;
+  VWSResetSeconds = 86400;
 type
+  TVWSFailureActions = record
+    ResetPeriod, RebootPtr, CommandPtr, Count, ActionsPtr: Cardinal;
+  end;
   TVWSStatus = record
     Kind, State, Accepted, WinExit, SpecificExit, Checkpoint, Hint: Cardinal;
   end;
   TVWSSnapshot = record
     Command, Policy: String;
     Mode, Delayed, State: Cardinal;
+    Recovery: Boolean;
   end;
 var
   VWSOld: TVWSSnapshot;
@@ -34,6 +39,10 @@ function VWSChange(H: THandle; Kind, Mode, ErrorMode, Image, GroupPtr, TagPtr,
   external 'ChangeServiceConfigW@advapi32.dll stdcall';
 function VWSChange2(H: THandle; Level: Cardinal; var Value: Cardinal): BOOL;
   external 'ChangeServiceConfig2W@advapi32.dll stdcall';
+function VWSChangeRecovery(H: THandle; Level: Cardinal; var Value: TVWSFailureActions): BOOL;
+  external 'ChangeServiceConfig2W@advapi32.dll stdcall';
+procedure VWSStore(Address: Cardinal; var Value: Cardinal; Bytes: Cardinal);
+  external 'RtlMoveMemory@kernel32.dll stdcall';
 function VWSStart(H: THandle; Count, Arguments: Cardinal): BOOL;
   external 'StartServiceW@advapi32.dll stdcall';
 function VWSAlloc(Flags, Bytes: Cardinal): Cardinal;
@@ -116,6 +125,26 @@ begin
   Result := Info.State;
 end;
 
+{ Match only the stock no-actions policy and defense_control._RECOVERY_ACTIONS.
+  Never discard or replay a custom command, reboot action or third-party policy. }
+function VWSReadRecovery(H: THandle; B: Cardinal): Boolean;
+var Needed, A: Cardinal;
+begin
+  Result := False;
+  if not VWSQuery2(H, 4, B, VWSBufferSize, Needed) then VWSError('recovery.flag', DLLGetLastError);
+  if VWSField(B, 0) <> 0 then VWSReject('recovery.noncrash');
+  if not VWSQuery2(H, 2, B, VWSBufferSize, Needed) then VWSError('recovery.query', DLLGetLastError);
+  if (VWSText(B, 4) <> '') or (VWSText(B, 8) <> '') then VWSReject('recovery.custom');
+  if (VWSField(B, 12) = 0) and (VWSField(B, 0) = 0) then Exit;
+  A := VWSField(B, 16);
+  if (VWSField(B, 0) <> VWSResetSeconds) or (VWSField(B, 12) <> 3) or
+     (A < B + 20) or (A > B + VWSBufferSize - 24) then VWSReject('recovery.layout');
+  if (VWSField(A, 0) <> 1) or (VWSField(A, 4) <> 10000) or
+     (VWSField(A, 8) <> 1) or (VWSField(A, 12) <> 60000) or
+     (VWSField(A, 16) <> 0) or (VWSField(A, 20) <> 0) then VWSReject('recovery.custom-actions');
+  Result := True;
+end;
+
 procedure VWSReadSnapshot(H: THandle; var Snap: TVWSSnapshot);
 var B, Needed: Cardinal;
 begin
@@ -134,6 +163,7 @@ begin
     if not VWSQuery2(H, 3, B, VWSBufferSize, Needed) then VWSError('snapshot.delay', DLLGetLastError);
     Snap.Delayed := VWSField(B, 0);
     VWSCheckPolicy(Snap.Policy, Snap.Mode, Snap.Delayed);
+    Snap.Recovery := VWSReadRecovery(H, B);
     Snap.State := VWSState(H);
     if (Snap.State <> 1) and ((Snap.State <> 4) or (Snap.Mode = 4)) then VWSReject('snapshot.state actual=' + IntToStr(Snap.State));
   finally
@@ -146,6 +176,7 @@ var Current: TVWSSnapshot;
 begin
   VWSReadSnapshot(H, Current);
   if (Current.Command <> VWSOld.Command) or (Current.Policy <> VWSOld.Policy) or
+     (Current.Recovery <> VWSOld.Recovery) or
      (Current.Mode <> VWSOld.Mode) or (Current.Delayed <> VWSOld.Delayed) then VWSReject('recheck.config');
   Result := Current.State;
 end;
@@ -273,6 +304,31 @@ begin
   end;
 end;
 
+procedure VWSRestoreRecovery(H: THandle);
+var Policy: TVWSFailureActions; A, Restart, FirstDelay, SecondDelay: Cardinal;
+begin
+  { Three SC_ACTIONs, zero-filled so the final repeated action is NONE. }
+  A := VWSAlloc($40, 24);
+  if A = 0 then VWSError('recovery.alloc', 8);
+  try
+    Restart := 1;
+    FirstDelay := 10000;
+    SecondDelay := 60000;
+    VWSStore(A, Restart, 4);
+    VWSStore(A + 4, FirstDelay, 4);
+    VWSStore(A + 8, Restart, 4);
+    VWSStore(A + 12, SecondDelay, 4);
+    Policy.ResetPeriod := VWSResetSeconds;
+    Policy.RebootPtr := 0;
+    Policy.CommandPtr := 0;
+    Policy.Count := 3;
+    Policy.ActionsPtr := A;
+    if not VWSChangeRecovery(H, 2, Policy) then VWSError('recovery.restore', DLLGetLastError);
+  finally
+    VWSFree(A);
+  end;
+end;
+
 procedure VWSSetPolicy(H: THandle);
 var P, Flag: Cardinal;
 begin
@@ -286,6 +342,7 @@ begin
       VWSFree(P);
     end;
   end;
+  if VWSOld.Recovery then VWSRestoreRecovery(H);
   if VWSOld.Mode <> 4 then
     if not VWSChange(H, VWSNoChange, VWSOld.Mode, VWSNoChange, 0, 0, 0, 0, 0, 0, 0) then
       VWSError('restore.mode', DLLGetLastError);

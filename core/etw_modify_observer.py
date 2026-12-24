@@ -70,8 +70,9 @@ class _Writes:
 class ModifyObserver(_Observer):
     _writes = True
 
-    def __init__(self, roots, window_seconds, threshold, log, *, files=(), evidence=None):
-        super().__init__(roots, window_seconds, threshold, log, files=files, evidence=evidence)
+    def __init__(self, roots, window_seconds, threshold, log, *, files=(), critical_files=(), evidence=None):
+        super().__init__(roots, window_seconds, threshold, log, files=files,
+                         critical_files=critical_files, evidence=evidence)
 
     def modified(self, absolute_path):
         self._notice(absolute_path)

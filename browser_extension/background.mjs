@@ -39,7 +39,9 @@ function serialize(task) {
   return result;
 }
 
-const ready = chrome.storage.session.get(KEY).then(async (stored) => {
+// Keep the pairing key private to trusted extension pages and the worker.
+const ready = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  .then(() => chrome.storage.local.get(KEY)).then(async (stored) => {
   const saved = stored[KEY];
   if (!validToken(saved?.token)) return;
   const revision = permissionRevision;
@@ -63,7 +65,7 @@ function status() {
 }
 
 async function save(next) {
-  await chrome.storage.session.set({ [KEY]: next });
+  await chrome.storage.local.set({ [KEY]: next });
   apply(next);
 }
 
@@ -73,7 +75,7 @@ function revoke(token) {
   connection = 'revoked';
   // Re-check inside the write chain so a concurrent successful pairing isn't erased.
   void serialize(async () => {
-    if (!settings.token && connection === 'revoked') await chrome.storage.session.remove(KEY);
+    if (!settings.token && connection === 'revoked') await chrome.storage.local.remove(KEY);
   }).catch(() => {});
 }
 
@@ -158,7 +160,7 @@ chrome.permissions.onRemoved.addListener(({ permissions }) => {
   void serialize(async () => {
     await ready;
     disable();
-    if (settings.token) await chrome.storage.session.set({ [KEY]: settings });
+    if (settings.token) await chrome.storage.local.set({ [KEY]: settings });
   }).catch(() => {});
 });
 
@@ -189,7 +191,7 @@ async function change(message) {
       const token = settings.token;
       if (!token) return { ok: false, error: 'unpaired' };
       apply({ token, visit: settings.visit && visit, download: settings.download && download });
-      await chrome.storage.session.set({ [KEY]: { token, visit, download } });
+      await chrome.storage.local.set({ [KEY]: { token, visit, download } });
       if (settings.token !== token) return { ok: false, error: 'unpaired' };
       if (revision !== permissionRevision) {
         return { ok: false, error: 'permission' };
@@ -200,7 +202,7 @@ async function change(message) {
     case 'disconnect':
       apply(OFF);
       connection = 'unpaired';
-      await chrome.storage.session.remove(KEY);
+      await chrome.storage.local.remove(KEY);
       return status();
     default:
       return { ok: false };

@@ -1,0 +1,2 @@
+export const DUR=9, HOLDS=[[8.55,9]], DROPS=[], SHOTS=[[0,3,"terminal"],[3,6,"repair"],[6,9,"home"]];
+export const cues={boot:[0,.6],gui:[1.6,3],break:[3.25,3.95],join:[4.15,5.18],end:[5.8,7.4],heart:[7.3,8.45]};

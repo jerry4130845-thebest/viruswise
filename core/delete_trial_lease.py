@@ -10,7 +10,8 @@ import time
 from .process_pause import ProcessPause, _token_identity
 
 
-_BATCH = ('批量删除', '批量修改')
+_CRITICAL = ('核心文件删除', '核心文件修改')
+_BATCH = ('批量删除', '批量修改') + _CRITICAL
 
 
 def _prompt(session, label, deadline, kind='批量删除', *, extended=False, alive=lambda: True):
@@ -45,6 +46,8 @@ def _prompt(session, label, deadline, kind='批量删除', *, extended=False, al
         return {'是': '用户提前放行', '否': '用户选择等待'}.get(reply, reply)
 
     header = f'{label} 因{kind}被暂停。'
+    if kind in _CRITICAL:
+        header += '最高风险：首次操作可能已经生效。'
     while True:
         more = '结束进程…' if extended else '更多处置（继续挂起或结束进程）'
         left = max(0, math.ceil(deadline - time.monotonic()))

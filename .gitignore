@@ -8,3 +8,7 @@ crash.log
 *.exe
 **/dist/
 **/build/
+*.png
+*.jpg
+*.jpeg
+**/_internal/

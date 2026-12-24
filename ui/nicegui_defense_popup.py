@@ -9,6 +9,7 @@ from ui.nicegui_theme import (ALERT_SURFACE, ALERT_PRIMARY, ALERT_INK, ALERT_MUT
 _PANEL_TINT = '#eff5ff'
 _RELEASE_TINT = '#dcecff'
 _pending = {}
+_CRITICAL_REASONS = ('核心文件删除', '核心文件修改')
 
 
 class Popup:
@@ -16,7 +17,7 @@ class Popup:
         self.nonce = uuid4().hex
         self.message = message
         self.deadline = deadline
-        self.controls = controls is True and message.rpartition(' · ')[2] in ('批量删除', '批量修改')
+        self.controls = controls is True and message.rpartition(' · ')[2] in ('批量删除', '批量修改', *_CRITICAL_REASONS)
         self.extended = self.controls and extended
         self.confirm_counter = None
         self.client = self.counter = self.choice = None
@@ -106,6 +107,8 @@ def _render(popup):
     name, _, reason = popup.message.rpartition(' · ')
     icon, title = {'批量删除': ('delete_sweep', '已暂停批量删除'),
                    '批量修改': ('edit_note', '已暂停批量修改'),
+                   '核心文件删除': ('gpp_bad', '核心文件删除 · 已挂起进程'),
+                   '核心文件修改': ('gpp_bad', '核心文件修改 · 已挂起进程'),
                    'CMD 下载': ('terminal', '已暂停可疑下载')}.get(reason, ('shield', '主动防御已暂停程序'))
     with ui.row().classes('items-center gap-2 flex-nowrap'):
         ui.icon(icon, size='22px').style(f'background:{_PANEL_TINT};color:{ALERT_PRIMARY};'
@@ -113,7 +116,9 @@ def _render(popup):
         ui.label(title).style('font-weight:700;font-size:clamp(16px,5vw,20px)')
     popup.counter = ui.label(popup.countdown()).style(f'color:{ALERT_MUTED}')
     ui.label(name or popup.message).classes('vw-defense-name')
-    ui.label('恢复后，程序可能继续原操作。').style(f'color:{ALERT_MUTED};font-size:13px')
+    warning = ('最高风险 · 首次操作可能已发生，恢复后可能继续。' if reason in _CRITICAL_REASONS
+               else '恢复后，程序可能继续原操作。')
+    ui.label(warning).style(f'color:{ALERT_MUTED};font-size:13px')
     if popup.controls:
         def terminate():
             if confirm.value:

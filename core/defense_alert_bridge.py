@@ -23,7 +23,8 @@ class AlertBridge:
                 diagnostics.append(reason)
 
         # Allow a single modal per session. Other leases can use WTS independently.
-        batch = controls is True and message.rpartition(' · ')[2] in ('批量删除', '批量修改')
+        batch = controls is True and message.rpartition(' · ')[2] in (
+            '批量删除', '批量修改', '核心文件删除', '核心文件修改')
         if batch and logon is None:
             return None
         token = secrets.token_hex(24)

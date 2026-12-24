@@ -63,6 +63,10 @@ def _normal(path):
     return ntpath.normpath(path)
 
 
+def _path_key(path):
+    return hashlib.blake2s(path.encode('utf-16-le'), digest_size=16).digest()
+
+
 @dataclass(slots=True)
 class _Pair:
     first: float
@@ -80,6 +84,7 @@ class _Matcher:
         self.writes = writes
         self.verb = '修改' if writes else '删除'
         self.evidence = evidence
+        self.critical_keys = frozenset()
         self.window, self.threshold = window, threshold
         self.identity, self.log = identity, log
         self.matched = self.conflicts = self.retracted = self.unknown = 0
@@ -189,15 +194,19 @@ class _Matcher:
             if key not in batch or batch[key].stamp < pair.stamp:
                 batch[key] = pair
                 heapq.heappush(self.expiry, (pair.stamp, self.matched, key, pair))
-            if before < self.threshold <= len(batch):
-                if self.evidence:
-                    if len(self.hit_expiry) >= _LIMIT:
-                        raise OverflowError
-                    token = uuid4().hex
-                    stamp = max(item.stamp for item in batch.values())
-                    self.hits.setdefault(owner, {})[token] = (len(batch), stamp)
-                    self.hit_expiry.append((now + _HISTORY, owner, token))
-                    self.evidence('hit', token, owner, len(batch), stamp)
+            crossing = before < self.threshold <= len(batch)
+            critical = key in self.critical_keys
+            # Keep counting all paths, but never dispatch two actions for one pair.
+            if self.evidence and (critical or crossing):
+                if len(self.hit_expiry) >= _LIMIT:
+                    raise OverflowError
+                token = uuid4().hex
+                count = 1 if critical else len(batch)
+                stamp = pair.stamp if critical else max(item.stamp for item in batch.values())
+                self.hits.setdefault(owner, {})[token] = (count, stamp)
+                self.hit_expiry.append((now + _HISTORY, owner, token))
+                self.evidence('critical_hit' if critical else 'hit', token, owner, count, stamp)
+            if crossing:
                 name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:120]
                 self.log(f'{name}（PID {pair.pid}）{self.window:g} 秒内{self.verb} {len(batch)} 个不同路径，'
                          f'达到批量阈值，观察延迟 {self.delay:.1f} ms')
@@ -206,9 +215,11 @@ class _Matcher:
 class _Observer:
     _writes = False
 
-    def __init__(self, roots, window_seconds, threshold, log, *, files=(), evidence=None, trial_scope=None):
+    def __init__(self, roots, window_seconds, threshold, log, *, files=(), critical_files=(),
+                 evidence=None, trial_scope=None):
         self._roots = tuple(map(_normal, roots))
-        self._files = tuple(map(_normal, files))
+        self._critical_files = tuple(map(_normal, critical_files))
+        self._files = tuple(map(_normal, files)) + self._critical_files
         self._window, self._threshold, self._log = window_seconds, threshold, log
         self._trial_scope = trial_scope
         self._evidence = evidence
@@ -318,11 +329,12 @@ class _Observer:
 
             roots = tuple(canonical(p).rstrip('\\') + '\\' for p in self._roots)
             files = {canonical(p) for p in self._files}
+            matcher.critical_keys = frozenset(_path_key(canonical(p)) for p in self._critical_files)
 
             def select(path):
                 path = canonical(path)
                 if path in files or path.startswith(roots):
-                    key = hashlib.blake2s(path.encode('utf-16-le'), digest_size=16).digest()
+                    key = _path_key(path)
                     index = -1
                     if self._trial_scope:
                         index = next((i for i, prefix in enumerate(roots) if path.startswith(prefix)), -1)

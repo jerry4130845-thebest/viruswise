@@ -233,7 +233,7 @@ def _read_policy_draft():
     from core.service_file_monitor import file_policy_exists, read_file_policy
     exists = file_policy_exists()
     policy = read_file_policy()
-    if exists is False and not policy['roots'] and not policy['files']:
+    if exists is False and not policy['roots'] and not policy['files'] and not policy.get('critical_files'):
         roots = _initial_folders()
         if file_policy_exists() is False:
             return dict(policy, roots=roots), True
@@ -287,7 +287,8 @@ def _heading(icon, title):
 class SecurityHistoryPage:
     """Read the deployment's security events only while this page is visible."""
 
-    def __init__(self, *, restricted_reason=None):
+    def __init__(self, *, restricted_reason=None, health=None):
+        self._health = health
         self._client = ui.context.client
         self._restricted = restricted_reason is not None or not _service_admin()
         self._active = self._closed = False
@@ -347,6 +348,9 @@ class SecurityHistoryPage:
                     status = f'{scope} {len(rows)} 条（最多 100 条）。'
                 except Exception:
                     rows, status = [], '无法验证本部署的服务或读取应用程序日志。'
+                if self._health is not None and not self._restricted and _service_admin() and self._health.rows:
+                    rows = sorted([*self._health.rows, *rows], key=lambda row: row['time'], reverse=True)[:100]
+                    status += f' 合并桌面会话监测后显示 {len(rows)} 条。'
                 if self._activation == activation and self._available():
                     self._status.set_text(status)
                     self._table.rows = rows
@@ -367,7 +371,7 @@ class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
     def __init__(self, *, view: Literal['settings', 'whitelist'] = 'settings',
-                 restricted_reason: str | None = None, behavior=None):
+                 restricted_reason: str | None = None, behavior=None, health=None):
         self._behavior = behavior
         if view not in ('settings', 'whitelist'):
             raise ValueError('Unknown defense view')
@@ -384,6 +388,7 @@ class DefensePage:
         self._policy_syncing = False
         self._policy_roots = []
         self._policy_files = []
+        self._policy_critical_files = []
         self._service_result = None
         self._service_revision = 0
         self._service_intent = None
@@ -418,6 +423,8 @@ class DefensePage:
                     ui.label('在 Windows 防御服务卡片启停防御，在「受保护文件（夹）」配置文件观察范围。').classes(_TEXT_STYLE)
             if view == 'settings':
                 self._render_service()
+                if health is not None and not self._restricted:
+                    health.render()
                 self._render_background()
                 self._render_policy()
                 from ui.nicegui_boot_baseline import render_boot_baseline
@@ -490,9 +497,10 @@ class DefensePage:
             if self._restricted:
                 ui.label('当前会话不能编辑受保护文件策略。').classes(_TEXT_STYLE)
                 return
-            ui.label(f'最多 {_MAX_POLICY_ROOTS} 个本地文件或文件夹。'
+            ui.label(f'普通目标与核心文件合计最多 {_MAX_POLICY_ROOTS} 项。'
                      '请至少添加一个保护目标，并选择要监控的活动。').classes(_TEXT_STYLE)
             self._policy_status = ui.label('尚未读取策略。').props('role=status').classes(_TEXT_STYLE)
+            _heading('folder', '普通保护 · 批量触发')
             self._policy_root_list = ui.column().classes('w-full min-w-0 gap-1')
             with ui.row().classes('flex-wrap gap-2'):
                 self._policy_add = ui.button('选择文件夹', icon='create_new_folder', on_click=self._pick_policy_root
@@ -500,17 +508,26 @@ class DefensePage:
                 self._policy_add_file = ui.button('选择文件', icon='description', on_click=self._pick_policy_file).props(_ACTION_STYLE)
                 self._default_save = ui.button('保存首次选择', on_click=self._save_policy).props(_ACTION_STYLE)
                 self._policy_reload = ui.button('重新读取（放弃未保存更改）', on_click=self._load_policy).props(_ACTION_STYLE)
+            _heading('shield', '用户核心文件 · 单次触发')
+            ui.label('只选已有的本地个人文件。排除系统关键对象、程序目录和盘根文件。'
+                     '可选普通保护目录中的文件，同一文件不能重复加入两个清单。').classes(_TEXT_STYLE)
+            ui.label('未授权修改或删除一次即判为最高风险，无需累计积分或达到批量阈值。'
+                     '启用相应暂停并核实进程后才会尝试挂起；首次修改或删除可能已经发生。').classes(_TEXT_STYLE)
+            self._policy_critical_list = ui.column().classes('w-full min-w-0 gap-1')
+            self._policy_add_critical = ui.button('选择核心文件', icon='add_moderator',
+                                                  on_click=self._pick_critical_file).props(_ACTION_STYLE)
+            _heading('tune', '共用监控与暂停设置')
             with ui.row().classes('flex-wrap items-center gap-3'):
                 self._policy_delete = ui.checkbox('监控删除活动', on_change=self._policy_changed)
                 self._policy_modify = ui.checkbox('监控修改活动', on_change=self._policy_changed)
                 self._stop_monitoring = ui.button('停止两项监控', on_click=self._stop_both).props(_ACTION_STYLE)
             self._legacy_note = ui.label().classes(_TEXT_STYLE)
             self._upgrade_watch = ui.button('为仅监控的项目启用暂停', on_click=self._upgrade_policy).props(_ACTION_STYLE)
-            ui.label('新开启的监控默认会在达到阈值时尝试暂停程序。仅限授权账户从资源管理器直接启动、身份可核实且不在白名单中的程序。'
+            ui.label('新开启的监控默认允许暂停，普通目标和核心文件共用对应开关。仅限授权账户从资源管理器直接启动、身份可核实且不在白名单中的程序。'
                      '默认 30 秒后自动恢复，程序可能继续删除或修改文件。可续挂一次，将剩余时间设为 5 分钟，'
                      '或确认后结束该进程。').classes(_TEXT_STYLE)
             ui.label('如需更换授权账户，请先停止两项监控并等待保存。'
-                     '在设定时间内，同一进程删除或修改的不同文件数达到对应阈值即可触发暂停，无需累计积分。').classes(_TEXT_STYLE)
+                     '普通保护按统计窗口内同一进程删除或修改的不同文件数判断，以下阈值不限制核心文件单次触发。').classes(_TEXT_STYLE)
             with ui.row().classes('flex-wrap items-center gap-3'):
                 self._policy_threshold = ui.number('批量删除阈值（个）', value=5, min=1, max=_MAX_BATCH_THRESHOLD,
                                                    step=1, on_change=self._policy_changed).classes('w-44 max-w-full')
@@ -518,6 +535,9 @@ class DefensePage:
                                                           step=1, on_change=self._policy_changed).classes('w-44 max-w-full')
                 self._policy_window_seconds = ui.number('统计窗口（秒）', value=1, min=1, max=_MAX_BATCH_SECONDS,
                                                         step=1, on_change=self._policy_changed).classes('w-44 max-w-full')
+
+    def _policy_targets(self):
+        return (*self._policy_roots, *self._policy_files, *self._policy_critical_files)
 
     def _can_edit_policy(self):
         return (self._session_available() and _service_admin() and self._policy_loaded
@@ -534,21 +554,26 @@ class DefensePage:
         self._legacy_note.set_text(f'沿用旧设置：{legacy}活动仅监控，不暂停程序。')
         self._legacy_note.set_visibility(bool(legacy))
         self._upgrade_watch.set_visibility(bool(legacy))
-        self._upgrade_watch.set_enabled(enabled and bool(self._policy_roots or self._policy_files))
+        targets = self._policy_targets()
+        self._upgrade_watch.set_enabled(enabled and bool(targets))
         self._policy_reload.set_enabled(self._session_available() and not self._policy_busy)
-        self._policy_add.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
-        self._policy_add_file.set_enabled(enabled and len(self._policy_roots) + len(self._policy_files) < _MAX_POLICY_ROOTS)
+        for button in (self._policy_add, self._policy_add_file, self._policy_add_critical):
+            button.set_enabled(enabled and len(targets) < _MAX_POLICY_ROOTS)
         for control in (self._policy_delete, self._policy_modify, self._policy_threshold,
                         self._policy_modify_threshold, self._policy_window_seconds, *self._policy_remove_buttons):
             control.set_enabled(enabled)
 
     def _show_policy_roots(self):
-        self._policy_root_list.clear()
         self._policy_remove_buttons.clear()
-        with self._policy_root_list:
-            if not (self._policy_roots or self._policy_files):
-                ui.label('未配置文件或文件夹。').classes(_TEXT_STYLE)
-            for root in (*self._policy_roots, *self._policy_files):
+        self._show_targets(self._policy_root_list, (*self._policy_roots, *self._policy_files), '未配置普通保护目标。')
+        self._show_targets(self._policy_critical_list, self._policy_critical_files, '未配置核心文件。')
+
+    def _show_targets(self, container, paths, empty):
+        container.clear()
+        with container:
+            if not paths:
+                ui.label(empty).classes(_TEXT_STYLE)
+            for root in paths:
                 with ui.row().classes('items-center w-full min-w-0 flex-wrap gap-2'):
                     ui.label(root).classes('flex-1 min-w-0').style('overflow-wrap:anywhere')
                     self._policy_remove_buttons.append(ui.button(
@@ -559,14 +584,17 @@ class DefensePage:
             raise ValueError('Invalid file policy')
         roots = result.get('roots')
         files = result.get('files', ())
+        critical_files = result.get('critical_files', ())
         watch_delete, watch_modify = result.get('watch_delete'), result.get('watch_modify')
         enforce_delete, enforce_modify = result.get('enforce_delete', False), result.get('enforce_modify', False)
         threshold = result.get('threshold', 5)
         modify_threshold = result.get('modify_threshold', 10)
         window_seconds = result.get('window_seconds', 1)
         if (not isinstance(roots, (list, tuple)) or len(roots) > _MAX_POLICY_ROOTS
-                or not isinstance(files, (list, tuple)) or len(roots) + len(files) > _MAX_POLICY_ROOTS
-                or not all(isinstance(root, str) and root for root in (*roots, *files))
+                or not isinstance(files, (list, tuple)) or not isinstance(critical_files, (list, tuple))
+                or len(roots) + len(files) + len(critical_files) > _MAX_POLICY_ROOTS
+                or not all(isinstance(root, str) and root for root in (*roots, *files, *critical_files))
+                or {p.casefold() for p in critical_files}.intersection(p.casefold() for p in (*roots, *files))
                 or type(watch_delete) is not bool or type(watch_modify) is not bool
                 or type(enforce_delete) is not bool or type(enforce_modify) is not bool
                 or any(type(n) is not int or not 1 <= n <= _MAX_BATCH_THRESHOLD for n in (threshold, modify_threshold))
@@ -574,12 +602,13 @@ class DefensePage:
             raise ValueError('Invalid file policy')
         self._policy_roots = list(roots)
         self._policy_files = list(files)
+        self._policy_critical_files = list(critical_files)
         self._policy_syncing = True
         try:
             self._policy_delete.set_value(watch_delete)
             self._policy_modify.set_value(watch_modify)
             self._observe_only = {kind for kind in ('delete', 'modify')
-                                  if not self._policy_new and (roots or files) and result['watch_' + kind]
+                                  if not self._policy_new and (roots or files or critical_files) and result['watch_' + kind]
                                   and not result.get('enforce_' + kind, False)}
             self._policy_threshold.set_value(threshold)
             self._policy_modify_threshold.set_value(modify_threshold)
@@ -587,6 +616,7 @@ class DefensePage:
         finally:
             self._policy_syncing = False
         self._policy_saved = dict(roots=list(roots), files=list(files), watch_delete=watch_delete,
+                                  critical_files=list(critical_files),
                                   watch_modify=watch_modify, threshold=threshold,
                                   enforce_delete=enforce_delete, enforce_modify=enforce_modify,
                                   modify_threshold=modify_threshold, window_seconds=window_seconds)
@@ -622,14 +652,19 @@ class DefensePage:
     async def _pick_policy_file(self):
         await self._pick_policy_root(file=True)
 
-    async def _pick_policy_root(self, *, file=False):
-        if not self._can_edit_policy() or len(self._policy_roots) + len(self._policy_files) >= _MAX_POLICY_ROOTS:
+    async def _pick_critical_file(self):
+        await self._pick_policy_root(file=True, critical=True)
+
+    async def _pick_policy_root(self, *, file=False, critical=False):
+        if not self._can_edit_policy() or len(self._policy_targets()) >= _MAX_POLICY_ROOTS:
             return
         window = app.native.main_window
         if window is None:
             self._policy_status.set_text('请在 VirusWise 桌面窗口内选择本机文件或文件夹。')
             return
         activation = self._activation
+        # A pending autosave may fire while the native picker holds the busy flag.
+        changed = self._policy_timer is not None
         self._policy_busy = True
         self._update_policy_controls()
         try:
@@ -638,12 +673,22 @@ class DefensePage:
                 return
             if isinstance(paths, (tuple, list)) and len(paths) == 1 and isinstance(paths[0], str) and paths[0]:
                 root = paths[0]
-                if any(root.casefold() == existing.casefold() for existing in (*self._policy_roots, *self._policy_files)):
-                    self._policy_status.set_text('该路径已在列表中。')
+                if any(root.casefold() == existing.casefold() for existing in self._policy_targets()):
+                    self._policy_status.set_text('该路径已在保护清单中，请先移除原条目。')
+                    return
+                if critical:
+                    from core.service_file_monitor import validate_critical_files
+                    try:
+                        validate_critical_files([root])
+                    except ValueError:
+                        self._policy_status.set_text('无法添加：请选择本地个人文件，排除系统、程序目录及盘根文件。')
+                        return
+                    self._policy_critical_files.append(root)
                 else:
                     (self._policy_files if file else self._policy_roots).append(root)
-                    self._show_policy_roots()
-                    self._policy_status.set_text('已添加，正在等待自动保存。')
+                changed = True
+                self._show_policy_roots()
+                self._policy_status.set_text('已添加，正在等待自动保存。')
         except Exception:
             if self._session_available() and self._activation == activation:
                 self._policy_status.set_text('无法打开本机文件选择器。')
@@ -651,11 +696,12 @@ class DefensePage:
             self._policy_busy = False
             if not self._closed:
                 self._update_policy_controls()
-                if self._activation == activation and 'paths' in locals() and paths:
+                if self._activation == activation and changed:
                     self._policy_changed()
 
     def _remove_policy_root(self, root):
-        entries = self._policy_roots if root in self._policy_roots else self._policy_files
+        entries = (self._policy_critical_files if root in self._policy_critical_files else
+                   self._policy_roots if root in self._policy_roots else self._policy_files)
         if self._can_edit_policy() and root in entries:
             entries.remove(root)
             self._show_policy_roots()
@@ -712,8 +758,9 @@ class DefensePage:
                 or type(watch_delete) is not bool or type(watch_modify) is not bool):
             self._policy_status.set_text('删除和修改阈值须为 1–512 的整数，统计窗口须为 1–60 秒的整数。')
             return
-        scoped = bool(self._policy_roots or self._policy_files)
+        scoped = bool(self._policy_targets())
         draft = dict(roots=list(self._policy_roots), files=list(self._policy_files),
+                     critical_files=list(self._policy_critical_files),
                      watch_delete=watch_delete, watch_modify=watch_modify, threshold=int(threshold),
                      enforce_delete=scoped and watch_delete and 'delete' not in self._observe_only,
                      enforce_modify=scoped and watch_modify and 'modify' not in self._observe_only,
@@ -755,16 +802,18 @@ class DefensePage:
             self._service_info = ui.label().classes(_TEXT_STYLE)
             self._service_list = ui.label('服务实际名单：尚未查询。').props('role=status').classes(_TEXT_STYLE)
             self._service_rights = ui.label().classes(_TEXT_STYLE)
-            ui.label('桌面行为积分仅提醒；批量暂停需服务授权和身份核验。首次手动启动前请在白名单页录制并核实可信程序。').classes(_TEXT_STYLE)
+            ui.label('桌面行为积分仅提醒；批量及核心文件暂停需服务授权和身份核验。首次手动启动前请在白名单页录制并核实可信程序。').classes(_TEXT_STYLE)
             if self._behavior is not None:
                 ui.label().classes(_TEXT_STYLE).bind_text_from(self._behavior, 'status')
-            ui.label('安装为手动启动，不会启动服务。卸载前需先明确停止，只移除当前部署的服务注册。').classes(_TEXT_STYLE)
+            ui.label('首次安装为手动启动，默认开启崩溃恢复。仅对异常退出重试两次（10 秒、60 秒），正常停止不恢复。'
+                     '卸载前需先明确停止，只移除当前部署的服务注册。').classes(_TEXT_STYLE)
             self._service_provision_status = ui.label().classes(_TEXT_STYLE)
             self._service_action_status = ui.label().props('role=status').classes(_TEXT_STYLE)
             self._service_buttons = {}
             with ui.row().classes('flex-wrap gap-2'):
                 for action, label in (('install', '安装服务'), ('uninstall', '卸载服务'),
-                                      ('enable', '改为手动启动'), ('start', '启动服务'), ('stop', '停止服务')):
+                                      ('enable', '改为手动启动'), ('start', '启动服务'), ('stop', '停止服务'),
+                                      ('recover_on', '启用崩溃恢复'), ('recover_off', '关闭崩溃恢复')):
                     self._service_buttons[action] = ui.button(label, on_click=partial(self._service_action, action)).props(_ACTION_STYLE)
             self._update_service_buttons()
 
@@ -779,6 +828,8 @@ class DefensePage:
         if result.get('ok') is not True or result.get('deployment_matches') is not True:
             return tuple(actions)
         state, mode = result.get('service_state'), result.get('startup_mode')
+        if state in ('running', 'stopped') and _service_admin() and not self._policy_busy:
+            actions.extend(('recover_on', 'recover_off'))
         rights = result.get('control_rights', {})
         if state == 'stopped':
             if mode == 'disabled' and rights.get('enable') is True:
@@ -821,7 +872,9 @@ class DefensePage:
         generation = self._activation
         provision = action in _SERVICE_PROVISION_ACTIONS
         text = {
-            'install': '为当前部署安装 Windows 防御服务？只注册为手动启动，不会启动服务，也不会覆盖同名服务。',
+            'install': '为当前部署安装 Windows 防御服务并开启崩溃恢复？手动启动，不会启动服务，也不会覆盖同名服务。',
+            'recover_on': '允许 Windows 在服务异常退出后最多重启两次？正常停止不会触发，不改变开机启动方式。',
+            'recover_off': '关闭当前部署的服务崩溃恢复？不会停止正在运行的服务。',
             'uninstall': '卸载已停止的 Windows 防御服务？只移除当前部署的服务注册，不删除文件、白名单或策略。',
             'enable': '允许手动启动此服务？这不会设置开机自启，也不会启动服务。',
             'start': '使用当前账户已保存的白名单启动服务？已授权且通过核验的行为可触发暂停；不更改开机名单。',
@@ -845,6 +898,20 @@ class DefensePage:
             if confirmed is not True or not self._session_available() or generation != self._activation:
                 return
             from core import defense_control
+            if action in ('recover_on', 'recover_off'):
+                if not _service_admin():
+                    return
+                enabled = action == 'recover_on'
+                result = await run.io_bound(partial(defense_control.set_recovery, enabled, allow_system_effects=True))
+                if not self._closed:
+                    if result.get('ok') and result.get('recovery_enabled') is enabled:
+                        text = '已启用崩溃恢复。' if enabled else '已关闭崩溃恢复。'
+                    elif result.get('code') == 'custom_recovery':
+                        text = '检测到自定义恢复策略，未覆盖。'
+                    else:
+                        text = '未能确认恢复策略，请检查服务归属和权限。'
+                    self._service_action_status.set_text(text)
+                return
             if provision:
                 current = await run.io_bound(service_status)
                 if not self._session_available() or generation != self._activation:

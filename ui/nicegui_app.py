@@ -120,6 +120,10 @@ class Desktop:
         self._check = None
         self._service_query = None
         self._service_timer = app.timer(5, self._poll_service_log)
+        self._health = None
+        if restricted_reason is None:
+            from ui.nicegui_protection_health import HealthSession
+            self._health = HealthSession()
         app.on_shutdown(self.shutdown)
         self._service_alerts = None
         self._privacy_monitor = None
@@ -202,6 +206,8 @@ class Desktop:
         clear_event_sink(self._sink)
         self._pump.deactivate()
         self._service_timer.deactivate()
+        if self._health is not None:
+            self._health.close()
         if self._privacy_monitor is not None:
             await asyncio.to_thread(self._privacy_monitor.close)
         self._download_alert.close()
@@ -281,7 +287,7 @@ class Desktop:
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
                 with ui.column().classes('w-full gap-4') as security:
-                    self._security = SecurityHistoryPage(restricted_reason=self._restricted_reason)
+                    self._security = SecurityHistoryPage(restricted_reason=self._restricted_reason, health=self._health)
                 with ui.column().classes('w-full gap-4') as tools:
                     self._tools = ToolsPage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as settings:
@@ -293,6 +299,7 @@ class Desktop:
                                                  restricted_reason=self._restricted_reason)
                     with settings_card('主动防御设置', icon='security'), settings_card_body():
                         self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
+                                                    health=self._health,
                                                     behavior=self._defense_alert.behavior if self._defense_alert else None)
                 with ui.column().classes('w-full gap-4') as about:
                     self._about = AboutPanel(on_update=update_badge.set_visibility,
