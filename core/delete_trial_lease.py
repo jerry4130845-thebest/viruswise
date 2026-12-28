@@ -80,7 +80,7 @@ def _active_logon(session, logon):
         return _token_identity(token, security) == logon
 
 
-def _question(pause, session, label, cancel, kind, extended, logon):
+def _question(pause, session, label, cancel, kind, extended, logon, details):
     # A worker owns no process handles. Its reply belongs to this deadline only.
     deadline = pause.deadline
     answer = []
@@ -97,7 +97,8 @@ def _question(pause, session, label, cancel, kind, extended, logon):
                 if not _active_logon(session, logon):
                     answer.append('目标登录会话已变化')
                     return
-                reply = ask_desktop(session, message, deadline, alive, controls=True, extended=extended, logon=logon)
+                reply = ask_desktop(session, message, deadline, alive, controls=True, extended=extended,
+                                    logon=logon, details=details)
             else:
                 reply = ask_desktop(session, message, deadline, alive)
             if reply:
@@ -114,10 +115,10 @@ def _question(pause, session, label, cancel, kind, extended, logon):
     return deadline, answer
 
 
-def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon):
+def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon, details):
     extended = False
     retries = 1
-    deadline, answer = _question(pause, session, label, cancel, kind, extended, logon)
+    deadline, answer = _question(pause, session, label, cancel, kind, extended, logon, details)
     while True:
         note = answer[0] if answer else '未收到提醒答复'
         if cancel.is_set():
@@ -150,7 +151,7 @@ def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, lo
                 continue
             extended = True
             report('extended', '已继续挂起，剩余时间设为 300 秒')
-            deadline, answer = _question(pause, session, label, cancel, kind, extended, logon)
+            deadline, answer = _question(pause, session, label, cancel, kind, extended, logon, details)
             continue
         if kind in _BATCH and note == '确认结束进程':
             try:
@@ -167,7 +168,7 @@ def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, lo
             if (retries and not cancel.is_set() and pause.active and time.monotonic() < deadline
                     and not pause.target_exited() and validate() is True):
                 retries -= 1
-                deadline, answer = _question(pause, session, label, cancel, kind, extended, logon)
+                deadline, answer = _question(pause, session, label, cancel, kind, extended, logon, details)
             continue
         cancel.wait(min(remaining, 0.1))
 
@@ -189,7 +190,7 @@ def _release(pause):
 
 
 def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.Event, validate, report,
-              *, kind='批量删除', logon=None):
+              *, kind='批量删除', logon=None, describe=None):
     """Called on a dedicated worker. validate() rechecks the caller's evidence."""
     if (type(session) is not int or not 0 < session < 0xffffffff or cancel.is_set()
             or (kind in _BATCH and (not logon or logon[1] != session))):
@@ -204,7 +205,11 @@ def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.
     reason = '处置中断'
     try:
         report('paused', '已暂停，默认 30 秒自动恢复' if kind in _BATCH else '已暂停，最迟 30 秒释放本次暂停')
-        reason = _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon)
+        try:
+            details = describe() if describe else None
+        except Exception:
+            details = None  # Optional presentation must never interrupt the lease.
+        reason = _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon, details)
     except Exception as exc:
         reason = f'处置中断（{type(exc).__name__}）'
     finally:

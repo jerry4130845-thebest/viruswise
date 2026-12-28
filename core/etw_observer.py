@@ -75,6 +75,7 @@ class _Pair:
     removed: float = 0
     conflict: bool = False
     owner: tuple | None = None
+    sample: tuple | None = None
 
 
 class _Matcher:
@@ -84,6 +85,7 @@ class _Matcher:
         self.writes = writes
         self.verb = '修改' if writes else '删除'
         self.evidence = evidence
+        self.include_details = False
         self.critical_keys = frozenset()
         self.window, self.threshold = window, threshold
         self.identity, self.log = identity, log
@@ -108,7 +110,7 @@ class _Matcher:
             if not batch:
                 del self.batches[pair.owner]
 
-    def feed(self, key, stamp, pid, now):
+    def feed(self, key, stamp, pid, now, sample=None):
         # pid=None denotes the directory notice. An unverified issuer (0) still competes.
         rows = self.recent.setdefault(key, [])
         hits = [p for p in rows if abs(stamp - p.first) <= _PAIR
@@ -148,6 +150,7 @@ class _Matcher:
                 return
         if pid is None:
             pair.removed = stamp
+            pair.sample = sample
         else:
             pair.stamp, pair.pid = stamp, pid
         if pair.removed and pair.stamp:
@@ -205,7 +208,8 @@ class _Matcher:
                 stamp = pair.stamp if critical else max(item.stamp for item in batch.values())
                 self.hits.setdefault(owner, {})[token] = (count, stamp)
                 self.hit_expiry.append((now + _HISTORY, owner, token))
-                self.evidence('critical_hit' if critical else 'hit', token, owner, count, stamp)
+                self.evidence('critical_hit' if critical else 'hit', token, owner, count, stamp,
+                              **({'trigger': pair} if self.include_details else {}))
             if crossing:
                 name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:120]
                 self.log(f'{name}（PID {pair.pid}）{self.window:g} 秒内{self.verb} {len(batch)} 个不同路径，'
@@ -291,7 +295,7 @@ class _Observer:
                 except Exception:
                     self._report('证据撤回通知失败')
 
-        def evidence(action, key, owner, count, stamp):
+        def evidence(action, key, owner, count, stamp, *, trigger=None):
             if sink is None:
                 return
             if self._stop.is_set() or gap.is_set() or stats.get('errors') or (
@@ -302,7 +306,13 @@ class _Observer:
                 if self._trial_scope:
                     sink(action, key, owner, count, stamp, scope=scope)
                 else:
-                    sink(action, key, owner, count, stamp)
+                    if trigger is None:
+                        sink(action, key, owner, count, stamp)
+                    else:
+                        rows = (trigger,) if action == 'critical_hit' else matcher.batches[owner].values()
+                        # Snapshot only matching rows; formatting stays off the observer thread.
+                        samples = tuple(row.sample for row in rows if row.sample)
+                        sink(action, key, owner, count, stamp, samples=samples)
             except Exception:
                 gap.set()
                 invalidate()
@@ -311,6 +321,7 @@ class _Observer:
         matcher = _Matcher(self._window, self._threshold, None, self._report,
                            evidence=evidence if sink and not self._trial_scope else None,
                            writes=self._writes)
+        matcher.include_details = bool(sink and not self._trial_scope)
 
         def publish(reason=''):
             failed = reason or losses or stats.get('errors')
@@ -340,15 +351,20 @@ class _Observer:
                         index = next((i for i, prefix in enumerate(roots) if path.startswith(prefix)), -1)
                     return key, index
 
-            def submit(target, stamp, pid):
+            def submit(target, stamp, pid, sample=None):
                 if target is not None:
                     try:
-                        events.put_nowait((target[0], stamp, pid, target[1]))
+                        events.put_nowait((target[0], stamp, pid, target[1], sample))
                     except queue.Full:
                         gap.set()
 
             def enqueue(path, stamp, pid):
-                submit(select(path), stamp, pid)
+                target = select(path)
+                sample = None
+                if target and pid is None and matcher.include_details and matcher.evidence:
+                    folder, filename = ntpath.split(path)
+                    sample = (_path_key(canonical(folder)), filename[-96:])
+                submit(target, stamp, pid, sample)
 
             with self._capture(freq, select, submit, gap) as stats:
                 def interrupted():
@@ -393,7 +409,7 @@ class _Observer:
                     try:
                         now = time.perf_counter()
                         if item and since <= item[1] <= now:
-                            matcher.feed(*item[:3], now)
+                            matcher.feed(*item[:3], now, item[4])
                             if trial and item[3] == selected_index:
                                 trial.feed(*item[:3], now)
                         if events.empty():

@@ -193,7 +193,7 @@ def start_alerts():
     return channel
 
 
-def ask_desktop(session, message, deadline, alive, *, controls=False, extended=False, logon=None):
+def ask_desktop(session, message, deadline, alive, *, controls=False, extended=False, logon=None, details=None):
     bridge = _bridge
     if bridge is not None and alive():
         # Use the logon pinned to the target, never a replacement user of the same WTS number.
@@ -201,7 +201,7 @@ def ask_desktop(session, message, deadline, alive, *, controls=False, extended=F
             return None
         stages = []
         reply = bridge.ask(session, message, deadline, alive, controls=controls, extended=extended,
-                           logon=logon, diagnostics=stages)
+                           logon=logon, diagnostics=stages, details=details)
         if reply is None and alive():
             stage = stages[-1] if stages else '无有效应答'
             _diagnose(stage + '，回退系统提醒', service=True)

@@ -17,7 +17,7 @@ class AlertBridge:
             self.lock.notify_all()
 
     def ask(self, session, message, deadline, alive, *, controls=False, extended=False, logon=None,
-            diagnostics=None):
+            diagnostics=None, details=None):
         def fallback(reason):
             if diagnostics is not None:
                 diagnostics.append(reason)
@@ -31,6 +31,8 @@ class AlertBridge:
         offer = dict(token=token, message=message, deadline=deadline,
                      controls=batch, extended=batch and extended is True, logon=logon, peer=None,
                      until=monotonic() + 2.5, polled=False, shown=False, action=None)
+        if batch and details:
+            offer['details'] = details
         with self.lock:
             if self.closed or session in self.pending:
                 return fallback('通道已关闭' if self.closed else '同会话已有处置窗口')
@@ -69,7 +71,8 @@ class AlertBridge:
                     item['peer'] = peer
             if request == {'action': 'poll'}:
                 item['polled'] = True
-                return {k: item[k] for k in ('token', 'message', 'deadline', 'until', 'controls', 'extended')}
+                keys = ('token', 'message', 'deadline', 'until', 'controls', 'extended', 'details')
+                return {k: item[k] for k in keys if k in item}
             if request.keys() != {'action', 'token'} or request['token'] != item['token']:
                 return None
             action = request['action']

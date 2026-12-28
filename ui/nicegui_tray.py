@@ -45,12 +45,12 @@ def popup_available():
     return _popup_sender is not None and _popup_ready is not None and _popup_ready.is_set()
 
 
-def popup_command(nonce, until):
+def popup_command(nonce, until, *, expanded=None):
     from queue import Full
     if not popup_available():
         raise RuntimeError('No native popup host')
     try:
-        _popup_sender.put_nowait((nonce, until))
+        _popup_sender.put_nowait((nonce, until, expanded))
     except Full as exc:
         raise RuntimeError('Popup host busy') from exc
 
@@ -99,6 +99,7 @@ def _popup_host(main, commands, ready, exiting):
     timer = Timer()
     timer.Interval = 60
     window = current = None
+    compact = None
     expires = 0
 
     def shutdown(*_):
@@ -108,7 +109,7 @@ def _popup_host(main, commands, ready, exiting):
             window.Dispose()
 
     def tick(*_):
-        nonlocal window, current, expires
+        nonlocal window, current, expires, compact
         if exiting.is_set():
             timer.Stop()
             ready.clear()
@@ -117,8 +118,14 @@ def _popup_host(main, commands, ready, exiting):
             if window is not None and (window.IsDisposed or monotonic() >= expires):
                 window.Dispose()
                 window = current = None
-            nonce, until = commands.get_nowait()
+            nonce, until, expanded = commands.get_nowait()
             if not re.fullmatch('[0-9a-f]{32}', nonce):
+                return
+            if expanded is not None:
+                if window is not None and nonce == current and until == expires:
+                    from System.Windows.Forms import Screen
+                    top = Screen.FromControl(window).WorkingArea.Top
+                    window.SetBounds(*_detail_bounds(compact, top, expanded))
                 return
             if not until:
                 if nonce == current:
@@ -130,6 +137,7 @@ def _popup_host(main, commands, ready, exiting):
                 window.Dispose()
                 window = current = None
             window = _create_popup(main, nonce)
+            compact = (window.Left, window.Top, window.Width, window.Height)
             current, expires = nonce, until
         except Empty:
             pass
@@ -140,6 +148,12 @@ def _popup_host(main, commands, ready, exiting):
     main.FormClosed += shutdown
     timer.Start()
     ready.set()
+
+
+def _detail_bounds(compact, work_top, expanded):
+    left, top, width, height = compact
+    extra = min(height, max(0, top - work_top)) if expanded else 0
+    return left, top - extra, width, height + extra
 
 
 def _create_popup(main, nonce):

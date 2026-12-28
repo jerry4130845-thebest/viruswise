@@ -279,7 +279,7 @@ class _ServiceAlerts:
                 continue
             popup = self.dialog = Popup(item['message'], item['deadline'],
                                         controls=item.get('controls') is True,
-                                        extended=bool(item.get('extended')))
+                                        extended=bool(item.get('extended')), details=item.get('details'))
             route = '主窗口' if inline else '独立窗口'
             shown = False
             stage = '打开'

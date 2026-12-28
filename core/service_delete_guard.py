@@ -50,7 +50,7 @@ class FileGuard:
         for _, _, worker in tasks:
             worker.join(max(0, end - time.monotonic()))
 
-    def evidence(self, kind, action, key, owner, count, stamp):
+    def evidence(self, kind, action, key, owner, count, stamp, *, samples=()):
         # No process queries, registry reads, logging or UI on the matcher thread.
         if kind not in ('delete', 'modify'):
             return
@@ -75,7 +75,7 @@ class FileGuard:
             if any(other[:2] == owner[:2] for other, _, _ in self.active.values()):
                 return
             cancel = threading.Event()
-            worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel, critical),
+            worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel, critical, samples),
                                       name='VirusWise file decision', daemon=True)
             self.active[token] = owner, cancel, worker
             try:
@@ -84,13 +84,35 @@ class FileGuard:
                 del self.active[token]
                 raise
 
-    def _handle(self, token, owner, count, stamp, cancel, critical=False):
+    def _handle(self, token, owner, count, stamp, cancel, critical=False, samples=()):
         kind, key = token
         pid = owner[0]
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
         reason = ('核心文件' if critical else '批量') + {'delete': '删除', 'modify': '修改'}[kind]
         prefix = f'VirusWise: [安全事件] id={key} {name}（PID {pid}）{reason} {count} 个不同路径'
         action = '未暂停'
+
+        def describe():
+            # Called after suspension. Only the verified desktop receives these labels.
+            def clean(text, limit):
+                text = ''.join(c if c.isprintable() else '�' for c in text)
+                return text if len(text) <= limit else '…' + text[1-limit:]
+
+            window = self.policy['window_seconds']
+            verb = '删除' if kind == 'delete' else '修改'
+            summary = '核心文件单次命中' if critical else f'{window} 秒内{verb} {count} 个不同路径'
+            lines = [f'程序路径：{clean(owner[2], 160)}']
+            try:
+                parent = psutil.Process(pid).parent()
+                if parent:
+                    lines.append(f'父进程：{clean(parent.name(), 64)}（PID {parent.pid}）')
+            except (psutil.Error, OSError):
+                pass
+            if samples:
+                lines.append(f'涉及目录：{len({folder for folder, _ in samples})} 个')
+                lines.append(f'触发时的文件（{min(6, len(samples))}/{count}）')
+                lines.extend('• ' + clean(filename, 56) for _, filename in samples[:6])
+            return {'summary': summary, 'lines': lines}
 
         def report(stage, message):
             nonlocal action
@@ -118,7 +140,8 @@ class FileGuard:
                     # Confirm the audit sink before any reversible intervention.
                     report('hit', '已核验，准备暂停')
                     if valid():
-                        run_lease(handle, pid, session, name, cancel, valid, report, kind=reason, logon=logon)
+                        run_lease(handle, pid, session, name, cancel, valid, report, kind=reason,
+                                  logon=logon, describe=describe)
         except (PauseUnavailable, psutil.Error, OSError, ValueError):
             # Whitelisted, critical, exited and unverified targets are not incidents.
             return

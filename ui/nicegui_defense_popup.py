@@ -13,12 +13,13 @@ _CRITICAL_REASONS = ('核心文件删除', '核心文件修改')
 
 
 class Popup:
-    def __init__(self, message, deadline, *, controls=False, extended=False):
+    def __init__(self, message, deadline, *, controls=False, extended=False, details=None):
         self.nonce = uuid4().hex
         self.message = message
         self.deadline = deadline
         self.controls = controls is True and message.rpartition(' · ')[2] in ('批量删除', '批量修改', *_CRITICAL_REASONS)
         self.extended = self.controls and extended
+        self.details = details if self.controls and isinstance(details, dict) else None
         self.confirm_counter = None
         self.client = self.counter = self.choice = None
         self.closed = False
@@ -32,7 +33,7 @@ class Popup:
     def open_inline(self, client):
         from nicegui import ui
         with client:
-            self.dialog = ui.dialog().props('persistent position=right')
+            self.dialog = ui.dialog().props('persistent position=right').classes('vw-defense-inline')
             with self.dialog, ui.card().classes('w-full max-w-md gap-3'):
                 _render(self)
             self.dialog.open()
@@ -83,6 +84,11 @@ def register_popup():
     ui.add_css(f'''
         .vw-defense-name {{ overflow-wrap:anywhere; overflow:auto; background:{_PANEL_TINT}; color:{ALERT_INK};
             border-radius:6px; width:100%; padding:6px 9px; flex:1; min-height:1.5em; }}
+        .vw-defense-inline .q-dialog__inner {{ align-items:flex-end; }}
+        .vw-defense-details {{ width:100%; max-height:min(40vh, 300px); min-height:0; overflow:auto;
+            overflow-wrap:anywhere; font-size:13px; color:{ALERT_INK}; border-left:3px solid {ALERT_BORDER};
+            padding:2px 10px; gap:4px; flex-wrap:nowrap; }}
+        .vw-defense-details > * {{ flex-shrink:0; max-width:100%; }}
         .vw-defense-buttons {{ margin-top:auto; width:100%; justify-content:flex-end; gap:6px; }}
         .vw-defense-buttons button {{ font-size:clamp(11px,3.5vw,14px); padding:4px 9px; }}
     ''', shared=True)
@@ -95,7 +101,7 @@ def register_popup():
         ui.add_css(f'''
         body, .nicegui-content {{ background:{ALERT_SURFACE}; color:{ALERT_INK};
             font-family:"{ALERT_FONT}",sans-serif; }}
-        .nicegui-content {{ height:100vh; padding:clamp(10px,5vh,18px); gap:3vh;
+        .nicegui-content {{ height:100vh; padding:clamp(8px,4vh,16px); gap:clamp(4px,2vh,10px);
             flex-wrap:nowrap; border:1px solid {ALERT_BORDER}; }}
         ''')
         _render(popup)
@@ -110,12 +116,39 @@ def _render(popup):
                    '核心文件删除': ('gpp_bad', '核心文件删除 · 已挂起进程'),
                    '核心文件修改': ('gpp_bad', '核心文件修改 · 已挂起进程'),
                    'CMD 下载': ('terminal', '已暂停可疑下载')}.get(reason, ('shield', '主动防御已暂停程序'))
-    with ui.row().classes('items-center gap-2 flex-nowrap'):
+    def toggle_details():
+        if popup.closed:
+            return
+        expanded = not panel.visible
+        if popup.dialog is None:
+            from ui.nicegui_tray import popup_command
+            try:
+                popup_command(popup.nonce, popup.deadline, expanded=expanded)
+            except (OSError, RuntimeError, ValueError):
+                pass  # Keep the scrollable view usable at its current size.
+        panel.set_visibility(expanded)
+        info.props(f'aria-expanded={str(expanded).lower()}')
+        hint.set_text('收起详细信息' if expanded else '查看详细信息')
+
+    with ui.row().classes('w-full items-center gap-2 flex-nowrap'):
         ui.icon(icon, size='22px').style(f'background:{_PANEL_TINT};color:{ALERT_PRIMARY};'
                                          'border-radius:50%;padding:6px')
         ui.label(title).style('font-weight:700;font-size:clamp(16px,5vw,20px)')
-    popup.counter = ui.label(popup.countdown()).style(f'color:{ALERT_MUTED}')
+        if popup.details:
+            info = ui.button(icon='info_outline', on_click=toggle_details).props(
+                'flat round dense aria-label=拦截详细信息 aria-expanded=false').classes('ml-auto')
+            with info:
+                hint = ui.tooltip('查看详细信息')
+    with ui.row().classes('w-full items-center gap-x-3 gap-y-0').style(f'color:{ALERT_MUTED};font-size:13px'):
+        popup.counter = ui.label(popup.countdown())
+        if popup.details:
+            ui.label(popup.details['summary'])
     ui.label(name or popup.message).classes('vw-defense-name')
+    if popup.details:
+        with ui.column().classes('vw-defense-details').props('tabindex=0 aria-label=拦截详细信息') as panel:
+            for text in popup.details['lines']:
+                ui.label(text)
+        panel.set_visibility(False)
     warning = ('最高风险 · 首次操作可能已发生，恢复后可能继续。' if reason in _CRITICAL_REASONS
                else '恢复后，程序可能继续原操作。')
     ui.label(warning).style(f'color:{ALERT_MUTED};font-size:13px')

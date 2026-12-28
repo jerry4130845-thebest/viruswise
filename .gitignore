@@ -12,3 +12,4 @@ crash.log
 *.jpg
 *.jpeg
 **/_internal/
+*.log
