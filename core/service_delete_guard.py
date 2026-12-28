@@ -69,6 +69,34 @@ class FileGuard:
         except queue.Full:
             self.audit_gap = True
 
+    def _forget_instance(self, instance):
+        for channel in _VERB:
+            self.pending.pop((channel, instance), None)
+
+    def _expire(self, key, now):
+        prior = self.pending.get(key)
+        if prior and now - prior[1] >= self.policy['window_seconds']:
+            del self.pending[key]
+            return True
+        return False
+
+    def _defer(self, key, token, stamp, now, reason):
+        # Called under lock. Event timestamps and perf_counter share the QPC clock.
+        if key not in self.pending:
+            if len(self.pending) >= 64:
+                expired = sum(self._expire(k, now) for k in list(self.pending))
+                if expired:
+                    self._note('文件防御等待表', '复核已过期', f'清理 {expired} 条等待记录')
+                else:
+                    oldest = min(self.pending, key=lambda k: self.pending[k][1])
+                    del self.pending[oldest]
+                    self._note(f'文件{_VERB[oldest[0]]}（PID {oldest[1][0]}）', '复核已淘汰', '等待表满，最久未活动')
+            self._note(f'文件{_VERB[key[0]]}达标（PID {key[1][0]}）', reason, '等待窗口内新路径复核')
+        self.pending[key] = token, stamp
+
+    def _busy(self, instance):
+        return next((cancel for owner, cancel, _ in self.active.values() if owner[:2] == instance), None)
+
     def activity(self, kind, owner, stamp, fresh):
         """Only new attributed events can wake a deferred decision. Never act here."""
         with self.lock:
@@ -87,14 +115,14 @@ class FileGuard:
                 self._note(f'暂停后{who}仍有达标活动（PID {owner[0]}）', '仅记录时间关联',
                            f'{_VERB[kind]}，距暂停 {(stamp-started)*1000:.0f} ms，关联事件 {token[1]}')
             key = kind, owner[:2]
+            now = time.perf_counter()
+            if self._expire(key, now):
+                self._note(f'文件{_VERB[kind]}（PID {owner[0]}）', '复核已过期', '等待窗口结束')
+                return False
             prior = self.pending.get(key)
-            if not prior or not fresh or stamp <= prior[1]:
+            if not prior or not fresh or not prior[1] < stamp <= now:
                 return False
-            if stamp - prior[1] >= self.policy['window_seconds']:
-                self.pending.pop(key)
-                return False
-            if len(self.active) >= self.LIMIT:
-                # Keep the intent alive only while new distinct paths continue.
+            if len(self.active) >= self.LIMIT or self._busy(owner[:2]) is not None:
                 self.pending[key] = prior[0], stamp
                 return False
             return True
@@ -150,30 +178,37 @@ class FileGuard:
             if critical and (not self.policy.get('critical_files') or count != 1):
                 return
             minimum = 1 if critical else self.policy['threshold' if kind == 'delete' else 'modify_threshold']
-            if (action not in ('hit', 'critical_hit') or self.closed or kind in self.disabled or token in self.active
-                    or not self.policy['enforce_' + kind]
+            now = time.perf_counter()
+            if (action not in ('hit', 'critical_hit', 'recheck') or self.closed or kind in self.disabled
+                    or token in self.active or not self.policy['enforce_' + kind]
                     or type(count) is not int or count < minimum
-                    or not 0 <= time.perf_counter() - stamp <= 1):
+                    or not 0 <= now - stamp <= 1):
                 return
             instance = owner[:2]
-            if any(other[:2] == instance for other, _, _ in self.active.values()):
-                return
             pending = kind, instance
-            if pending in self.pending and stamp - self.pending[pending][1] >= self.policy['window_seconds']:
-                del self.pending[pending]
-            if len(self.active) >= self.LIMIT:
-                if critical or pending not in self.pending:
-                    if not critical and len(self.pending) >= 64:
-                        del self.pending[next(iter(self.pending))]
-                    self._note(f'文件{_VERB[kind]}达标（PID {instance[0]}）', '未暂停：处置繁忙',
-                               '等待窗口内新路径复核' if not critical else '核心文件事件，需人工核查')
-                if not critical:
-                    self.pending[pending] = token, stamp
+            if self._expire(pending, now):
+                self._note(f'文件{_VERB[kind]}（PID {instance[0]}）', '复核已过期', '等待窗口结束')
+            prior = self.pending.get(pending)
+            # A successful pause or withdrawal can race the matcher callback.
+            if action == 'recheck' and not prior:
+                return
+            if not critical and prior and (prior[0] == token or stamp <= prior[1]):
+                return
+            busy = self._busy(instance)
+            if busy is not None and busy.did_pause:
+                return
+            if busy is not None or len(self.active) >= self.LIMIT:
+                reason = '未暂停：同实例正在核验' if busy is not None else '未暂停：处置繁忙'
+                if critical:
+                    self._note(f'核心文件{_VERB[kind]}（PID {instance[0]}）', reason, '需人工核查')
+                elif now - stamp < self.policy['window_seconds']:
+                    self._defer(pending, token, stamp, now, reason)
                 return
             cancel = threading.Event()
-            cancel.rechecked = not critical and pending in self.pending
-            for channel in _VERB:
-                self.pending.pop((channel, instance), None)
+            cancel.did_pause = False
+            cancel.rechecked = not critical and prior is not None
+            if cancel.rechecked:
+                del self.pending[pending]
             worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel, critical, samples),
                                       name='VirusWise file decision', daemon=True)
             self.active[token] = owner, cancel, worker
@@ -221,6 +256,8 @@ class FileGuard:
                 now = time.perf_counter()
                 action = f'已暂停（阈值至回报 {(now-stamp)*1000:.1f} ms）'
                 with self.lock:
+                    cancel.did_pause = True
+                    self._forget_instance(owner[:2])
                     self.paused[token] = now, set()
                     prior = self.recent.get(digest)
                     if prior and prior[1] != owner[:2] and now - prior[0] <= 300:
@@ -251,7 +288,8 @@ class FileGuard:
                     return (not cancel.is_set() and self.eligible(kind)
                             and self.whitelist.allows_hash(digest) is False)
 
-                with claim(pid, psutil.Process(pid).create_time()) as owned:
+                with claim(pid, psutil.Process(pid).create_time(),
+                           retain=lambda: cancel.did_pause) as owned:
                     if not owned:
                         report('final', '未取得独占处置权')
                         return
@@ -274,6 +312,8 @@ class FileGuard:
         except OriginUnverified:
             report('final', '仅记录：启动来源未通过核验')
         except psutil.NoSuchProcess:
+            with self.lock:
+                self._forget_instance(owner[:2])
             report('final', '核验时进程已退出')
         except (PauseUnavailable, psutil.Error, OSError, ValueError) as exc:
             report('final', f'仅记录：身份或权限核验未通过（{type(exc).__name__}）')

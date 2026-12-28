@@ -40,7 +40,7 @@ def _reserve(name):
 
 
 @contextmanager
-def claim(pid, creation):
+def claim(pid, creation, *, retain=None):
     """Single decision owner, plus the desktop's five-second audit delivery horizon."""
     if (type(pid) is not int or not 4 < pid < 0xffffffff or type(creation) not in (int, float)
             or not 0 < creation < 1e11 or not math.isfinite(creation) or not _SLOTS.acquire(False)):
@@ -64,13 +64,17 @@ def claim(pid, creation):
     try:
         yield True
     finally:
-        # Don't block either worker or leave durable state on this machine.
-        timer = Timer(5.0, finish)
-        timer.daemon = True
-        try:
-            timer.start()
-        except RuntimeError:
+        # Only completed pauses (and legacy callers) need the desktop audit grace.
+        # Failed prechecks must release ownership before the next channel verifies.
+        if retain is not None and not retain():
             finish()
+        else:
+            timer = Timer(5.0, finish)
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                finish()
 
 
 class OriginUnverified(PauseUnavailable):

@@ -210,10 +210,11 @@ class _Matcher:
                     raise OverflowError
                 token = uuid4().hex
                 count = 1 if critical else len(batch)
-                stamp = pair.stamp if critical else max(item.stamp for item in batch.values())
+                stamp = pair.stamp if critical or recheck else max(item.stamp for item in batch.values())
                 self.hits.setdefault(owner, {})[token] = (count, stamp)
                 self.hit_expiry.append((now + _HISTORY, owner, token))
-                self.evidence('critical_hit' if critical else 'hit', token, owner, count, stamp,
+                action = 'critical_hit' if critical else 'recheck' if recheck else 'hit'
+                self.evidence(action, token, owner, count, stamp,
                               **({'trigger': pair} if self.include_details else {}))
             if crossing:
                 name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:120]
