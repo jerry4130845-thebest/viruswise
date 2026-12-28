@@ -73,6 +73,14 @@ def claim(pid, creation):
             finish()
 
 
+class OriginUnverified(PauseUnavailable):
+    """The direct interactive launcher could not be verified."""
+
+
+class TrustedImage(PauseUnavailable):
+    """Explicit whitelist match, not a failed identity check."""
+
+
 def _require(ok):
     if not ok:
         raise PauseUnavailable('Unverified file behavior identity')
@@ -156,11 +164,14 @@ def _verified(owner, sid, session, image, sha256, stop, whitelist):
         _require(logon[0] == sid and type(logon[1]) is int and 0 < logon[1] < 0xffffffff
                  and (session is None or session == logon[1]) and _interactive_only(target))
         proc = psutil.Process(pid)
-        parent = proc.parent()
-        _require(parent and parent.pid > 4 and not any(p.pid == pid for p in psutil.Process().parents()))
-        explorer = stack.enter_context(_open_process_instance(
-            parent.pid, expected_creation=parent.create_time(), expected_image=ntpath.join(windows, 'explorer.exe')))
-        _require(_EPOCH < _timestamp(kernel, explorer) < stamp and _checked_logon(explorer, sid) == logon)
+        try:
+            parent = proc.parent()
+            _require(parent and parent.pid > 4 and not any(p.pid == pid for p in psutil.Process().parents()))
+            explorer = stack.enter_context(_open_process_instance(
+                parent.pid, expected_creation=parent.create_time(), expected_image=ntpath.join(windows, 'explorer.exe')))
+            _require(_EPOCH < _timestamp(kernel, explorer) < stamp and _checked_logon(explorer, sid) == logon)
+        except (PauseUnavailable, psutil.Error, OSError, ValueError) as exc:
+            raise OriginUnverified('Unverified launcher') from exc
         volume = clamav._dir_chain(win, ntpath.dirname(path), stack, lambda: _require(not stop.is_set()))
         file, info, canonical = win.lock(path, volume, stack, directory=False)
         _require(info.links == 1 and ntpath.normcase(canonical) == ntpath.normcase(path))
@@ -169,6 +180,8 @@ def _verified(owner, sid, session, image, sha256, stop, whitelist):
         digest = _pinned_image_digest(win, file)
         _require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest)
                  and (sha256 is None or digest == sha256) and win.identity(file, win.info(file)) == version)
+        if whitelist.allows_hash(digest) is True:
+            raise TrustedImage('Whitelisted image')
         _require(proc.is_running() and proc.ppid() == parent.pid and parent.is_running()
                  and _checked_logon(target, sid) == logon and _checked_logon(explorer, sid) == logon
                  and kernel.WaitForSingleObject(int(explorer), 0) == 258

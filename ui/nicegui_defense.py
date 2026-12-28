@@ -149,7 +149,9 @@ def display_service_status(*, include_history=False):
     if flags:
         return dict(result, file_guard_active=flags)
     if state.startswith('observing_etw_degraded') or state.startswith('interrupted'):
-        return dict(result, monitor_note='文件监控部分功能受限')
+        remaining = {'d': '删除', 'm': '修改', 'dm': '删除和修改'}.get(state.rsplit('_', 1)[-1])
+        note = f'仍可暂停批量{remaining}' if remaining else '未确认批量暂停可用'
+        return dict(result, monitor_note='文件防御降级，' + note, file_impaired=True)
     if state.startswith('failed'):
         return dict(result, monitor_note='文件监控启动失败')
     if state.startswith('observing_etw_stopped'):
@@ -171,6 +173,8 @@ def _service_display(result):
     if state == 'running':
         if result.get('deployment_matches') is not True:
             message = 'Windows 防御服务正在运行'
+        elif result.get('file_impaired'):
+            message = '服务运行中 · ' + result['monitor_note']
         elif result.get('ready') is True and result.get('readiness') == 'powershell':
             message = '服务已就绪：已授权账户的 PowerShell 规则防护'
         elif result.get('readiness') == 'delay_waiting':
@@ -302,11 +306,24 @@ class SecurityHistoryPage:
             if self._restricted:
                 ui.label('当前仅显示本账户的隐私记录。查看服务事件需要管理员权限。').classes(_TEXT_STYLE)
             else:
-                ui.label('仅显示安全事件，每个事件保留最新处理结果。').classes(_TEXT_STYLE)
+                ui.label('默认显示最新结果，点击 ⓘ 查看近期处置过程和事件编号。').classes(_TEXT_STYLE)
             self._status = ui.label().props('role=status').classes(_TEXT_STYLE)
             columns = [dict(name=k, field=k, label=v, align='left', style='white-space:normal;overflow-wrap:anywhere')
                        for k, v in (('time', '本地时间'), ('event', '行为与程序'), ('action', '处理'), ('result', '结果'))]
             self._table = ui.table(columns=columns, rows=[], row_key='id', pagination=10).classes('w-full')
+            self._table.add_slot('body-cell-result', '''
+                <q-td :props="props">
+                    {{ props.row.result }}
+                    <q-btn v-if="props.row.timeline" flat round dense size="sm" icon="info_outline"
+                           aria-label="查看处置过程" color="primary">
+                        <q-tooltip>查看处置过程</q-tooltip>
+                        <q-menu><div class="q-pa-md" style="max-width:min(85vw,480px);overflow-wrap:anywhere">
+                            <div class="text-caption">事件 {{ props.row.id }}</div>
+                            <div v-for="(step,i) in props.row.timeline" :key="i" class="q-mt-sm">{{ step }}</div>
+                        </div></q-menu>
+                    </q-btn>
+                </q-td>
+            ''')
             self._table.set_visibility(False)
 
     def set_active(self, active):
@@ -1218,7 +1235,7 @@ class DefensePage:
             self._service.set_text('正在查询…')
             self._service_info.set_text('')
             self._service_list.set_text('服务实际名单：正在查询…')
-            result = await run.io_bound(display_service_status)
+            result = await run.io_bound(display_service_status, include_history=True)
             if not self._closed:
                 self._display_service_result(result)
             await self.refresh_background()

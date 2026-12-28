@@ -129,6 +129,16 @@ def _authorize():
         raise PermissionError('Cannot verify service deployment')
 
 
+def _merge_event(rows, row):
+    """Newest first from Windows. Keep the latest verdict and bounded earlier steps."""
+    latest = rows.setdefault(row['id'], row)
+    if not re.fullmatch(r'[0-9a-f]{32}', row['id']) or row['event'] != latest['event']:
+        return
+    timeline = latest.setdefault('timeline', [])
+    if len(timeline) < 8:
+        timeline.insert(0, f"{row['time']}  {row['action']}：{row['result']}")
+
+
 def _recent(*, private_only, sid=None):
     import win32evtlog as log
     if not private_only:
@@ -154,7 +164,7 @@ def _recent(*, private_only, sid=None):
                     row = _row(log.EvtRender(event, log.EvtRenderEventXml), source,
                                entropy=entropy, private_only=private_only)
                     if row:
-                        rows.setdefault(row['id'], row)
+                        _merge_event(rows, row)
             finally:
                 for event in batch:
                     event.Close()

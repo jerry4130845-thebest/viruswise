@@ -282,6 +282,8 @@ class FileObservation:
             source = Observer(tuple(policy['roots']), policy['window_seconds'], threshold,
                               self._log, files=tuple(policy['files']),
                               critical_files=tuple(policy.get('critical_files', ())), evidence=callback)
+            if self._guard and hasattr(self._guard, 'activity'):
+                source.activity = partial(self._guard.activity, kind)
             self._sources[kind] = source
             source.start()
         except Exception as exc:
@@ -386,7 +388,8 @@ class FileObservation:
         # never process identities or arbitrary log text over the pause endpoint.
         data = self.snapshot()
         states = {source.state() for source in self._sources.values()}
-        if self._failed or 'degraded' in states or self._state == 'interrupted':
+        impaired = self._guard and getattr(self._guard, 'impaired', False)
+        if impaired or self._failed or 'degraded' in states or self._state == 'interrupted':
             state = 'degraded'
         else:
             state = 'running' if 'running' in states else 'stopped'
