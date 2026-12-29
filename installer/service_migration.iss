@@ -352,6 +352,27 @@ begin
   end;
 end;
 
+procedure VWSResumeAfterUpdate(H: THandle);
+var Code: Integer; State: Cardinal;
+begin
+  { Rollback may run an older executable. Never pass it the new switch. }
+  Code := 10;
+  if UpgradeCommitted then begin
+    if not Exec(ExpandConstant('{app}\VirusWise.exe'), '--resume-upgrade-defense',
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then Code := 12;
+    Log('[VW-UPGRADE] service.handoff result=' + IntToStr(Code));
+  end;
+  if VWSState(H) = 2 then VWSWait(H, 4, 2);
+  State := VWSRecheck(H);
+  if (State = 1) and (Code <> 0) and (Code <> 11) then begin
+    if not VWSStart(H, 0, 0) then VWSError('restore.start', DLLGetLastError);
+  end;
+  VWSWait(H, 4, 2);
+  if (Code <> 0) and (Code <> 10) then
+    MsgBox(UpgradeText('Service running. File protection is unconfirmed. Check Active Defense and the authorized allowlist.',
+      '服务已运行，但未确认文件防御可暂停。请在主动防御页核对授权账户、白名单和自检结果。'), mbInformation, MB_OK);
+end;
+
 procedure RestoreUpgradeService;
 var M, H: THandle; State: Cardinal;
 begin
@@ -390,9 +411,7 @@ begin
         { The packaged service takes a shared application lease at startup. }
         ReleaseUpgradeLock;
         Log('[VW-UPGRADE] service.restart after unlock');
-        { SCM boot policy only; never synthesize the desktop user's handoff. }
-        if not VWSStart(H, 0, 0) then VWSError('restore.start', DLLGetLastError);
-        VWSWait(H, 4, 2);
+        VWSResumeAfterUpdate(H);
       end;
       if VWSRecheck(H) <> VWSOld.State then VWSReject('restore.final-state');
       VWSChanged := False;

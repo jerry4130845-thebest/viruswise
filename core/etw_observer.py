@@ -26,6 +26,7 @@ class _Gap(threading.Event):
         super().__init__()
         self._first = None
         self._reason_lock = threading.Lock()
+        self.reused = self.discarded = 0
 
     def set(self, reason="unspecified"):
         with self._reason_lock:
@@ -105,6 +106,7 @@ class _Matcher:
         self.window, self.threshold = window, threshold
         self.identity, self.log = identity, log
         self.matched = self.conflicts = self.retracted = self.unknown = 0
+        self.namespace_changes = self.unknown_writes = 0
         self.delay = 0
         self.reset()
 
@@ -125,8 +127,37 @@ class _Matcher:
             if not batch:
                 del self.batches[pair.owner]
 
+    def _conflict(self, key, pair):
+        if pair.conflict:
+            return
+        pair.conflict = True
+        self.conflicts += 1
+        if pair.owner:
+            self._forget(key, pair)
+            # Even if a path was refreshed or its batch expired, a late
+            # conflict may invalidate an already dispatched crossing.
+            for token, (count, stamp) in self.hits.pop(pair.owner, {}).items():
+                self.evidence('retract', token, pair.owner, count, stamp)
+            self.retracted += 1
+            self.log(f'迟到冲突，更正：撤销 PID {pair.pid} 的一条{self.verb}归因')
+
     def feed(self, key, stamp, pid, now, sample=None):
+        if self.writes and pid == -2:
+            # Local invalidation: include still-counted rows older than recent.
+            for pair in self.recent.get(key, ()):
+                if sample <= pair.stamp <= stamp:
+                    self._conflict(key, pair)
+            for batch in tuple(self.batches.values()):
+                pair = batch.get(key)
+                if pair and sample <= pair.stamp <= stamp:
+                    self._conflict(key, pair)
+            return
         # pid=None denotes the directory notice. An unverified issuer (0) still competes.
+        if self.writes and pid == -1:
+            self.namespace_changes += 1
+            pid = 0  # still a competing add/remove/rename, never a writer
+        elif self.writes and pid == 0:
+            self.unknown_writes += 1
         rows = self.recent.setdefault(key, [])
         hits = [p for p in rows if abs(stamp - p.first) <= _PAIR
                 or (p.removed and abs(stamp - p.removed) <= _PAIR)
@@ -151,16 +182,7 @@ class _Matcher:
             for pair in hits:
                 repeated = pair.removed if pid is None else bool(pair.stamp)
                 if (repeated or len(hits) > 1) and not pair.conflict:
-                    pair.conflict = True
-                    self.conflicts += 1
-                    if pair.owner:
-                        self._forget(key, pair)
-                        # Even if a path was refreshed or its batch expired, a late
-                        # conflict may invalidate an already dispatched crossing.
-                        for token, (count, stamp) in self.hits.pop(pair.owner, {}).items():
-                            self.evidence('retract', token, pair.owner, count, stamp)
-                        self.retracted += 1
-                        self.log(f'迟到冲突，更正：撤销 PID {pair.pid} 的一条{self.verb}归因')
+                    self._conflict(key, pair)
             if pair.conflict or now - stamp > _PAIR:
                 return
         if pid is None:
@@ -367,6 +389,9 @@ class _Observer:
             text = (f'{title} {reason}配对 {matcher.matched}，冲突 {matcher.conflicts}，'
                     f'撤销 {matcher.retracted}，身份未知 {matcher.unknown}，丢失 {losses}，'
                     f'错误 {stats.get("errors", 0)}，最近延迟 {matcher.delay:.1f} ms')
+            if self._writes:
+                text += (f'，对象复用 {gap.reused}，乱序丢弃 {gap.discarded}，'
+                         f'增删改名通知 {matcher.namespace_changes}，未知写入 {matcher.unknown_writes}')
             self._snapshot = ('degraded' if failed else 'running', text)
 
         try:
@@ -413,6 +438,7 @@ class _Observer:
                 self._inbox = enqueue
                 since = time.perf_counter()
                 previous = 0
+                reported_local = False
                 publish()
                 while not self._stop.is_set():
                     if stats.get('errors'):
@@ -458,6 +484,9 @@ class _Observer:
                     except OverflowError:
                         gap.set('matcher_capacity')
                     publish()
+                    if self._writes and not reported_local and (gap.reused or gap.discarded):
+                        reported_local = True
+                        self._report('modify 文件对象局部更替；' + self.status())
                     if not item and (matcher.pending or (trial and trial.pending)):
                         time.sleep(.002)
                 self._inbox = None

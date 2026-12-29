@@ -159,6 +159,11 @@ def main(argv=None):
 
 
 def _dispatch(args):
+    if args == ['--resume-upgrade-defense']:
+        if os.name != 'nt' or not getattr(sys, 'frozen', False) or not is_admin():
+            return 12
+        from core.defense_control import resume_after_upgrade
+        return resume_after_upgrade()
     if getattr(sys, "frozen", False) and args[0] in ("--notification-render", "--notification-open"):
         from core import windows_toast
         if args == ["--notification-render"]:

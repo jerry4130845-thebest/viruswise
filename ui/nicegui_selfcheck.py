@@ -89,6 +89,8 @@ def service_checks(result, changed=None):
         rows.append(Check("防御白名单", "文件保护已核验名单", "ok"))
     else:
         rows.append(Check("防御白名单", "尚未确认服务载入的名单"))
+        if not file_state and result.get("readiness") == "unconfirmed":
+            rows.append(Check("批量暂停", "未确认授权。若升级后只观察，请在主动防御页停止服务，再用已核实的名单启动"))
     process = result.get("process_state")
     if process == "failed":
         rows.append(Check("进程监控", "后台监控失败", "issue"))
@@ -118,6 +120,8 @@ def service_checks(result, changed=None):
             rows.append(Check(label, "可暂停", "ok"))
     if off:
         rows.append(Check("批量暂停", "仅观察，未启用自动处置", "off"))
+    elif phase == "degraded" and not flags and base == "observing":
+        rows.append(Check("批量暂停", "没有确认可用的通道，请核对采集和授权"))
     elif (partial or not flags) and phase not in ("blocked", "degraded") and base == "observing":
         rows.append(Check("批量暂停", "部分能力未确认，请核对范围与授权"))
     return rows

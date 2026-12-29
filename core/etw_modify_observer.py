@@ -20,6 +20,14 @@ class _Writes:
         else:
             self.gap.set()
 
+    def _discard(self, source):
+        opened, _, _, target, last = source
+        if last:
+            # Invalidate the bounded write interval, not just the open timestamp.
+            self.submit(target, last / self.freq, -2, opened / self.freq)
+        if isinstance(self.gap, _Gap):
+            self.gap.discarded += 1
+
     def __call__(self, event, version, pid, tid, stamp, data):
         if event not in (12, 13, 14, 16):
             return
@@ -32,8 +40,13 @@ class _Writes:
         if event != 16:
             # Always retire an old address, including on an out-of-scope open.
             old = self.objects.pop(obj, None)
-            if old and (event == 12 or stamp < old[0]):
-                return self._lost('object_reuse' if event == 12 else 'object_order')
+            if old and (stamp < old[0] or stamp < old[4] or
+                        (event == 12 and stamp in (old[0], old[4]))):
+                return self._discard(old)
+            if old and event == 12 and isinstance(self.gap, _Gap):
+                # A strictly later Create starts a new lifetime. Re-parse and
+                # re-select even if this address previously had a protected path.
+                self.gap.reused += 1
             if event in (13, 14):
                 return
             size = 32 if version else 36
@@ -52,21 +65,26 @@ class _Writes:
                 return self._lost('object_capacity' if obj else 'null_object')
             issuer, = struct.unpack_from('<I' if version else '<Q', data, 16 if version else 8)
             owner = pid if tid and issuer == tid and pid != 0xffffffff else 0
-            self.objects[obj] = stamp, owner, tid, target
+            self.objects[obj] = stamp, owner, tid, target, 0
             return
 
         source = self.objects.get(obj)
         if not source:
             return  # No observed protected Create: do not guess the filename.
-        opened, owner, thread, target = source
-        if len(data) != 48 or stamp < opened:
-            return self._lost('write_size' if len(data) != 48 else 'write_order')
+        opened, owner, thread, target, last = source
+        if len(data) != 48:
+            return self._lost('write_size')
+        if stamp < opened:
+            self.objects.pop(obj, None)
+            return self._discard(source)
         length, = struct.unpack_from('<I', data, 36 if version else 40)
         if not length:
             return
         issuer, = struct.unpack_from('<I' if version else '<Q', data, 32 if version else 16)
         # Unknown writers still contradict any simultaneous attribution.
         known = owner == pid and thread == tid == issuer
+        if stamp > last:
+            self.objects[obj] = opened, owner, thread, target, stamp
         self.submit(target, stamp / self.freq, owner if known else 0)
 
 
@@ -82,7 +100,7 @@ class ModifyObserver(_Observer):
 
     def invalidated(self, absolute_path):
         """An add, remove or rename competes with a nearby in-place write."""
-        self._notice(absolute_path, 0)
+        self._notice(absolute_path, -1)  # distinguish namespace changes from unknown ETW writers
 
     def _capture(self, freq, select, submit, gap):
         return capture(_Writes(freq, select, submit, gap), flush_ms=5, writes=True)

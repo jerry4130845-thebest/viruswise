@@ -714,8 +714,8 @@ begin
     Notice.WordWrap := True;
     Notice.SetBounds(ScaleX(16), ScaleY(14), ScaleX(438), ScaleY(105));
     Notice.Caption := UpgradeText(
-      'Setup will stop and remove this installation''s service. Active Defense will pause. Settings and allowlists are preserved. If you clear the box, the service will stay uninstalled after the upgrade. Restart uses the boot policy, not the previous desktop allowlist snapshot.',
-      '更新需要停止并移除当前安装的服务，期间主动防御将暂停。设置和白名单会保留。取消下方勾选后，更新成功时将不再安装服务。自动重启服务使用开机策略，不恢复上次手动启动的桌面名单快照。');
+      'Setup removes this service during the update. Uncheck to leave it uninstalled. Restart uses the boot policy or, if absent, the authorized account''s saved allowlist for this session only.',
+      '更新时暂时停止并移除本服务，保留设置和白名单。取消勾选将不再安装。恢复运行时优先用开机策略；未配置时，仅限匹配的授权账户使用已保存的桌面白名单，本次启动有效。');
     RestoreBox := TNewCheckBox.Create(Dialog);
     RestoreBox.Parent := Dialog;
     RestoreBox.SetBounds(ScaleX(16), ScaleY(125), ScaleX(438), ScaleY(24));

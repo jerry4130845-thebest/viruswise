@@ -340,7 +340,7 @@ class AboutPanel:
             if not scope:
                 return
             mode = '全机' if scope == 'machine' else '仅当前用户'
-            notice = ('全机覆盖时，安装向导会在你确认后停止正在运行的本部署服务，默认在更新后恢复原状态。'
+            notice = ('全机更新默认重装本部署服务并恢复原状态。重启时优先使用开机策略，未配置时尝试加载授权账户已保存的桌面白名单。'
                       if scope == 'machine' else '')
             self._install_prompt.set_text(f'确认更新到 {label}（{mode}）？{service}。将退出 VirusWise 并打开安装向导。'
                                           f'{notice}更新成功后自动重开。')

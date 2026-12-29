@@ -293,7 +293,7 @@ class FileObservation:
     def source_ready(self, kind):
         source = self._sources.get(kind)
         return (self._state == 'observing' and kind not in self._failed and source is not None
-                and source.state() == 'running' and self.policy_current())
+                and source.state() == 'running')  # FileGuard checks policy separately
 
     def _stop_etw(self):
         for source in self._sources.values():

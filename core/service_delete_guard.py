@@ -63,24 +63,53 @@ class FileGuard:
         self.audit_disabled = set()
         self.writer = threading.Thread(target=self._write_notes, name='VirusWise file audit', daemon=True)
         self.writer.start()
+        if not self.snapshot:
+            for kind in _VERB:
+                if policy.get('enforce_' + kind):
+                    self._note(uuid4().hex, kind, 0, 'health', 'no_list')
 
     def eligible(self, kind):
         return self._valid_policy(kind, holding=False)
 
     def _valid_policy(self, kind, *, holding):
+        return self._policy_failure(kind, holding=holding) is None
+
+    def _policy_failure(self, kind, *, holding=False, errors=None):
+        # One decision for UI and worker; do not re-read state to diagnose a race.
+        failure = 'check_policy'
         try:
-            # The monitor can report interrupted before its loss callback arrives.
-            # A confirmed lease needs current policy, not a new stream of events.
-            lease = holding and self.policy_current is not None
-            return bool(not self.closed and kind not in self.audit_disabled
-                        and (lease or kind not in self.disabled) and self.snapshot
-                        and self.policy['enforce_' + kind] and self.sid
-                        and self.sid == self.policy['enforce_sid']
-                        and self.whitelist.snapshot_id == self.snapshot
-                        and self.authorized()
-                        and (self.policy_current() if lease else self.source_ready(kind)))
-        except Exception:
-            return False
+            if self.closed:
+                return 'stop'
+            if kind in self.audit_disabled:
+                return 'audit'
+            if not self.policy['enforce_' + kind]:
+                return 'channel_off'
+            if not self.snapshot or self.whitelist is None:
+                return 'no_list'
+            if not self.sid:
+                return 'no_sid'
+            if self.sid != self.policy['enforce_sid']:
+                return 'sid_mismatch'
+            failure = 'check_list'
+            if self.whitelist.snapshot_id != self.snapshot:
+                return 'list_changed'
+            failure = 'check_auth'
+            if not self.authorized():
+                return 'auth_missing'
+            failure = 'check_policy'
+            if self.policy_current is not None:
+                if not self.policy_current():
+                    return 'policy_changed'
+                if holding:
+                    return None  # only a confirmed lease may outlive telemetry
+            failure = 'check_source'
+            if kind in self.disabled or not self.source_ready(kind):
+                return 'source'
+            return None
+        except Exception as exc:
+            if errors is not None:
+                errors.append(type(exc).__name__)
+            return failure
 
     @property
     def impaired(self):
@@ -285,8 +314,27 @@ class FileGuard:
         pid = owner[0]
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
         reason = ('核心文件' if critical else '批量') + {'delete': '删除', 'modify': '修改'}[kind]
-        digest = None
+        unpinned = object()
+        digest = unpinned
         deferred_final = None
+        refusal = None
+        errors = []
+
+        def valid():
+            nonlocal refusal
+            errors.clear()
+            if cancel.is_set():
+                refusal = getattr(cancel, 'reason', 'cancelled')
+            else:
+                refusal = self._policy_failure(kind, holding=cancel.did_pause, errors=errors)
+                if refusal is None and digest is not unpinned:
+                    try:
+                        if not digest or self.whitelist.allows_hash(digest) is not False:
+                            refusal = 'list_changed'
+                    except Exception as exc:
+                        errors.append(type(exc).__name__)
+                        refusal = 'check_target'
+            return refusal is None
 
         def describe():
             # Called after suspension. Only the verified desktop receives these labels.
@@ -309,6 +357,8 @@ class FileGuard:
 
         def report(stage, code, *, decision=None, cause=None):
             nonlocal deferred_final
+            if stage == 'skip' and code in ('invalid', 'pause_failed') and refusal:
+                code = refusal
             now = time.perf_counter()
             eid = uuid4().hex
             related = None
@@ -334,10 +384,15 @@ class FileGuard:
                 if (stage == 'final' and code in ('released', 'exit', 'unknown')
                         and cause in ('loss', 'audit', 'conflict', 'invalid', 'interrupt', 'stop')):
                     cancel.grace = False
+                if cause == code:
+                    cause = None
+                if cause == 'invalid' and refusal:
+                    cause = refusal
             try:
                 record = file_record(cancel.incident, kind, pid, stage, code, event_id=eid,
                                      critical=critical, name=name, count=count, elapsed=(now-stamp)*1000,
-                                     related=related, decision=decision, reason=cause)
+                                     related=related, decision=decision, reason=cause,
+                                     error_type=errors[0] if errors else None)
                 if stage == 'final' and not cancel.grace:
                     # Do not hold the process claim while waiting for the event log.
                     deferred_final = record
@@ -347,14 +402,11 @@ class FileGuard:
                 self._disable(kind, 'audit')
 
         try:
-            if not self.eligible(kind) or cancel.is_set():
+            if not valid():
                 report('skip', 'invalid')
                 return
             with pin_business(owner, self.sid, self.whitelist, cancel) as (handle, session, digest):
-                def valid():
-                    return (not cancel.is_set() and self._valid_policy(kind, holding=cancel.did_pause)
-                            and self.whitelist.allows_hash(digest) is False)
-
+                # Recheck the pinned digest before using the claim.
                 if cancel.rechecked:
                     report('verify', 'recheck')
                 with claim(pid, psutil.Process(pid).create_time(),

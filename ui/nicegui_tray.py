@@ -157,14 +157,11 @@ def _popup_host(main, commands, ready, exiting):
 
 
 def _popup_bounds(work, dpi, expanded=False):
-    """WinForms work area and bounds share native units; scale CSS targets once."""
-    left, top, right, bottom = work
-    scale = max(1, dpi / 96)
-    w, h = right - left, bottom - top
-    margin = min(round(16 * scale), w // 10, h // 10)
-    width = min(w - 2 * margin, round(460 * scale))
-    height = min(h - 2 * margin, round((550 if expanded else 290) * scale))
-    return right - margin - width, bottom - margin - height, width, height
+    """Use the download alert footprint in native pixels; grow upwards only."""
+    from ui.nicegui_download_alert import _bounds
+    left, top, width, height = _bounds(work, dpi or 96)
+    extra = min(height, max(0, top - work[1])) if expanded else 0
+    return left, top - extra, width, height + extra
 
 
 def _fit_popup(window, expanded):

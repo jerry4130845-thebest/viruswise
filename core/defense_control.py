@@ -892,6 +892,49 @@ def start(timeout=120, cancel_event=None, on_event=None, allow_system_effects=Fa
         return result
 
 
+def resume_after_upgrade():
+    """Interactive all-users Setup only. 10 = use normal boot, 11 = unconfirmed, 12 = unavailable."""
+    from core.service_baseline import BootBaselineError, load_boot_baseline
+    from core.service_file_monitor import account_sid, read_file_policy
+    from core.defense_pause_protocol import desktop_defense_history
+    from utils.user_storage import deployment_mode
+
+    try:
+        if not getattr(sys, 'frozen', False) or deployment_mode() != 'machine':
+            return 12
+        _validate_service_deployment()
+        try:
+            load_boot_baseline()
+        except BootBaselineError as exc:
+            if exc.code != 'baseline_missing':
+                return 12  # Never replace an invalid or unreadable machine policy.
+        else:
+            return 10
+        policy = read_file_policy()
+        required = {k[0] for k in ('delete', 'modify') if policy['enforce_' + k]}
+        if not required:
+            return 10
+        if policy['enforce_sid'] != account_sid():
+            return 12
+        # The installer already obtained consent. Use the normal desktop validation
+        # and SCM handoff, not a file, a command-line whitelist or a machine publication.
+        result = start_for_ui(timeout=30, allow_system_effects=True)
+        if not result.get('ok') or not result.get('start_requested'):
+            return 11 if result.get('start_requested') else 12
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status = desktop_defense_history() or {}
+            state = status.get('file_state', '').split('_')
+            if (len(state) >= 4 and state[:2] == ['observing', 'etw']
+                    and state[2] in ('running', 'audit', 'degraded', 'blocked')
+                    and state[3] in ('d', 'm', 'dm') and required.issubset(state[3])):
+                return 0 if read_file_policy() == policy else 11
+            time.sleep(.25)
+        return 11
+    except Exception:
+        return 12
+
+
 def _desktop_handoff():
     from dataclasses import asdict
     from core.desktop_whitelist import load_entries

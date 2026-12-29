@@ -18,6 +18,19 @@ _MESSAGE = re.compile(r'VirusWise: \[安全事件\] id=([a-zA-Z0-9_.:-]{1,128}) 
 
 _SEQUENCE = counter()
 _LABELS = {
+    'no_list': '本次服务启动未载入白名单，无法暂停。请在主动防御页停止服务，再用已核实的名单启动',
+    'no_sid': '本次启动未提供授权账户',
+    'sid_mismatch': '服务账户与文件防御授权账户不一致',
+    'list_changed': '白名单快照已变更',
+    'auth_missing': '服务授权未生效或开机基线已变更',
+    'policy_changed': '文件保护策略已变更，请重启服务',
+    'channel_off': '该通道未启用自动处置',
+    'check_list': '白名单核验异常',
+    'check_auth': '服务授权核验异常',
+    'check_policy': '文件策略读取异常',
+    'check_source': '采集源状态查询异常',
+    'check_target': '目标白名单复核异常',
+    'cancelled': '本次处置已撤回',
     'merged': '同一进程已暂停，本次等待结束',
     'capacity': '处置名额已满，等待新路径复核', 'busy': '同实例正在核验，等待新路径复核',
     'critical_busy': '核心文件处置繁忙，需人工核查', 'expired': '复核窗口已过期',
@@ -43,7 +56,7 @@ _STAGES = {'wait': '等待复核', 'verify': '核验中', 'skip': '未暂停', '
 
 
 def file_record(incident, channel, pid, stage, code, *, name='', count=0, elapsed=0, related=None,
-                reason=None, decision=None, critical=False, event_id=None):
+                reason=None, decision=None, critical=False, event_id=None, error_type=None):
     from uuid import uuid4
     eid = event_id or uuid4().hex
     severity = 'error' if stage == 'health' or code in ('retry', 'error') else (
@@ -52,6 +65,8 @@ def file_record(incident, channel, pid, stage, code, *, name='', count=0, elapse
                 event_type='critical' if critical else 'batch', channel=channel, pid=pid, name=name,
                 stage=stage, result_code=code, reason=reason, decision=decision, severity=severity,
                 sequence=next(_SEQUENCE), time_ns=time.time_ns(), path_count=count, elapsed_ms=max(0, round(elapsed)))
+    if error_type and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', error_type):
+        data['error_type'] = error_type
     return f'VirusWise: [安全事件] id=vw2-{eid} ' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
 
@@ -73,6 +88,9 @@ def _file_row(key, body):
         title += f" {d['path_count']} 个不同路径"
     reason = None if d['decision'] == 'allow' and d['reason'] == 'resumed' else d['reason']
     parts = [_LABELS[c] for c in (d['decision'], reason, d['result_code']) if c is not None]
+    error = d.get('error_type')
+    if isinstance(error, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', error):
+        parts.append(error)
     if d['stage'] == 'paused' and d['result_code'] == 'paused':
         parts.append(f"阈值至回报 {d['elapsed_ms']} ms")
     if d['related_event_id']:

@@ -1021,9 +1021,14 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
         cmd_audit = pause_endpoint = file_observation = None
         software = alerts = account = privacy = None
 
-        def file_authorized():
-            return bool(self.is_running and account and self.whitelist and
-                        (current_policy() if baseline is not None else len(self.baseline_args) > 1))
+        def file_authorized(*, diagnostic=False):
+            if not (self.is_running and account and self.whitelist):
+                return False
+            if baseline is None:
+                return len(self.baseline_args) > 1
+            if diagnostic:
+                return load_boot_baseline().revision_id == baseline.revision_id
+            return current_policy()
 
         def current_policy():
             try:
@@ -1160,11 +1165,12 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
             monitor.start()
 
             try:
-                from core.service_file_monitor import FileObservation
+                from core.service_file_monitor import FileObservation, read_file_policy
                 def guard_factory(policy, source_ok):
                     from core.service_delete_guard import FileGuard
-                    return FileGuard(policy, account, self.whitelist, file_authorized, source_ok, log_event,
-                                     policy_current=file_observation.policy_current)
+                    return FileGuard(policy, account, self.whitelist, lambda: file_authorized(diagnostic=True),
+                                     source_ok, log_event,
+                                     policy_current=lambda: policy == read_file_policy())
 
                 file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg, guard_factory=guard_factory)
                 file_observation.start()

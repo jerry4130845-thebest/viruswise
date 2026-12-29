@@ -147,7 +147,9 @@ def display_service_status(*, include_history=False):
     result = dict(result, file_state=state, process_state=history.get('process_state'))
     mode, off, pending = file_modes(state)
     flags = {'d': '批量删除', 'm': '批量修改', 'dm': '批量删除和修改'}.get(mode)
-    if state.startswith('observing_etw_running') and flags and not pending:
+    if state.startswith('observing_etw_running') and flags:
+        if pending:
+            return dict(result, monitor_note=f'可暂停{flags}，其余已启用通道待确认', file_impaired=True)
         return dict(result, file_guard_active=flags)
     if state.startswith(('observing_etw_degraded', 'observing_etw_audit', 'observing_etw_blocked', 'interrupted')):
         remaining = {'d': '删除', 'm': '修改', 'dm': '删除和修改'}.get(mode)
@@ -218,6 +220,10 @@ def _service_whitelist_display(result):
             return prefix + '已验证独立开机名单；文件处置资格请查看后台防御状态。'
         if result.get('readiness') == 'delay_waiting':
             return prefix + '已验证独立开机名单，正在等待防护延迟结束，尚未生效。'
+    if result.get('service_state') == 'running' and file_modes(result.get('file_state') or '')[0]:
+        return prefix + '文件处置已核验服务名单。'
+    if result.get('service_state') == 'running' and result.get('readiness') == 'unconfirmed':
+        return prefix + '授权未确认。若升级后只观察，请在主动防御页停止服务，再用已核实的当前账户名单启动。'
     return prefix + '暂时无法确认哪份白名单已生效。'
 
 
