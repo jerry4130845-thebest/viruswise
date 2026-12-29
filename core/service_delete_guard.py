@@ -18,6 +18,30 @@ from core.service_command_guard import _checked_logon
 _VERB = {'delete': '删除', 'modify': '修改'}
 
 
+def _file_lines(samples, trigger, critical, clean):
+    """Group before display truncation; the threshold path owns the first slot."""
+    groups = {}
+    folders = set()
+    for sample in (trigger, *samples):
+        if not sample or not sample[1]:
+            continue
+        folder, filename = sample
+        _, locations = groups.setdefault(filename.casefold(), (filename, set()))
+        if folder is not None:
+            locations.add(folder)
+            folders.add(folder)
+    result = [f'涉及目录：{len(folders)} 个'] if folders else []
+    for index, (filename, locations) in enumerate(groups.values()):
+        if index == 6:
+            break
+        prefix = '• '
+        if not index and trigger and trigger[1]:
+            prefix = '核心文件：' if critical else '触发文件：'
+        suffix = f'（涉及 {len(locations)} 个目录）' if len(locations) > 1 else ''
+        result.append(prefix + clean(filename, 56) + suffix)
+    return result
+
+
 class FileGuard:
     LIMIT = 8
 
@@ -179,7 +203,7 @@ class FileGuard:
             worker.join(max(0, end - time.monotonic()))
         self.writer.join(max(0, end - time.monotonic()))
 
-    def evidence(self, kind, action, key, owner, count, stamp, *, samples=()):
+    def evidence(self, kind, action, key, owner, count, stamp, *, samples=(), trigger_sample=None):
         # No process queries, registry reads, logging or UI on the matcher thread.
         if kind not in ('delete', 'modify'):
             return
@@ -234,7 +258,8 @@ class FileGuard:
             cancel.incident = prior[2] if cancel.rechecked else uuid4().hex
             if cancel.rechecked:
                 del self.pending[pending]
-            worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel, critical, samples),
+            worker = threading.Thread(target=self._handle,
+                                      args=(token, owner, count, stamp, cancel, critical, samples, trigger_sample),
                                       name='VirusWise file decision', daemon=True)
             self.active[token] = owner, cancel, worker
             try:
@@ -243,7 +268,7 @@ class FileGuard:
                 del self.active[token]
                 raise
 
-    def _handle(self, token, owner, count, stamp, cancel, critical=False, samples=()):
+    def _handle(self, token, owner, count, stamp, cancel, critical=False, samples=(), trigger_sample=None):
         kind, key = token
         pid = owner[0]
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
@@ -266,10 +291,7 @@ class FileGuard:
                     lines.append(f'父进程：{clean(parent.name(), 64)}（PID {parent.pid}）')
             except (psutil.Error, OSError):
                 pass
-            if samples:
-                lines.append(f'涉及目录：{len({folder for folder, _ in samples})} 个')
-                lines.append(f'触发时的文件（{min(6, len(samples))}/{count}）')
-                lines.extend('• ' + clean(filename, 56) for _, filename in samples[:6])
+            lines.extend(_file_lines(samples, trigger_sample, critical, clean))
             return {'summary': summary, 'lines': lines}
 
         def report(stage, code, *, decision=None, cause=None):

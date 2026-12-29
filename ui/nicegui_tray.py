@@ -99,7 +99,7 @@ def _popup_host(main, commands, ready, exiting):
     timer = Timer()
     timer.Interval = 60
     window = current = None
-    compact = None
+    expanded_view = False
     expires = 0
 
     def shutdown(*_):
@@ -109,7 +109,7 @@ def _popup_host(main, commands, ready, exiting):
             window.Dispose()
 
     def tick(*_):
-        nonlocal window, current, expires, compact
+        nonlocal window, current, expires, expanded_view
         if exiting.is_set():
             timer.Stop()
             ready.clear()
@@ -118,14 +118,20 @@ def _popup_host(main, commands, ready, exiting):
             if window is not None and (window.IsDisposed or monotonic() >= expires):
                 window.Dispose()
                 window = current = None
+            if window is not None:
+                try:
+                    _fit_popup(window, expanded_view)
+                except Exception:
+                    window.Dispose()
+                    window = current = None
+                    raise
             nonce, until, expanded = commands.get_nowait()
             if not re.fullmatch('[0-9a-f]{32}', nonce):
                 return
             if expanded is not None:
                 if window is not None and nonce == current and until == expires:
-                    from System.Windows.Forms import Screen
-                    top = Screen.FromControl(window).WorkingArea.Top
-                    window.SetBounds(*_detail_bounds(compact, top, expanded))
+                    expanded_view = expanded is True
+                    _fit_popup(window, expanded_view)
                 return
             if not until:
                 if nonce == current:
@@ -137,7 +143,7 @@ def _popup_host(main, commands, ready, exiting):
                 window.Dispose()
                 window = current = None
             window = _create_popup(main, nonce)
-            compact = (window.Left, window.Top, window.Width, window.Height)
+            expanded_view = False
             current, expires = nonce, until
         except Empty:
             pass
@@ -150,10 +156,24 @@ def _popup_host(main, commands, ready, exiting):
     ready.set()
 
 
-def _detail_bounds(compact, work_top, expanded):
-    left, top, width, height = compact
-    extra = min(height, max(0, top - work_top)) if expanded else 0
-    return left, top - extra, width, height + extra
+def _popup_bounds(work, dpi, expanded=False):
+    """WinForms work area and bounds share native units; scale CSS targets once."""
+    left, top, right, bottom = work
+    scale = max(1, dpi / 96)
+    w, h = right - left, bottom - top
+    margin = min(round(16 * scale), w // 10, h // 10)
+    width = min(w - 2 * margin, round(460 * scale))
+    height = min(h - 2 * margin, round((550 if expanded else 290) * scale))
+    return right - margin - width, bottom - margin - height, width, height
+
+
+def _fit_popup(window, expanded):
+    from System.Windows.Forms import Screen
+    work = Screen.FromControl(window).WorkingArea
+    dpi = getattr(window, 'DeviceDpi', 96)
+    bounds = _popup_bounds((work.Left, work.Top, work.Right, work.Bottom), dpi, expanded)
+    if bounds != (window.Left, window.Top, window.Width, window.Height):
+        window.SetBounds(*bounds)
 
 
 def _create_popup(main, nonce):
@@ -164,13 +184,12 @@ def _create_popup(main, nonce):
     import win32gui
     from System.Windows.Forms import DockStyle, Form, FormBorderStyle, FormStartPosition, Screen
     from Microsoft.Web.WebView2.WinForms import WebView2
-    from ui.nicegui_download_alert import _bounds
 
     origin = urlsplit(str(main.webview.Source))
     if origin.scheme != 'http' or origin.hostname != '127.0.0.1' or not origin.port:
         raise RuntimeError('Desktop origin unavailable')
     url = f'http://127.0.0.1:{origin.port}/defense-notice/{nonce}'
-    work = Screen.PrimaryScreen.WorkingArea
+    work = Screen.FromControl(main).WorkingArea
     form = Form()
     try:
         form.Text = 'VirusWise · 主动防御'
@@ -178,7 +197,7 @@ def _create_popup(main, nonce):
         form.ShowInTaskbar = False
         form.TopMost = True
         form.StartPosition = FormStartPosition.Manual
-        form.SetBounds(*_bounds((work.Left, work.Top, work.Right, work.Bottom), 96))
+        form.SetBounds(*_popup_bounds((work.Left, work.Top, work.Right, work.Bottom), getattr(main, 'DeviceDpi', 96)))
         view = WebView2()
         view.CreationProperties = main.webview.CreationProperties
         view.Dock = DockStyle.Fill
@@ -207,6 +226,7 @@ def _create_popup(main, nonce):
         style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
         win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, style | win32con.WS_EX_NOACTIVATE)
         form.Show()
+        _fit_popup(form, False)
         view.EnsureCoreWebView2Async(None)
         return form
     except Exception:

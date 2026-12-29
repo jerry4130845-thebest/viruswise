@@ -301,6 +301,13 @@ class _ServiceAlerts:
                         if popup.client is not None:
                             stage = '渲染回执' if popup.client.has_socket_connection else '窗口连接'
                         visible = await popup.visible()
+                        if not visible and popup.client is not None and popup.client.has_socket_connection:
+                            # Let the confirmation transition or native resize finish first.
+                            await asyncio.sleep(.16)
+                            visible = await popup.visible()
+                            if not visible and popup.compact_layout():
+                                await asyncio.sleep(.12)
+                                visible = await popup.visible()
                     if not visible:
                         if shown:
                             break

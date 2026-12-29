@@ -319,7 +319,7 @@ class _Observer:
                         rows = (trigger,) if action == 'critical_hit' else matcher.batches[owner].values()
                         # Snapshot only matching rows; formatting stays off the observer thread.
                         samples = tuple(row.sample for row in rows if row.sample)
-                        sink(action, key, owner, count, stamp, samples=samples)
+                        sink(action, key, owner, count, stamp, samples=samples, trigger_sample=trigger.sample)
             except Exception:
                 gap.set()
                 invalidate()
@@ -372,7 +372,7 @@ class _Observer:
                 sample = None
                 if target and pid is None and matcher.include_details and matcher.evidence:
                     folder, filename = ntpath.split(path)
-                    sample = (_path_key(canonical(folder)), filename[-96:])
+                    sample = (_path_key(canonical(folder)), filename)
                 submit(target, stamp, pid, sample)
 
             with self._capture(freq, select, submit, gap) as stats:
