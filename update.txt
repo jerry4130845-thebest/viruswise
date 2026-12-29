@@ -1,2 +1,4 @@
 更新了viruswise不能拦截viruswise的bug
 fixes the bug that viruswise cannot block viruswise
+呜呜呜我不思考了
+ber Im not thinking anymore
