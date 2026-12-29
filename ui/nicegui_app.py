@@ -11,7 +11,7 @@ from nicegui import app, ui
 from ui.i18n import set_locale, t
 from ui.nicegui_preferences import load_desktop_preferences
 from ui.nicegui_about import AboutPanel
-from ui.nicegui_defense import DefensePage, SecurityHistoryPage, _service_display, display_service_status
+from ui.nicegui_defense import DefensePage, SecurityHistoryPage, display_service_status
 from ui.nicegui_defense_alert import DefenseAlert
 from ui.nicegui_download import DownloadPage
 from ui.nicegui_download_alert import DownloadAlert
@@ -64,21 +64,12 @@ def _resource_card(values):
     return title, detail or '暂时无法读取'
 
 
-def _home_protection(result):
-    message, _ = _service_display(result)
-    if result.get('ok') is not True:
-        return '未安装防御服务' if result.get('code') == 'not_installed' else '无法确认保护状态', message
-    state = result.get('service_state')
-    if state != 'running':
-        return {'stopped': '保护未开启', 'paused': '保护已暂停', 'start_pending': '保护启动中',
-                'stop_pending': '保护停止中'}.get(state, '保护状态变化中'), message
-    if result.get('deployment_matches') is not True:
-        return '无法确认保护状态', '服务正在运行，但无法确认属于当前安装。'
-    if result.get('readiness') == 'delay_waiting':
-        return '等待保护启动', message
-    if (result.get('ready') is True and result.get('readiness') == 'powershell') or result.get('file_guard_active'):
-        return '保护已生效', message
-    return '服务运行中', message
+_HERO = {
+    'neutral': ('shield', '#52647c', '#e7ecf3', '#f5f7fa', '#d6dee9'),
+    'ok': ('verified_user', '#24599e', '#dceafe', '#edf4ff', '#cedff7'),
+    'warning': ('warning_amber', '#865500', '#ffe5a0', '#fff6db', '#eed184'),
+    'error': ('cancel', '#bd2333', '#ffcdd2', '#fff0f1', '#efa3ad'),
+}
 
 
 class Desktop:
@@ -117,6 +108,7 @@ class Desktop:
         self._home_state = ('正在检查保护状态…', '正在查询 Windows 防御服务。')
         self._home_title = None
         self._last_service_message = None
+        self._service_sample = {}
         self._check = None
         self._service_query = None
         self._service_timer = app.timer(5, self._poll_service_log)
@@ -138,7 +130,7 @@ class Desktop:
             return
         page = self._defense
         revision = page._service_revision if page is not None else None
-        if page is not None and page._service_busy:
+        if page is not None and (page._service_busy or page._busy):
             return
         if self._service_query is None or self._service_query.done():
             self._service_query = asyncio.create_task(asyncio.to_thread(display_service_status, include_history=True))
@@ -151,35 +143,49 @@ class Desktop:
             result = await asyncio.wait_for(asyncio.shield(self._service_query), 4)
         except Exception:
             result = {}
-        if self._stopping or (page is not None and (page._service_busy or page._service_revision != revision)):
+        if self._stopping or (page is not None and (page._busy or page._service_busy or page._service_revision != revision)):
             return
         if not isinstance(result, dict):
             result = {}
-        state = result.get('service_state')
-        message, _ = _service_display(result)
-        if result.get('ok') is True:
-            if result.get('deployment_matches') is not True:
-                message += ' · 其他部署' if result.get('deployment_matches') is False else ' · 所属部署未确认'
-            elif state == 'running' and result.get('ready') is True and result.get('readiness') == 'powershell':
-                message = '服务已准备好 · 已授权账号的 PowerShell 规则防护'
-            elif state == 'running' and result.get('readiness') == 'delay_waiting':
-                message = '服务已延迟-等待中'
-            elif state == 'stopped' and result.get('startup_mode') == 'delayed':
-                message = '服务未运行 · 已设置延迟自启'
-        self._home_state = _home_protection(result)
-        if self._home_title is not None:
-            self._home_title.set_text(self._home_state[0])
-            self._home_note.set_text(self._home_state[1])
         if page is not None and page is self._defense:
             page.accept_service_poll(result, revision)
+        self._observe_service(result)
+
+    def _observe_service(self, result):
+        self._service_sample = result if isinstance(result, dict) else {}
+        if self._check is None:
+            return
+        page = self._defense
+        intent = page._service_intent if page is not None else None
+        if page is not None:
+            page._service_intent = None
+        self._check.observe(self._service_sample, intent)
+
+    def publish_protection(self, status):
+        self._home_state = status.title, status.detail
+        self._home_title.set_text(status.title)
+        self._home_note.set_text(status.detail)
+        icon, ink, start, end, border = _HERO[status.level]
+        self._home_icon.set_name(icon)
+        self._home_icon.style(replace=f'color:{ink}')
+        self._hero.style(replace=f'background:linear-gradient(120deg, {start}, {end} 70%);'
+                                 f'border-color:{border};color:#192337')
+        self._details.set_visibility(status.level in ('warning', 'error'))
+        if self._defense is not None:
+            self._defense.show_protection(status)
+        sample = self._service_sample
+        message = status.title + ' · ' + status.detail
+        if sample.get('readiness') == 'delay_waiting':
+            message = '服务已延迟-等待中 · ' + message
+        elif status.level == 'ok' and sample.get('ready') is True:
+            message = '服务已准备好 · ' + message
         if message != self._last_service_message:
             self._last_service_message = message
             main_log(t(message))
-        if self._check is not None:
-            intent = page._service_intent if page is not None else None
-            if page is not None:
-                page._service_intent = None
-            self._check.observe(result, intent)
+
+    def _open_check(self):
+        self._check.panel.open()
+        ui.run_javascript(f'document.getElementById("c{self._check.panel.id}")?.scrollIntoView({{block:"nearest"}})')
 
     def _read_logs(self):
         for _ in range(100):
@@ -299,7 +305,7 @@ class Desktop:
                                                  restricted_reason=self._restricted_reason)
                     with settings_card('主动防御设置', icon='security'), settings_card_body():
                         self._defense = DefensePage(restricted_reason=self._restricted_reason, view='settings',
-                                                    health=self._health,
+                                                    health=self._health, on_sample=self._observe_service,
                                                     behavior=self._defense_alert.behavior if self._defense_alert else None)
                 with ui.column().classes('w-full gap-4') as about:
                     self._about = AboutPanel(on_update=update_badge.set_visibility,
@@ -434,11 +440,17 @@ class Desktop:
 
     def _render_home(self, open_scan):
         self._home_active = True
-        with ui.card().classes('vw-card vw-hero gap-3'):
-            ui.label('本机安全工作台').classes('vw-kicker')
-            self._home_title = ui.label(self._home_state[0]).classes('vw-title')
-            self._home_note = ui.label(self._home_state[1]).classes('vw-muted text-base')
-            ui.button('打开病毒扫描', icon='arrow_forward', on_click=open_scan).props('rounded unelevated no-caps').classes('mt-2 px-4')
+        with ui.card().classes('vw-card vw-hero gap-3') as self._hero:
+            ui.label('本机安全工作台').classes('vw-kicker').style('color:#365276')
+            with ui.row().classes('items-center gap-3'):
+                self._home_icon = ui.icon('shield', size='38px')
+                self._home_title = ui.label(self._home_state[0]).classes('vw-title').props('role=status')
+            self._home_note = ui.label(self._home_state[1]).classes('text-base').style('color:#40516a')
+            with ui.row().classes('items-center mt-2 gap-2'):
+                ui.button('打开病毒扫描', icon='arrow_forward', on_click=open_scan).props('rounded unelevated no-caps').classes('px-4')
+                self._details = ui.button('查看详情', icon='info_outline', on_click=self._open_check).props(
+                    'flat rounded no-caps').style('color:#263b54 !important')
+                self._details.set_visibility(False)
         with ui.element('div').classes('vw-pills'):
             for icon, label, detail in (
                 ('computer', '仅在本机', '独立桌面窗口'),
@@ -454,6 +466,7 @@ class Desktop:
                         self._resource_title, self._resource_detail = heading, note
         ui.timer(5, self._refresh_resources, immediate=True)
         self._check = HomeCheck(self)
+        self._check._render()
         with ui.card().classes('vw-card gap-2'):
             with ui.row().classes('items-center gap-2'):
                 ui.icon('notes', size='21px').classes('text-primary')

@@ -387,8 +387,10 @@ class FileObservation:
         # Preserve the authenticated history schema. Only expose a finite state,
         # never process identities or arbitrary log text over the pause endpoint.
         data = self.snapshot()
-        states = {source.state() for source in self._sources.values()}
-        if self._failed or 'degraded' in states or self._state == 'interrupted':
+        sources = {k: source.state() for k, source in tuple(self._sources.items())}
+        states = set(sources.values())
+        failed = self._failed.union(k for k, state in sources.items() if state == 'degraded')
+        if failed or self._state == 'interrupted':
             state = 'degraded'
         elif self._guard and getattr(self._guard, 'audit_disabled', None):
             state = 'blocked'
@@ -398,7 +400,18 @@ class FileObservation:
             state = 'degraded'
         else:
             state = 'running' if 'running' in states else 'stopped'
-        flags = ''.join(k[0] for k in ('delete', 'modify') if self._guard and self._guard.eligible(k))
+        channels = ('delete', 'modify')
+        flags = ''.join(k[0] for k in channels if self._guard and self._guard.eligible(k))
+        if self._state == 'observing' and self._policy:
+            requested = {k[0] for k in channels if self._policy.get('enforce_' + k)}
+            if failed and state == 'degraded':
+                # Keep the existing 32-character history field; identify affected sources.
+                broken = ''.join(k[0] for k in channels if k in failed)
+                flags = (flags + '_' if flags else '') + 'x' + broken
+            elif not requested:
+                flags = 'off'
+            elif requested.difference(flags):
+                flags += '_pending' if flags else 'pending'
         data['file_state'] += '_etw_' + state + ('_' + flags if flags else '')
         return data
 

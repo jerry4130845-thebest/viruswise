@@ -15,6 +15,7 @@ from webview import FileDialog
 from core import desktop_whitelist as local_whitelist
 
 from core.defense_control import status_for_ui as service_status
+from ui.nicegui_selfcheck import file_modes
 from ui.nicegui_defense_alert import service_query
 
 
@@ -144,18 +145,20 @@ def display_service_status(*, include_history=False):
         return result
     state = history.get('file_state', '')
     result = dict(result, file_state=state, process_state=history.get('process_state'))
-    flags = {'observing_etw_running_d': '批量删除', 'observing_etw_running_m': '批量修改',
-             'observing_etw_running_dm': '批量删除和修改'}.get(state)
-    if flags:
+    mode, off, pending = file_modes(state)
+    flags = {'d': '批量删除', 'm': '批量修改', 'dm': '批量删除和修改'}.get(mode)
+    if state.startswith('observing_etw_running') and flags and not pending:
         return dict(result, file_guard_active=flags)
     if state.startswith(('observing_etw_degraded', 'observing_etw_audit', 'observing_etw_blocked', 'interrupted')):
-        remaining = {'d': '删除', 'm': '修改', 'dm': '删除和修改'}.get(state.rsplit('_', 1)[-1])
+        remaining = {'d': '删除', 'm': '修改', 'dm': '删除和修改'}.get(mode)
         note = f'仍可暂停批量{remaining}' if remaining else '未确认批量暂停可用'
         phase = state.partition('_etw_')[2].split('_')[0]
         label = {'audit': '部分审计记录缺失', 'blocked': '关键审计失败，相关处置已停用'}.get(phase, '文件采集异常')
         return dict(result, monitor_note=label + '，' + note, file_impaired=True)
     if state.startswith('failed'):
         return dict(result, monitor_note='文件监控启动失败')
+    if off:
+        return dict(result, monitor_note='文件仅观察，未启用批量暂停')
     if state.startswith('observing_etw_stopped'):
         return dict(result, monitor_note='批量暂停不可用')
     if state.startswith('observing'):
@@ -279,9 +282,11 @@ def _history_display(snapshot):
     if observer:
         phase, _, mode = observer.partition('_')
         label += ' · 文件监控：' + etw.get(phase, '未确认')
-        mode = mode if base == 'observing' and phase in ('running', 'degraded', 'audit', 'blocked') else ''
+        mode, off, pending = file_modes(file_state)
         label += ' · ' + {'d': '可暂停批量删除', 'm': '可暂停批量修改',
-                          'dm': '可暂停批量删除和修改'}.get(mode, '仅观察')
+                          'dm': '可暂停批量删除和修改'}.get(mode, '仅观察' if off else '暂停能力未确认')
+        if pending and mode:
+            label += ' · 其他处置待确认'
     return label, _PROCESS_STATES.get(process_state, '未确认'), rows, summary
 
 
@@ -391,7 +396,8 @@ class DefensePage:
     """Render into the current slot without claiming ownership of defense."""
 
     def __init__(self, *, view: Literal['settings', 'whitelist'] = 'settings',
-                 restricted_reason: str | None = None, behavior=None, health=None):
+                 restricted_reason: str | None = None, behavior=None, health=None, on_sample=None):
+        self._on_sample = on_sample
         self._behavior = behavior
         if view not in ('settings', 'whitelist'):
             raise ValueError('Unknown defense view')
@@ -1186,6 +1192,10 @@ class DefensePage:
             ('没有匹配项。' if rows else '还没有白名单。'))
         self._update_controls()
 
+    def show_protection(self, status):
+        if not self._closed and self._view == 'settings':
+            self._service.set_text(status.title + ' · ' + status.detail)
+
     def accept_service_poll(self, result, revision):
         """Reuse the desktop SCM poll without racing manual refresh or actions."""
         if (self._closed or self._view != 'settings' or not self._active or self._busy
@@ -1205,7 +1215,10 @@ class DefensePage:
         self._update_service_buttons()
         display_result = dict(ok=False, code='pending_delete') if self._service_pending_delete else result
         message, detail = _service_display(display_result)
-        self._service.set_text(message)
+        if self._on_sample is None:
+            self._service.set_text(message)
+        else:
+            detail = ' · '.join(filter(None, (message if not display_result.get('ok') else '', detail)))
         self._service_info.set_text(detail)
         self._service_list.set_text(_service_whitelist_display(display_result))
 
@@ -1238,9 +1251,15 @@ class DefensePage:
             self._service.set_text('正在查询…')
             self._service_info.set_text('')
             self._service_list.set_text('服务实际名单：正在查询…')
-            result = await run.io_bound(display_service_status, include_history=True)
+            try:
+                result = await run.io_bound(display_service_status, include_history=True)
+            except Exception:
+                result = {}
             if not self._closed:
+                result = result if isinstance(result, dict) else {}
                 self._display_service_result(result)
+                if self._on_sample is not None:
+                    self._on_sample(result)
             await self.refresh_background()
         finally:
             self._busy = False

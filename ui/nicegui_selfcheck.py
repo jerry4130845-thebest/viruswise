@@ -14,6 +14,51 @@ class Check:
     state: str = "unknown"
 
 
+@dataclass(frozen=True)
+class Protection:
+    level: str
+    title: str
+    detail: str
+    issues: tuple
+    pending: tuple
+    available: tuple
+
+
+def file_modes(state):
+    base, _, source = state.partition('_etw_')
+    phase, _, suffix = source.partition('_')
+    flags, _, extra = suffix.partition('_')
+    live = base == 'observing' and phase in ('running', 'degraded', 'audit', 'blocked')
+    confirmed = flags if live and flags in ('d', 'm', 'dm') else ''
+    return confirmed, flags == 'off', flags == 'pending' or extra == 'pending'
+
+
+def protection(service, local, complete):
+    rows = service + local
+    issues = tuple(r for r in rows if r.state == 'issue')
+    pending = tuple(r for r in rows if r.state == 'unknown')
+    available = tuple(r.name for r in service if r.state == 'ok' and r.name in (
+        'PowerShell 规则', '批量删除', '批量修改', '进程监控', '文件监控'))
+    counts = '，'.join(s for s in (f'{len(issues)} 项异常' if issues else '',
+                                   f'{len(pending)} 项待确认' if pending else '') if s)
+    if issues:
+        level, title = 'error', '部分保护出现异常'
+    elif not complete:
+        return Protection('neutral', '正在检查保护状态', '正在核对防御服务和本地组件。', issues, pending, available)
+    elif service and all(r.state == 'off' for r in service):
+        return Protection('neutral', '主动防御未开启', service[0].text, issues, pending, available)
+    elif pending or not available:
+        level, title = 'warning', '部分保护需要确认'
+    else:
+        level, title = 'ok', '保护已生效'
+    primary = issues or pending
+    detail = counts + ' · ' + primary[0].name + '：' + primary[0].text if primary else ''
+    if available:
+        suffix = ('仍可用：' if primary else '已确认可用：') + '、'.join(available)
+        detail = ' · '.join(filter(None, (detail, suffix)))
+    return Protection(level, title, detail or '暂未确认可用的保护能力', issues, pending, available)
+
+
 def service_checks(result, changed=None):
     state = result.get("service_state")
     if changed:
@@ -34,9 +79,13 @@ def service_checks(result, changed=None):
     if state != "running" or result.get("readiness") == "delay_waiting":
         return [Check("防御服务", "等待防护启动" if state in ("running", "start_pending") else "状态变化中")]
     rows = [Check("防御服务", "当前安装的服务正在运行", "ok")]
+    file_state = result.get("file_state") or ""
+    flags, off, partial = file_modes(file_state)
+    if result.get("ready") is True and result.get("readiness") == "powershell":
+        rows.append(Check("PowerShell 规则", "服务已准备好", "ok"))
     if result.get("ready") is True and result.get("baseline_source") == "protected_boot":
         rows.append(Check("防御白名单", "开机名单已验证", "ok"))
-    elif result.get("file_guard_active"):
+    elif flags:
         rows.append(Check("防御白名单", "文件保护已核验名单", "ok"))
     else:
         rows.append(Check("防御白名单", "尚未确认服务载入的名单"))
@@ -45,23 +94,32 @@ def service_checks(result, changed=None):
         rows.append(Check("进程监控", "后台监控失败", "issue"))
     elif process == "monitoring":
         rows.append(Check("进程监控", "正在监控", "ok"))
-    elif result.get("ready") and result.get("readiness") == "powershell":
-        rows.append(Check("进程监控", "PowerShell 规则已就绪", "ok"))
     else:
         rows.append(Check("进程监控", "尚未收到监控状态"))
-    base, _, source = (result.get("file_state") or "").partition("_etw_")
+    base, _, source = file_state.partition("_etw_")
+    phase = source.partition("_")[0]
     if base == "disabled":
         rows.append(Check("文件监控", "未启用", "off"))
-    elif base in ("failed", "interrupted") or source.startswith("degraded"):
-        rows.append(Check("文件监控", "监控中断或部分功能受限", "issue"))
-    elif base == "observing":
+        return rows
+    if base in ("failed", "interrupted") or phase == "degraded":
+        affected = {"xd": "删除监控", "xm": "修改监控", "xdm": "删除和修改监控"}
+        name = affected.get(source.rsplit("_", 1)[-1], "文件监控")
+        rows.append(Check(name, "启动失败" if base == "failed" else "采集中断或部分功能受限", "issue"))
+    elif phase == "blocked":
+        rows.append(Check("文件处置", "关键审计失败，相关处置已停用", "issue"))
+    elif base == "observing" and phase in ("running", "audit"):
         rows.append(Check("文件监控", "正在监控", "ok"))
+        if phase == "audit":
+            rows.append(Check("安全日志", "部分审计记录缺失"))
     else:
-        rows.append(Check("文件监控", "未取得活动记录"))
-    if result.get("file_guard_active"):
-        rows.append(Check("批量暂停", "可暂停" + result["file_guard_active"], "ok"))
-    elif base != "disabled":
-        rows.append(Check("批量暂停", "未确认可用，请核对保护范围与授权"))
+        rows.append(Check("文件监控", "暂未取得有效监控状态"))
+    for key, label in (("d", "批量删除"), ("m", "批量修改")):
+        if key in flags:
+            rows.append(Check(label, "可暂停", "ok"))
+    if off:
+        rows.append(Check("批量暂停", "仅观察，未启用自动处置", "off"))
+    elif (partial or not flags) and phase not in ("blocked", "degraded") and base == "observing":
+        rows.append(Check("批量暂停", "部分能力未确认，请核对范围与授权"))
     return rows
 
 
@@ -80,7 +138,7 @@ def notification_check():
                         return Check("Windows 通知", "已关闭，可在 Windows 设置中开启", "off")
             except FileNotFoundError:
                 continue
-        return Check("Windows 通知", "未发现关闭设置，实际送达取决于系统")
+        return Check("Windows 通知设置", "未发现关闭设置，实际送达取决于系统", "ok")
     except (ImportError, OSError):
         return Check("Windows 通知", "无法读取通知设置")
 
@@ -102,7 +160,7 @@ def local_checks(engine, browser, privacy, popup):
                         "disabled": ("未启用", "off")}.get(state, ("尚未确认", "unknown"))
         rows.append(Check(label, text, status))
     if browser == "receiving":
-        rows.append(Check("浏览器扩展", "接收端已就绪，实际连接请在扩展中测试"))
+        rows.append(Check("浏览器扩展接收端", "接收端已就绪，实际连接请在扩展中测试", "ok"))
     elif browser == "unbound":
         rows.append(Check("浏览器扩展", "未配置助手", "off"))
     else:
@@ -164,11 +222,12 @@ class HomeCheck:
                         suspected = "原有服务已被禁用"
                     elif state == "stopped":
                         suspected = "服务已停止，请检查防护状态"
+        if state == "stopped" and result.get("service_exit_code") not in (None, 0, 1077):
+            suspected = None  # A confirmed failure does not need two samples.
         if suspected and suspected != self.pending:
             self.pending = suspected
             self.service = [Check("防御服务", "状态已变化，正在复核")]
-            if self.since and not self.busy:
-                self._render()
+            self._render()
             return
         self.pending = suspected
         if suspected:
@@ -178,27 +237,22 @@ class HomeCheck:
             self.last_good = True
             self.changed = None
         self.service = service_checks(result, self.changed)
-        if self.since and not self.busy:
-            self._render()
+        self._render()
 
     def _render(self):
         rows = self.service + self.local
-        issues = [r.name for r in rows if r.state == "issue"]
-        unknown = sum(r.state == "unknown" for r in rows)
-        title = f"自检发现 {len(issues)} 项异常" if issues else "自检完成，未发现异常"
-        if unknown:
-            title += f" · {unknown} 项待确认"
-        self.summary.set_text(title)
+        status = protection(self.service, self.local, bool(self.since))
+        issues = [r.name for r in status.issues]
+        self.summary.set_text(status.title)
+        self.desktop.publish_protection(status)
         badges = {"ok": "正常", "unknown": "待确认", "off": "未启用", "issue": "异常"}
         self.detail.set_text("本地自检 · " + self.since + "\n" + "\n".join(
             f"{badges[r.state]}　{r.name}：{r.text}" for r in rows))
         # Unavailable evidence never re-arms the same alert.
         self.warned.difference_update(r.name for r in rows if r.state in ("ok", "off"))
-        if set(issues) - self.warned:
+        if self.since and set(issues) - self.warned:
             self.warned.update(issues)
             self.panel.open()
-            from utils.logging import main_log
-            main_log("自检异常：" + "、".join(issues))
             self.notice_task = asyncio.create_task(asyncio.to_thread(_toast, issues))
 
     async def run(self, *, initial=False):
@@ -240,7 +294,9 @@ class HomeCheck:
             if not initial:
                 self.panel.open()
         except Exception:
-            self.summary.set_text("自检未完成，请稍后重试。")
+            self.local = [Check("本地自检", "自检未完成，请稍后重试")]
+            self.since = strftime("%H:%M:%S")
+            self._render()
         finally:
             cancel.set()
             self.busy = False
