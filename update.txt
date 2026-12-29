@@ -1,6 +1,5 @@
-- 优化隐私保护与设备使用提醒
-- 修复麦克风识别和通知重复问题
-- 改进批量删除、修改防护体验
-- Improved privacy protection and device activity alerts
-- Fixed microphone detection and duplicate notifications
-- Improved protection for bulk delete and modify actions
+中文更新说明
+本次更新提升了功能稳定性，修复了已知问题，并优化了整体使用体验。
+
+English Update Notes
+This update improves stability, fixes known issues, and enhances the overall user experience.
