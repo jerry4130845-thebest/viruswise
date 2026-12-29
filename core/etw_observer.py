@@ -202,8 +202,9 @@ class _Matcher:
             critical = key in self.critical_keys
             # A deferred batch needs a new distinct path, never a replayed crossing.
             recheck = False
-            if self.activity and self.evidence and len(batch) >= self.threshold:
-                recheck = self.activity(owner, pair.stamp, len(batch) > before and not critical and not crossing)
+            if self.activity and self.evidence:
+                fresh = len(batch) >= self.threshold and len(batch) > before and not critical and not crossing
+                recheck = self.activity(owner, pair.stamp, fresh, batch)
             # Keep counting all paths, but never dispatch two actions for one pair.
             if self.evidence and (critical or crossing or recheck):
                 if len(self.hit_expiry) >= _LIMIT:

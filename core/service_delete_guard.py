@@ -7,9 +7,11 @@ from uuid import uuid4
 
 import psutil
 
-from core.delete_trial_identity import OriginUnverified, TrustedImage, claim, pin_business
+from core.delete_trial_identity import (IdentityChanged, OriginUnverified, PolicyExcluded, TrustedImage,
+                                        claim, excluded_image, pin_business)
 from core.delete_trial_lease import run_lease
 from core.process_pause import PauseUnavailable
+from core.security_history import file_record
 from core.service_command_guard import _checked_logon
 
 
@@ -33,6 +35,7 @@ class FileGuard:
         self.notices = queue.Queue(maxsize=64)
         self.stop_notes = threading.Event()
         self.audit_gap = False
+        self.audit_disabled = set()
         self.writer = threading.Thread(target=self._write_notes, name='VirusWise file audit', daemon=True)
         self.writer.start()
 
@@ -62,81 +65,98 @@ class FileGuard:
             except Exception:
                 self.audit_gap = True
 
-    def _note(self, subject, action, result):
-        # Matcher-side reports must not do Windows Event Log I/O.
+    def _note(self, incident, kind, pid, stage, code, **fields):
         try:
-            self.notices.put_nowait(f'VirusWise: [安全事件] id=file-{uuid4().hex} {subject} · {action} · {result}')
+            self.notices.put_nowait(file_record(incident, kind, pid, stage, code, **fields))
         except queue.Full:
             self.audit_gap = True
 
-    def _forget_instance(self, instance):
+    def _forget_instance(self, instance, related=None):
         for channel in _VERB:
-            self.pending.pop((channel, instance), None)
+            prior = self.pending.pop((channel, instance), None)
+            if prior:
+                self._note(prior[2], channel, instance[0], 'skip', 'merged' if related else 'gone', related=related)
 
     def _expire(self, key, now):
         prior = self.pending.get(key)
         if prior and now - prior[1] >= self.policy['window_seconds']:
             del self.pending[key]
+            self._note(prior[2], key[0], key[1][0], 'skip', 'expired')
             return True
         return False
 
     def _defer(self, key, token, stamp, now, reason):
-        # Called under lock. Event timestamps and perf_counter share the QPC clock.
-        if key not in self.pending:
+        prior = self.pending.get(key)
+        incident = prior[2] if prior else uuid4().hex
+        if not prior:
             if len(self.pending) >= 64:
-                expired = sum(self._expire(k, now) for k in list(self.pending))
-                if expired:
-                    self._note('文件防御等待表', '复核已过期', f'清理 {expired} 条等待记录')
-                else:
+                for candidate in list(self.pending):
+                    self._expire(candidate, now)
+                if len(self.pending) >= 64:
                     oldest = min(self.pending, key=lambda k: self.pending[k][1])
-                    del self.pending[oldest]
-                    self._note(f'文件{_VERB[oldest[0]]}（PID {oldest[1][0]}）', '复核已淘汰', '等待表满，最久未活动')
-            self._note(f'文件{_VERB[key[0]]}达标（PID {key[1][0]}）', reason, '等待窗口内新路径复核')
-        self.pending[key] = token, stamp
+                    old = self.pending.pop(oldest)
+                    self._note(old[2], oldest[0], oldest[1][0], 'skip', 'evicted')
+            self._note(incident, key[0], key[1][0], 'wait', reason)
+        self.pending[key] = token, stamp, incident
 
     def _busy(self, instance):
         return next((cancel for owner, cancel, _ in self.active.values() if owner[:2] == instance), None)
 
-    def activity(self, kind, owner, stamp, fresh):
+    def activity(self, kind, owner, stamp, fresh, batch=None):
         """Only new attributed events can wake a deferred decision. Never act here."""
         with self.lock:
             if self.closed or kind in self.disabled or not self.policy['enforce_' + kind]:
                 return False
-            for token, state in self.paused.items():
-                started, seen = state
+            if not self.paused and not self.pending:
+                return False
+            if excluded_image(owner[2]):
+                return False
+            # The matcher owns this live, deduplicated window. Never retain paths.
+            for token, (started, seen) in self.paused.items():
                 target, cancel, _ = self.active[token]
-                if cancel.is_set() or stamp <= started:
+                if cancel.is_set() or stamp <= started or not batch:
                     continue
-                same = owner[:2] == target[:2]
-                if same in seen:
+                scope = kind, owner[:2]
+                if scope not in seen and len(seen) >= 128:
+                    self.audit_gap = True
                     continue
-                seen.add(same)
-                who = '原进程' if same else '其他进程'
-                self._note(f'暂停后{who}仍有达标活动（PID {owner[0]}）', '仅记录时间关联',
-                           f'{_VERB[kind]}，距暂停 {(stamp-started)*1000:.0f} ms，关联事件 {token[1]}')
+                prefix = '' if owner[:2] == target[:2] else 'other_'
+                threshold = self.policy['threshold' if kind == 'delete' else 'modify_threshold']
+                if scope not in seen:
+                    seen[scope] = False
+                    self._note(uuid4().hex, kind, owner[0], 'observe', prefix + 'activity',
+                               elapsed=(stamp-started)*1000, related=cancel.pause_id)
+                if not seen[scope] and len(batch) >= threshold:
+                    count = sum(row.stamp > started for row in batch.values())
+                    if count >= threshold:
+                        seen[scope] = True
+                        self._note(uuid4().hex, kind, owner[0], 'observe', prefix + 'threshold',
+                                   count=count, elapsed=(stamp-started)*1000, related=cancel.pause_id)
             key = kind, owner[:2]
             now = time.perf_counter()
             if self._expire(key, now):
-                self._note(f'文件{_VERB[kind]}（PID {owner[0]}）', '复核已过期', '等待窗口结束')
                 return False
             prior = self.pending.get(key)
             if not prior or not fresh or not prior[1] < stamp <= now:
                 return False
             if len(self.active) >= self.LIMIT or self._busy(owner[:2]) is not None:
-                self.pending[key] = prior[0], stamp
+                self.pending[key] = prior[0], stamp, prior[2]
                 return False
             return True
 
-    def _disable(self, kind, reason='采集数据不完整'):
+    def _disable(self, kind, reason='loss'):
         with self.lock:
             if kind in self.disabled or self.closed:
                 return
             self.disabled.add(kind)
+            if reason == 'audit':
+                self.audit_disabled.add(kind)
             if self.policy.get('enforce_' + kind):
-                self._note(f'文件{_VERB[kind]}防御降级', '暂停该类自动处置', reason + '，请检查监控状态')
+                self._note(uuid4().hex, kind, 0, 'health', reason)
             for key in list(self.pending):
                 if key[0] == kind:
-                    del self.pending[key]
+                    prior = self.pending.pop(key)
+                    self._note(prior[2], kind, key[1][0], 'skip', reason)
             for (channel, _), (_, cancel, _) in self.active.items():
                 if channel == kind:
                     cancel.reason = reason
@@ -145,12 +165,14 @@ class FileGuard:
     def close(self):
         with self.lock:
             self.closed = True
+            for (channel, instance), prior in self.pending.items():
+                self._note(prior[2], channel, instance[0], 'skip', 'stop')
             self.pending.clear()
             self.stop_notes.set()
             tasks = list(self.active.values())
             for _, cancel, _ in tasks:
                 if not cancel.is_set():
-                    cancel.reason = '防御停止或策略变更'
+                    cancel.reason = 'stop'
                 cancel.set()
         end = time.monotonic() + 4
         for _, _, worker in tasks:
@@ -169,10 +191,13 @@ class FileGuard:
             if action == 'retract':
                 pending = kind, owner[:2]
                 if self.pending.get(pending, (None,))[0] == token:
-                    del self.pending[pending]
+                    prior = self.pending.pop(pending)
+                    self._note(prior[2], kind, owner[0], 'skip', 'conflict')
                 if token in self.active:
-                    self.active[token][1].reason = '文件归因冲突'
+                    self.active[token][1].reason = 'conflict'
                     self.active[token][1].set()
+                return
+            if excluded_image(owner[2]):
                 return
             critical = action == 'critical_hit'
             if critical and (not self.policy.get('critical_files') or count != 1):
@@ -186,8 +211,7 @@ class FileGuard:
                 return
             instance = owner[:2]
             pending = kind, instance
-            if self._expire(pending, now):
-                self._note(f'文件{_VERB[kind]}（PID {instance[0]}）', '复核已过期', '等待窗口结束')
+            self._expire(pending, now)
             prior = self.pending.get(pending)
             # A successful pause or withdrawal can race the matcher callback.
             if action == 'recheck' and not prior:
@@ -198,15 +222,16 @@ class FileGuard:
             if busy is not None and busy.did_pause:
                 return
             if busy is not None or len(self.active) >= self.LIMIT:
-                reason = '未暂停：同实例正在核验' if busy is not None else '未暂停：处置繁忙'
+                reason = 'busy' if busy is not None else 'capacity'
                 if critical:
-                    self._note(f'核心文件{_VERB[kind]}（PID {instance[0]}）', reason, '需人工核查')
+                    self._note(uuid4().hex, kind, instance[0], 'skip', 'critical_busy', critical=True)
                 elif now - stamp < self.policy['window_seconds']:
                     self._defer(pending, token, stamp, now, reason)
                 return
             cancel = threading.Event()
             cancel.did_pause = False
             cancel.rechecked = not critical and prior is not None
+            cancel.incident = prior[2] if cancel.rechecked else uuid4().hex
             if cancel.rechecked:
                 del self.pending[pending]
             worker = threading.Thread(target=self._handle, args=(token, owner, count, stamp, cancel, critical, samples),
@@ -223,9 +248,6 @@ class FileGuard:
         pid = owner[0]
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
         reason = ('核心文件' if critical else '批量') + {'delete': '删除', 'modify': '修改'}[kind]
-        prefix = f'VirusWise: [安全事件] id={key} {name}（PID {pid}）{reason} {count} 个不同路径'
-        action = '未暂停'
-        history = ['新证据复核'] if getattr(cancel, 'rechecked', False) else []
         digest = None
 
         def describe():
@@ -250,75 +272,82 @@ class FileGuard:
                 lines.extend('• ' + clean(filename, 56) for _, filename in samples[:6])
             return {'summary': summary, 'lines': lines}
 
-        def report(stage, message):
-            nonlocal action
-            if stage == 'paused':
-                now = time.perf_counter()
-                action = f'已暂停（阈值至回报 {(now-stamp)*1000:.1f} ms）'
+        def report(stage, code, *, decision=None, cause=None):
+            now = time.perf_counter()
+            eid = uuid4().hex
+            related = None
+            if stage == 'paused' and code == 'paused':
                 with self.lock:
                     cancel.did_pause = True
-                    self._forget_instance(owner[:2])
-                    self.paused[token] = now, set()
-                    prior = self.recent.get(digest)
+                    cancel.pause_id = eid
+                    self._forget_instance(owner[:2], eid)
+                    self.paused[token] = now, {}
+                    prior = self.recent.pop(digest, None)
                     if prior and prior[1] != owner[:2] and now - prior[0] <= 300:
-                        history.append(f'同映像新实例，前次事件 {prior[2]}')
-                    self.recent.pop(digest, None)
+                        related = prior[2]
+                        cause = 'repeat'
                     if len(self.recent) >= 128:
                         del self.recent[next(iter(self.recent))]
-                    self.recent[digest] = now, owner[:2], key
-            elif stage == 'final':
+                    self.recent[digest] = now, owner[:2], eid
+            elif stage in ('final', 'skip'):
                 with self.lock:
                     self.paused.pop(token, None)
-                if getattr(cancel, 'reason', None):
-                    message = cancel.reason + '；' + message
-                if action.startswith('已暂停'):
-                    action = '曾暂停' + action[3:]
+                if cause in (None, 'invalid', 'interrupt'):
+                    cause = getattr(cancel, 'reason', cause)
             try:
-                result = '；'.join([*history, message.replace(' · ', ' ・ ')])
-                self.log(f"{prefix} · {action} · {result}")
+                self.log(file_record(cancel.incident, kind, pid, stage, code, event_id=eid,
+                                     critical=critical, name=name, count=count, elapsed=(now-stamp)*1000,
+                                     related=related, decision=decision, reason=cause))
             except Exception:
-                self._disable(kind, '安全日志不可写')
+                self._disable(kind, 'audit')
 
         try:
             if not self.eligible(kind) or cancel.is_set():
-                report('final', '处置资格失效或证据已撤回')
+                report('skip', 'invalid')
                 return
             with pin_business(owner, self.sid, self.whitelist, cancel) as (handle, session, digest):
                 def valid():
                     return (not cancel.is_set() and self.eligible(kind)
                             and self.whitelist.allows_hash(digest) is False)
 
+                if cancel.rechecked:
+                    report('verify', 'recheck')
                 with claim(pid, psutil.Process(pid).create_time(),
                            retain=lambda: cancel.did_pause) as owned:
                     if not owned:
-                        report('final', '未取得独占处置权')
+                        report('skip', 'owned')
                         return
                     if not valid() or time.perf_counter() - stamp > 2:
-                        report('final', '处置依据失效或核验超时')
+                        report('skip', 'timeout' if time.perf_counter() - stamp > 2 else 'invalid')
                         return
                     logon = _checked_logon(handle, self.sid)
                     if logon[1] != session:
-                        report('final', '登录会话发生变化')
+                        report('skip', 'session')
                         return
                     # Confirm the audit sink before any reversible intervention.
-                    report('hit', '已核验，准备暂停')
+                    report('verify', 'verified')
                     if valid():
                         run_lease(handle, pid, session, name, cancel, valid, report, kind=reason,
                                   logon=logon, describe=describe)
                     else:
-                        report('final', '暂停前复核未通过')
-        except TrustedImage:
+                        report('skip', 'invalid')
+        except (TrustedImage, PolicyExcluded):
             return
         except OriginUnverified:
-            report('final', '仅记录：启动来源未通过核验')
+            report('skip', 'origin')
+        except IdentityChanged:
+            report('skip', 'identity')
         except psutil.NoSuchProcess:
             with self.lock:
                 self._forget_instance(owner[:2])
-            report('final', '核验时进程已退出')
-        except (PauseUnavailable, psutil.Error, OSError, ValueError) as exc:
-            report('final', f'仅记录：身份或权限核验未通过（{type(exc).__name__}）')
+            report('skip', 'gone')
+        except (PermissionError, psutil.AccessDenied):
+            report('skip', 'denied')
         except Exception as exc:
-            report('error', f'处置异常：{type(exc).__name__}')
+            if getattr(exc, 'winerror', None) == 5:
+                report('skip', 'denied')
+            else:
+                report('skip', 'unverified' if isinstance(exc, (PauseUnavailable, psutil.Error, OSError, ValueError)) else 'error')
         finally:
             with self.lock:
                 self.paused.pop(token, None)

@@ -77,6 +77,19 @@ def claim(pid, creation, *, retain=None):
                 finish()
 
 
+def excluded_image(path):
+    name = ntpath.basename(path).casefold()
+    return not name.endswith('.exe') or name in SYSTEM_PROCESSES or name in _EXCLUDED
+
+
+class PolicyExcluded(PauseUnavailable):
+    """Known out-of-scope image, silent by policy."""
+
+
+class IdentityChanged(PauseUnavailable):
+    """Verified instance metadata no longer matches."""
+
+
 class OriginUnverified(PauseUnavailable):
     """The direct interactive launcher could not be verified."""
 
@@ -148,22 +161,27 @@ def _verified(owner, sid, session, image, sha256, stop, whitelist):
              and isinstance(sid, str) and sid and whitelist is not None
              and (sha256 is None or isinstance(sha256, str) and re.fullmatch('[0-9a-f]{64}', sha256)))
     path = clamav._path(image)
-    name = ntpath.basename(path).casefold()
-    _require(isinstance(exe, str) and ntpath.normcase(exe) == ntpath.normcase(path)
-             and name.endswith('.exe') and name not in SYSTEM_PROCESSES
-             and name not in _EXCLUDED)
+    if excluded_image(path):
+        raise PolicyExcluded()
+    if not isinstance(exe, str) or ntpath.normcase(exe) != ntpath.normcase(path):
+        raise IdentityChanged()
     snapshot = whitelist.snapshot_id
     _require(snapshot and (sha256 is None or whitelist.allows_hash(sha256) is False))
     win = clamav._Windows()
     windows = ntpath.normcase(win.windows_dir()).rstrip('\\')
-    _require(not ntpath.normcase(path).startswith(windows + '\\'))
+    if ntpath.normcase(path).startswith(windows + '\\'):
+        raise PolicyExcluded()
     kernel, _, _, _ = _api()
     with ExitStack() as stack:
-        target = stack.enter_context(_open_process_instance(
-            pid, expected_creation=(stamp - _EPOCH) / 10_000_000, expected_image=path))
+        try:
+            target = stack.enter_context(_open_process_instance(
+                pid, expected_creation=(stamp - _EPOCH) / 10_000_000, expected_image=path))
+        except PauseUnavailable as exc:
+            raise IdentityChanged() from exc
         handle = int(target)
         critical = w.BOOL()
-        _require(kernel.GetProcessId(handle) == pid and _timestamp(kernel, target) == stamp)
+        if kernel.GetProcessId(handle) != pid or _timestamp(kernel, target) != stamp:
+            raise IdentityChanged()
         logon = _checked_logon(target, sid)
         _require(logon[0] == sid and type(logon[1]) is int and 0 < logon[1] < 0xffffffff
                  and (session is None or session == logon[1]) and _interactive_only(target))
@@ -174,6 +192,8 @@ def _verified(owner, sid, session, image, sha256, stop, whitelist):
             explorer = stack.enter_context(_open_process_instance(
                 parent.pid, expected_creation=parent.create_time(), expected_image=ntpath.join(windows, 'explorer.exe')))
             _require(_EPOCH < _timestamp(kernel, explorer) < stamp and _checked_logon(explorer, sid) == logon)
+        except (PermissionError, psutil.AccessDenied):
+            raise
         except (PauseUnavailable, psutil.Error, OSError, ValueError) as exc:
             raise OriginUnverified('Unverified launcher') from exc
         volume = clamav._dir_chain(win, ntpath.dirname(path), stack, lambda: _require(not stop.is_set()))
@@ -186,8 +206,11 @@ def _verified(owner, sid, session, image, sha256, stop, whitelist):
                  and (sha256 is None or digest == sha256) and win.identity(file, win.info(file)) == version)
         if whitelist.allows_hash(digest) is True:
             raise TrustedImage('Whitelisted image')
-        _require(proc.is_running() and proc.ppid() == parent.pid and parent.is_running()
-                 and _checked_logon(target, sid) == logon and _checked_logon(explorer, sid) == logon
+        if not proc.is_running():
+            raise psutil.NoSuchProcess(pid)
+        if proc.ppid() != parent.pid or not parent.is_running():
+            raise IdentityChanged()
+        _require(_checked_logon(target, sid) == logon and _checked_logon(explorer, sid) == logon
                  and kernel.WaitForSingleObject(int(explorer), 0) == 258
                  and kernel.IsProcessCritical(handle, ctypes.byref(critical)) and not critical.value
                  and kernel.WaitForSingleObject(handle, 0) == 258 and not stop.is_set()

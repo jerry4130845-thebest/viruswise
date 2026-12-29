@@ -148,10 +148,12 @@ def display_service_status(*, include_history=False):
              'observing_etw_running_dm': '批量删除和修改'}.get(state)
     if flags:
         return dict(result, file_guard_active=flags)
-    if state.startswith('observing_etw_degraded') or state.startswith('interrupted'):
+    if state.startswith(('observing_etw_degraded', 'observing_etw_audit', 'observing_etw_blocked', 'interrupted')):
         remaining = {'d': '删除', 'm': '修改', 'dm': '删除和修改'}.get(state.rsplit('_', 1)[-1])
         note = f'仍可暂停批量{remaining}' if remaining else '未确认批量暂停可用'
-        return dict(result, monitor_note='文件防御降级，' + note, file_impaired=True)
+        phase = state.partition('_etw_')[2].split('_')[0]
+        label = {'audit': '部分审计记录缺失', 'blocked': '关键审计失败，相关处置已停用'}.get(phase, '文件采集异常')
+        return dict(result, monitor_note=label + '，' + note, file_impaired=True)
     if state.startswith('failed'):
         return dict(result, monitor_note='文件监控启动失败')
     if state.startswith('observing_etw_stopped'):
@@ -272,11 +274,12 @@ def _history_display(snapshot):
         summary += f' 仅显示最近 {_HISTORY_LIMIT} 条。'
     base, _, observer = file_state.partition('_etw_')
     label = _FILE_STATES.get(base, '未确认')
-    etw = {'running': '运行中', 'degraded': '部分功能受限', 'stopped': '已停止', 'starting': '启动中'}
+    etw = {'running': '运行中', 'degraded': '采集异常或功能受限', 'stopped': '已停止', 'starting': '启动中',
+           'audit': '部分审计记录缺失', 'blocked': '关键审计失败，相关处置已停用'}
     if observer:
         phase, _, mode = observer.partition('_')
         label += ' · 文件监控：' + etw.get(phase, '未确认')
-        mode = mode if base == 'observing' and phase in ('running', 'degraded') else ''
+        mode = mode if base == 'observing' and phase in ('running', 'degraded', 'audit', 'blocked') else ''
         label += ' · ' + {'d': '可暂停批量删除', 'm': '可暂停批量修改',
                           'dm': '可暂停批量删除和修改'}.get(mode, '仅观察')
     return label, _PROCESS_STATES.get(process_state, '未确认'), rows, summary
@@ -318,7 +321,7 @@ class SecurityHistoryPage:
                            aria-label="查看处置过程" color="primary">
                         <q-tooltip>查看处置过程</q-tooltip>
                         <q-menu><div class="q-pa-md" style="max-width:min(85vw,480px);overflow-wrap:anywhere">
-                            <div class="text-caption">事件 {{ props.row.id }}</div>
+                            <div class="text-caption">{{ props.row.event_id ? '事件组' : '事件' }} {{ props.row.id }}</div>
                             <div v-for="(step,i) in props.row.timeline" :key="i" class="q-mt-sm">{{ step }}</div>
                         </div></q-menu>
                     </q-btn>

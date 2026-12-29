@@ -388,8 +388,13 @@ class FileObservation:
         # never process identities or arbitrary log text over the pause endpoint.
         data = self.snapshot()
         states = {source.state() for source in self._sources.values()}
-        impaired = self._guard and getattr(self._guard, 'impaired', False)
-        if impaired or self._failed or 'degraded' in states or self._state == 'interrupted':
+        if self._failed or 'degraded' in states or self._state == 'interrupted':
+            state = 'degraded'
+        elif self._guard and getattr(self._guard, 'audit_disabled', None):
+            state = 'blocked'
+        elif self._guard and getattr(self._guard, 'audit_gap', False):
+            state = 'audit'
+        elif self._guard and getattr(self._guard, 'impaired', False):
             state = 'degraded'
         else:
             state = 'running' if 'running' in states else 'stopped'

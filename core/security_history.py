@@ -2,6 +2,7 @@
 import base64
 import ctypes
 import json
+from itertools import count as counter
 import time
 from datetime import datetime
 import hashlib
@@ -13,6 +14,72 @@ from xml.etree import ElementTree as ET
 
 _NS = '{http://schemas.microsoft.com/win/2004/08/events/event}'
 _MESSAGE = re.compile(r'VirusWise: \[安全事件\] id=([a-zA-Z0-9_.:-]{1,128}) (.{1,2000})')
+
+
+_SEQUENCE = counter()
+_LABELS = {
+    'merged': '同一进程已暂停，本次等待结束',
+    'capacity': '处置名额已满，等待新路径复核', 'busy': '同实例正在核验，等待新路径复核',
+    'critical_busy': '核心文件处置繁忙，需人工核查', 'expired': '复核窗口已过期',
+    'evicted': '等待表已满，淘汰最久未活动记录', 'conflict': '文件归因冲突，撤回证据',
+    'recheck': '收到新路径，重新核验', 'verified': '已核验，准备暂停', 'owned': '未取得独占处置权',
+    'invalid': '处置依据已失效', 'session': '登录会话发生变化', 'timeout': '核验超时，证据过期',
+    'origin': '启动来源不在可核验范围内', 'identity': '目标身份发生变化', 'denied': '权限不足',
+    'gone': '目标进程已退出', 'unverified': '无法核实目标信息', 'error': '处置出现异常',
+    'paused': '已暂停，默认 30 秒后释放', 'extended': '已续挂至 300 秒', 'extend_failed': '续挂失败',
+    'pause_failed': '暂停未成功', 'terminate_failed': '结束进程失败', 'unconfirmed': '已请求结束，未确认退出',
+    'activity': '暂停后观察到新活动', 'threshold': '暂停后独立再次达标',
+    'other_activity': '同期其他进程有活动，仅时间关联', 'other_threshold': '同期其他进程达标，仅时间关联',
+    'loss': '采集中断，无法确认后续活动', 'audit': '关键审计不可写，已停用处置',
+    'stop': '防御停止或策略变更', 'deadline': '等待到期', 'released': '已释放暂停，目标仍存活',
+    'exit': '已释放暂停，目标已退出', 'unknown': '已释放暂停，目标状态未知',
+    'retry': '释放失败，独立看护继续重试', 'allow': '用户选择仅本次放行', 'terminate': '用户确认结束进程',
+    'extend': '用户选择继续挂起', 'terminated': '已确认结束进程', 'inactive': '暂停已失效',
+    'decision': '已收到用户决定', 'finish': '处置结束', 'resumed': '用户放行',
+    'interrupt': '处置中断', 'source': '处置通道不可用', 'repeat': '同映像新实例',
+}
+_STAGES = {'wait': '等待复核', 'verify': '核验中', 'skip': '未暂停', 'paused': '已暂停',
+           'observe': '活动记录', 'decision': '用户决定', 'final': '曾暂停', 'health': '处置停用'}
+
+
+def file_record(incident, channel, pid, stage, code, *, name='', count=0, elapsed=0, related=None,
+                reason=None, decision=None, critical=False, event_id=None):
+    from uuid import uuid4
+    eid = event_id or uuid4().hex
+    severity = 'error' if stage == 'health' or code in ('retry', 'error') else (
+        'warning' if stage in ('skip', 'wait', 'observe') else 'info')
+    data = dict(schema_version=2, event_id=eid, incident_id=incident, related_event_id=related,
+                event_type='critical' if critical else 'batch', channel=channel, pid=pid, name=name,
+                stage=stage, result_code=code, reason=reason, decision=decision, severity=severity,
+                sequence=next(_SEQUENCE), time_ns=time.time_ns(), path_count=count, elapsed_ms=max(0, round(elapsed)))
+    return f'VirusWise: [安全事件] id=vw2-{eid} ' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+
+
+def _file_row(key, body):
+    d = json.loads(body)
+    if (not isinstance(d, dict) or d['schema_version'] != 2 or key != 'vw2-' + d['event_id']
+            or any(not re.fullmatch('[a-f0-9]{32}', d[k]) for k in ('incident_id', 'event_id'))
+            or (d['related_event_id'] is not None and not re.fullmatch('[a-f0-9]{32}', d['related_event_id']))
+            or any(type(d[k]) is not int or not 0 <= d[k] < 2**63
+                   for k in ('pid', 'time_ns', 'sequence', 'path_count', 'elapsed_ms'))
+            or not isinstance(d['name'], str) or len(d['name']) > 100 or any(not c.isprintable() for c in d['name'])):
+        return None
+    verb = {'modify': '修改', 'delete': '删除'}[d['channel']]
+    kind = {'batch': '批量', 'critical': '核心文件'}[d['event_type']]
+    if d['stage'] == 'observe':
+        kind = '文件'
+    title = f"{d['name']}（PID {d['pid']}）{kind}{verb}" if d['pid'] else '文件' + verb + '防御'
+    if d['path_count']:
+        title += f" {d['path_count']} 个不同路径"
+    reason = None if d['decision'] == 'allow' and d['reason'] == 'resumed' else d['reason']
+    parts = [_LABELS[c] for c in (d['decision'], reason, d['result_code']) if c is not None]
+    if d['stage'] == 'paused' and d['result_code'] == 'paused':
+        parts.append(f"阈值至回报 {d['elapsed_ms']} ms")
+    if d['related_event_id']:
+        parts.append('关联事件 ' + d['related_event_id'])
+    when = datetime.fromtimestamp(d['time_ns'] / 1e9).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+    return dict(id='vw2-' + d['incident_id'], event=title.strip(), action=_STAGES[d['stage']],
+                result='；'.join(parts), time=when, event_id=d['event_id'], _order=d['sequence'])
 
 
 def event_source():
@@ -111,12 +178,14 @@ def _row(xml, source, *, entropy=None, private_only=False):
         if not match:
             return None
         key, body = match.groups()
+        if key.startswith('vw2-'):
+            return _file_row(key, body)
         event, action, result = (s.strip() for s in body.rsplit(' · ', 2))
         if not (event and action and result) or any(not c.isprintable() for c in body):
             return None
         return dict(id=key, event=event, action=action, result=result,
                     time=stamp.astimezone().strftime('%Y-%m-%d %H:%M:%S'))
-    except (ET.ParseError, AttributeError, TypeError, ValueError, OverflowError, OSError):
+    except (ET.ParseError, AttributeError, TypeError, ValueError, OverflowError, OSError, KeyError, RecursionError):
         return None
 
 
@@ -132,6 +201,15 @@ def _authorize():
 def _merge_event(rows, row):
     """Newest first from Windows. Keep the latest verdict and bounded earlier steps."""
     latest = rows.setdefault(row['id'], row)
+    if '_order' in row:
+        steps = latest.setdefault('_steps', {})
+        steps[row['_order']] = f"{row['time']}  {row['action']}：{row['result']}（{row['event_id']}）"
+        if len(steps) > 8:
+            del steps[min(steps)]
+        if row['_order'] > latest['_order']:
+            latest.update(row)
+        latest['timeline'] = [steps[k] for k in sorted(steps)]
+        return
     if not re.fullmatch(r'[0-9a-f]{32}', row['id']) or row['event'] != latest['event']:
         return
     timeline = latest.setdefault('timeline', [])

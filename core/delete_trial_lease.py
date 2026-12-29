@@ -122,11 +122,13 @@ def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, lo
     while True:
         note = answer[0] if answer else '未收到提醒答复'
         if cancel.is_set():
-            return f'撤回或停止；{note}'
+            return ('invalid', None) if kind in _BATCH else f'撤回或停止；{note}'
         if pause.target_exited():
-            return f'目标已退出；{note}'
+            return ('gone', None) if kind in _BATCH else f'目标已退出；{note}'
         remaining = pause.deadline - time.monotonic()
         if remaining <= 0 or not pause.active:
+            if kind in _BATCH:
+                return ('deadline' if remaining <= 0 else 'inactive'), None
             return f'到期自动恢复；{note}'
         if kind in _BATCH and note in ('用户提前放行', '继续挂起', '确认结束进程'):
             from core.service_command_guard import _checked_logon
@@ -136,21 +138,23 @@ def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, lo
                 authorized = False
             if not authorized:
                 answer = ['登录会话变更或无法核验，拒绝处置']
+                report('paused', 'session')
                 continue
         if validate() is not True:
-            return f'依据失效；{note}'
+            return ('invalid', None) if kind in _BATCH else f'依据失效；{note}'
         if cancel.is_set() or not pause.active or time.monotonic() >= deadline:
             continue
         if note == '用户提前放行':
-            return note
+            return ('resumed', 'allow') if kind in _BATCH else note
         if kind in _BATCH and note == '继续挂起' and not extended:
             try:
                 pause.extend_once(deadline=deadline)
-            except Exception as exc:
-                answer = [f'续挂失败（{type(exc).__name__}）']
+            except Exception:
+                answer = ['续挂失败']
+                report('paused', 'extend_failed', decision='extend')
                 continue
             extended = True
-            report('extended', '已继续挂起，剩余时间设为 300 秒')
+            report('paused', 'extended', decision='extend')
             deadline, answer = _question(pause, session, label, cancel, kind, extended, logon, details)
             continue
         if kind in _BATCH and note == '确认结束进程':
@@ -158,11 +162,13 @@ def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, lo
                 exited = pause.terminate_confirmed(handle, pid=pid, deadline=deadline)
             except Exception as exc:
                 message = f'结束进程失败（{type(exc).__name__}）'
+                code = 'terminate_failed'
             else:
                 if exited:
-                    return '已确认目标进程退出（用户确认结束）'
+                    return 'terminated', 'terminate'
                 message = '已请求结束进程，未确认退出'
-            report('error', message)
+                code = 'unconfirmed'
+            report('paused', code, decision='terminate')
             # Never replay the decision or release early on a failed termination.
             answer = [message]
             if (retries and not cancel.is_set() and pause.active and time.monotonic() < deadline
@@ -173,18 +179,23 @@ def _wait(pause, session, label, cancel, validate, kind, handle, pid, report, lo
         cancel.wait(min(remaining, 0.1))
 
 
-def _release(pause):
+def _release(pause, *, structured=False):
     for attempt in range(3):
         try:
             pause.close()
             break
         except OSError:
             if attempt == 2:
-                return '恢复失败，独立看护继续重试'
+                return 'retry' if structured else '恢复失败，独立看护继续重试'
     retry = '重试后' if attempt else ''
     try:
-        state = '目标已退出' if pause.target_exited() else '目标仍存活'
+        exited = pause.target_exited()
+        if structured:
+            return 'exit' if exited else 'released'
+        state = '目标已退出' if exited else '目标仍存活'
     except Exception:
+        if structured:
+            return 'unknown'
         state = '无法确认目标状态'
     return f'{retry}已释放本次暂停；{state}'
 
@@ -194,24 +205,36 @@ def run_lease(handle: int, pid: int, session: int, name: str, cancel: threading.
     """Called on a dedicated worker. validate() rechecks the caller's evidence."""
     if (type(session) is not int or not 0 < session < 0xffffffff or cancel.is_set()
             or (kind in _BATCH and (not logon or logon[1] != session))):
-        report('final', '未暂停：无效目标会话或已撤回')
+        if kind in _BATCH:
+            report('skip', 'invalid')
+        else:
+            report('final', '未暂停：无效目标会话或已撤回')
         return
     label = ''.join(c for c in ntpath.basename(name) if c.isprintable())[:96] + f' (PID {pid})'
     try:
         pause = ProcessPause(handle, expected_pid=pid, before_pause=validate, cancel=cancel)
     except Exception as exc:
-        report('final', f'未暂停：{type(exc).__name__}（验证、看护或内核操作未通过）')
+        if kind in _BATCH:
+            denied = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) == 5
+            report('skip', 'denied' if denied else 'pause_failed')
+        else:
+            report('final', f'未暂停：{type(exc).__name__}（验证、看护或内核操作未通过）')
         return
-    reason = '处置中断'
+    reason = ('interrupt', None) if kind in _BATCH else '处置中断'
     try:
-        report('paused', '已暂停，默认 30 秒自动恢复' if kind in _BATCH else '已暂停，最迟 30 秒释放本次暂停')
+        report('paused', 'paused' if kind in _BATCH else '已暂停，最迟 30 秒释放本次暂停')
         try:
             details = describe() if describe else None
         except Exception:
             details = None  # Optional presentation must never interrupt the lease.
         reason = _wait(pause, session, label, cancel, validate, kind, handle, pid, report, logon, details)
     except Exception as exc:
-        reason = f'处置中断（{type(exc).__name__}）'
+        if kind not in _BATCH:
+            reason = f'处置中断（{type(exc).__name__}）'
     finally:
-        result = _release(pause)
-        report('final', f'{reason}；{result}')
+        if kind in _BATCH:
+            result = _release(pause, structured=True)
+            report('final', result, cause=reason[0], decision=reason[1])
+        else:
+            result = _release(pause)
+            report('final', f'{reason}；{result}')
