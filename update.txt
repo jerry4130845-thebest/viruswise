@@ -1,5 +1,2 @@
-中文更新说明
-本次更新提升了功能稳定性，修复了已知问题，并优化了整体使用体验。
-
-English Update Notes
-This update improves stability, fixes known issues, and enhances the overall user experience.
+更新了viruswise不能拦截viruswise的bug
+fixes the bug that viruswise cannot block viruswise
