@@ -373,6 +373,8 @@ begin
     try
       if VWSDeleted then begin
         try
+          { A rollback still restores the exact previous policy. }
+          if UpgradeCommitted then VWSOld.Recovery := True;
           VWSSetPolicy(H);
           if VWSRecheck(H) <> 1 then VWSReject('restore.created-state');
         except

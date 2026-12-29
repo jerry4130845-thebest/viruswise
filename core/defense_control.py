@@ -450,36 +450,33 @@ def _read_recovery(api, handle):
     raise DefenseControlError('custom_recovery', 'Custom Windows service recovery policy; no overwrite allowed', 3)
 
 
-def _write_recovery(api, handle, enabled):
-    # Empty sequence clears the actions; None would leave them unchanged.
+def _write_recovery(api, handle):
     api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_FAILURE_ACTIONS, dict(
-        ResetPeriod=_RECOVERY_RESET if enabled else 0, RebootMsg=None, Command=None,
-        Actions=_RECOVERY_ACTIONS if enabled else ()))
-    if _read_recovery(api, handle) != enabled:
+        ResetPeriod=_RECOVERY_RESET, RebootMsg=None, Command=None,
+        Actions=_RECOVERY_ACTIONS))
+    if not _read_recovery(api, handle):
         raise DefenseControlError('recovery_unverified', 'Could not verify crash recovery; refresh before retrying')
 
 
-def _recovery_control(enabled=None):
+def _recovery_control(*, ensure=False):
     api = _deployment_api()
     command = service_command()
     with _DeploymentHandles(api) as handles:
         manager = handles.own(api.OpenSCManager(None, None, api.SC_MANAGER_CONNECT))
         access = api.SERVICE_QUERY_CONFIG
-        if enabled is not None:
-            access |= api.SERVICE_CHANGE_CONFIG
-            if enabled:
-                access |= api.SERVICE_START  # SCM requires this for SC_ACTION_RESTART.
+        if ensure:
+            access |= api.SERVICE_CHANGE_CONFIG | api.SERVICE_START
         handle = handles.own(api.OpenService(manager, SERVICE_NAME, access))
         _deployment_config(api, handle, command)
         actual = _read_recovery(api, handle)
-        if enabled is not None and actual != enabled:
+        if ensure and not actual:
             _validate_service_deployment()
             _deployment_config(api, handle, command)
             if _read_recovery(api, handle) != actual:
                 raise DefenseControlError('recovery_changed', 'Recovery policy changed; refresh before retrying')
-            _write_recovery(api, handle, enabled)
-            actual = enabled
-    return _result(True, 'recovery_status' if enabled is None else 'recovery_configured',
+            _write_recovery(api, handle)
+            actual = True
+    return _result(True, 'recovery_status' if not ensure else 'recovery_configured',
                    recovery_enabled=actual)
 
 
@@ -491,19 +488,17 @@ def recovery_status():
         return _deployment_failure(exc)
 
 
-def set_recovery(enabled, allow_system_effects=False):
-    """Change only future crash actions; never start, stop or enable a service."""
+def ensure_recovery(*, allow_system_effects=False):
+    """Restore the built-in crash policy only on a verified deployment."""
     try:
         if allow_system_effects is not True:
             raise DefenseControlError('authorization_required', 'Recovery change requires explicit consent', 4)
-        if type(enabled) is not bool:
-            raise DefenseControlError('invalid_service_options', 'Recovery must be a boolean', 2)
-        return _recovery_control(enabled)
+        return _recovery_control(ensure=True)
     except (Exception, KeyboardInterrupt) as exc:
         return _deployment_failure(exc)
 
 
-def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, delay_seconds=None, recovery=True):
+def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, delay_seconds=None):
     """Register this deployment, never start it or reconfigure an existing service."""
     requested = False
     rollback = None
@@ -511,8 +506,6 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
         if allow_system_effects is not True:
             raise DefenseControlError('authorization_required', 'Install requires allow_system_effects=True', 4)
         options = service_install_options(mode, cli_enabled, delay_seconds)
-        if type(recovery) is not bool:
-            raise DefenseControlError('invalid_service_options', 'Recovery must be a boolean', 2)
         api = _deployment_api()
         command = service_command()
         with _DeploymentHandles(api) as handles:
@@ -532,7 +525,7 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
             try:
                 handle = handles.own(api.CreateService(
                     manager, SERVICE_NAME, SERVICE_NAME, api.SERVICE_QUERY_CONFIG |
-                    api.SERVICE_CHANGE_CONFIG | DELETE_ACCESS | (api.SERVICE_START if recovery else 0),
+                    api.SERVICE_CHANGE_CONFIG | DELETE_ACCESS | api.SERVICE_START,
                     api.SERVICE_WIN32_OWN_PROCESS, api.SERVICE_DISABLED,
                     api.SERVICE_ERROR_NORMAL, command, None, 0, None, None, None))
             except Exception as exc:
@@ -549,8 +542,8 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
                 api.ChangeServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION, policy)
                 if api.QueryServiceConfig2(handle, api.SERVICE_CONFIG_DESCRIPTION) != policy:
                     raise DefenseControlError('service_error', 'Could not verify service CLI policy')
-                if _read_recovery(api, handle) != recovery:
-                    _write_recovery(api, handle, recovery)
+                if not _read_recovery(api, handle):
+                    _write_recovery(api, handle)
                 start_type = api.SERVICE_DEMAND_START if mode == 'manual' else api.SERVICE_AUTO_START
                 _change_start_type(api, handle, start_type)
                 if mode == 'delayed':
@@ -567,7 +560,7 @@ def install(allow_system_effects=False, *, mode='manual', cli_enabled=True, dela
                 except (Exception, KeyboardInterrupt):
                     rollback = 'unconfirmed'
                 raise
-        return _result(True, 'installed', install_requested=True, recovery_enabled=recovery, **verified)
+        return _result(True, 'installed', install_requested=True, recovery_enabled=True, **verified)
     except (Exception, KeyboardInterrupt) as exc:
         result = _deployment_failure(exc)
         result['install_requested'] = requested

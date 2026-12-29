@@ -724,7 +724,9 @@ def _copy_cached_zip(win, stage, path, candidate, check, progress):
 def _verified_zip(win, stage, path, cache, check, progress):
     check()
     try:
-        temp_cache = _cli._path(ntpath.join(win.known_folder(_LOCAL_APP_DATA), "Temp", _TEMP_CACHE))
+        from utils.storage_paths import temp_override
+        parent = temp_override() or ntpath.join(win.known_folder(_LOCAL_APP_DATA), "Temp")
+        temp_cache = _cli._path(ntpath.join(parent, _TEMP_CACHE))
     except (OSError, ValueError):
         temp_cache = None
     if temp_cache and _copy_cached_zip(win, stage, path, ntpath.join(temp_cache, _TEMP_ZIP), check, progress):
@@ -1001,4 +1003,3 @@ def deploy_clamav(*, cache_root=None, existing=None, cancel_event=None, progress
         if isinstance(exc, _BadDatabase):
             result['status'] = 'failed'
         return result
-

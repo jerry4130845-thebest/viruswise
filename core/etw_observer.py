@@ -20,6 +20,20 @@ _HISTORY = .500
 _LIMIT = 16384
 
 
+class _Gap(threading.Event):
+    """Keep the first diagnostic per capture, without logging from native callbacks."""
+    def __init__(self):
+        super().__init__()
+        self._first = None
+        self._reason_lock = threading.Lock()
+
+    def set(self, reason="unspecified"):
+        with self._reason_lock:
+            if self._first is None:
+                self._first = reason
+        super().set()
+
+
 def _windows(paths):
     api = C.WinDLL('kernel32', use_last_error=True)
     freq = C.c_longlong()
@@ -256,7 +270,7 @@ class _Observer:
             if self._thread is not None or not (self._roots or self._files):
                 return
             self._stop.clear()
-            self._gap = threading.Event()
+            self._gap = _Gap()
             self._thread = threading.Thread(target=self._run, name='ETW-observer', daemon=True)
             self._thread.start()
 
@@ -284,7 +298,7 @@ class _Observer:
     def lost(self):
         gap = self._gap
         if gap is not None:
-            gap.set()
+            gap.set('directory_monitor')
 
     def _run(self):
         events = queue.Queue(maxsize=4096)
@@ -292,18 +306,33 @@ class _Observer:
         stats = {}
         losses = 0
         sink = self._evidence
+        channel = 'modify' if self._writes else 'delete'
 
-        def invalidate():
+        def diagnostic():
+            origin = gap._first or ('capture_error' if stats.get('errors') else 'native')
+            return (f'{channel} 缺口={origin}，'
+                    f"ETW事件丢失={stats.get('events_lost', 0)}，缓冲丢失={stats.get('buffers_lost', 0)}，"
+                    f"采集错误={stats.get('errors', 0)}，队列={events.qsize()}/{events.maxsize}")
+
+        def invalidate(action='loss'):
             nonlocal sink
             callback, sink = sink, None  # Fail closed until the next start().
             if callback is not None:
                 try:
-                    callback('loss', None, None, None, None)
+                    callback(action, None, None, None, None)
                 except Exception:
                     self._report('证据撤回通知失败')
 
         def evidence(action, key, owner, count, stamp, *, trigger=None):
             if sink is None:
+                return
+            if action == 'retract' and not self._trial_scope:
+                # A concurrent gap must not swallow an already established conflict.
+                try:
+                    sink(action, key, owner, count, stamp)
+                except Exception as exc:
+                    gap.set('retract_callback:' + type(exc).__name__)
+                    invalidate('conflict')
                 return
             if self._stop.is_set() or gap.is_set() or stats.get('errors') or (
                     stats.get('events_lost') or stats.get('buffers_lost')):
@@ -320,8 +349,8 @@ class _Observer:
                         # Snapshot only matching rows; formatting stays off the observer thread.
                         samples = tuple(row.sample for row in rows if row.sample)
                         sink(action, key, owner, count, stamp, samples=samples, trigger_sample=trigger.sample)
-            except Exception:
-                gap.set()
+            except Exception as exc:
+                gap.set('evidence_callback:' + type(exc).__name__)
                 invalidate()
 
         scope = trial = None
@@ -365,7 +394,7 @@ class _Observer:
                     try:
                         events.put_nowait((target[0], stamp, pid, target[1], sample))
                     except queue.Full:
-                        gap.set()
+                        gap.set('queue_full')
 
             def enqueue(path, stamp, pid):
                 target = select(path)
@@ -388,6 +417,7 @@ class _Observer:
                 while not self._stop.is_set():
                     if stats.get('errors'):
                         invalidate()
+                        self._report(diagnostic())
                         raise OSError('capture')
                     total = stats.get('events_lost', 0) + stats.get('buffers_lost', 0)
                     if gap.is_set() or total != previous:
@@ -401,7 +431,7 @@ class _Observer:
                         matcher.reset()
                         publish()
                         if first_gap:
-                            self._report(self.status())
+                            self._report(self.status() + '；' + diagnostic())
                     # The general observer still aggregates across all protected paths.
                     # Never combine its counters with the one authorized directory.
                     selected = self._trial_scope() if sink and self._trial_scope else None
@@ -426,7 +456,7 @@ class _Observer:
                                 trial.tick(now, interrupted)
                             matcher.tick(now, interrupted)
                     except OverflowError:
-                        gap.set()
+                        gap.set('matcher_capacity')
                     publish()
                     if not item and (matcher.pending or (trial and trial.pending)):
                         time.sleep(.002)
@@ -456,7 +486,7 @@ class DeleteObserver(_Observer):
                 return
             row = decode(version, payload)
             if not row:
-                gap.set()
+                gap.set('delete_decode')
                 return
             issuer = pid if tid and row[1] == tid and pid != 0xffffffff else 0
             submit(select(row[3]), stamp / freq, issuer)

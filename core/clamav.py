@@ -510,9 +510,14 @@ class _Windows:
                                                            self.c.sizeof(flags)))
 
     @contextmanager
-    def extraction_scratch(self, check, issues, *, interactive=False):
-        local = self.known_folder("f1b32785-6fba-4fcf-9d55-7b8e7f157091")  # FOLDERID_LocalAppData
-        parent = _path(ntpath.join(local, "Temp"))
+    def extraction_scratch(self, check, issues, *, interactive=False, parent=None):
+        if parent is None:
+            from utils.storage_paths import temp_override
+            parent = temp_override()
+        if not parent:
+            local = self.known_folder("f1b32785-6fba-4fcf-9d55-7b8e7f157091")  # FOLDERID_LocalAppData
+            parent = ntpath.join(local, "Temp")
+        parent = _path(parent)
         name = "VirusWise-ClamAV-" + uuid.uuid4().hex
         path = _path(ntpath.join(parent, name))
         with ExitStack() as dirs:
@@ -1957,8 +1962,11 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
             with ExitStack() as scratch_space:
                 if interactive and scope is not None:
                     return finish("unavailable", "setup_error")
+                from utils.storage_paths import temp_override
+                temp_parent = temp_override() or ""  # Snapshot the preference for the entire scan.
                 scratch = scratch_space.enter_context(
-                    win.extraction_scratch(check, scan.issues, interactive=True) if interactive else win.scratch(root))
+                    win.extraction_scratch(check, scan.issues, interactive=interactive, parent=temp_parent)
+                    if interactive or temp_parent else win.scratch(root))
                 with open(ntpath.join(scratch, 'openssl.cnf'), 'xb'):
                     pass  # no environment- or installation-wide OpenSSL config
                 prepared = None
@@ -2015,7 +2023,7 @@ def scan_clamav(path, *, engine_dir, database_dir, deadline, cancel_event, logge
                     if consent:
                         try:
                             extraction = scratch_space.enter_context(
-                                win.extraction_scratch(check, scan.issues, interactive=interactive))
+                                win.extraction_scratch(check, scan.issues, interactive=interactive, parent=temp_parent))
                         except (OSError, ValueError):
                             scan.issues.add("archive_setup_error")  # still scan non-archives
                     seal_start = time.monotonic_ns()

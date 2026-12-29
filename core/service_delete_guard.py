@@ -45,7 +45,8 @@ def _file_lines(samples, trigger, critical, clean):
 class FileGuard:
     LIMIT = 8
 
-    def __init__(self, policy, sid, whitelist, authorized, source_ready, log):
+    def __init__(self, policy, sid, whitelist, authorized, source_ready, log, *, policy_current=None):
+        self.policy_current = policy_current
         self.policy, self.sid, self.whitelist = policy, sid, whitelist
         self.authorized, self.source_ready, self.log = authorized, source_ready, log
         self.lock = threading.Lock()
@@ -64,12 +65,20 @@ class FileGuard:
         self.writer.start()
 
     def eligible(self, kind):
+        return self._valid_policy(kind, holding=False)
+
+    def _valid_policy(self, kind, *, holding):
         try:
-            return bool(not self.closed and kind not in self.disabled and self.snapshot
+            # The monitor can report interrupted before its loss callback arrives.
+            # A confirmed lease needs current policy, not a new stream of events.
+            lease = holding and self.policy_current is not None
+            return bool(not self.closed and kind not in self.audit_disabled
+                        and (lease or kind not in self.disabled) and self.snapshot
                         and self.policy['enforce_' + kind] and self.sid
                         and self.sid == self.policy['enforce_sid']
                         and self.whitelist.snapshot_id == self.snapshot
-                        and self.authorized() and self.source_ready(kind))
+                        and self.authorized()
+                        and (self.policy_current() if lease else self.source_ready(kind)))
         except Exception:
             return False
 
@@ -170,7 +179,7 @@ class FileGuard:
 
     def _disable(self, kind, reason='loss'):
         with self.lock:
-            if kind in self.disabled or self.closed:
+            if self.closed or kind in self.audit_disabled or (kind in self.disabled and reason == 'loss'):
                 return
             self.disabled.add(kind)
             if reason == 'audit':
@@ -182,7 +191,9 @@ class FileGuard:
                     prior = self.pending.pop(key)
                     self._note(prior[2], kind, key[1][0], 'skip', reason)
             for (channel, _), (_, cancel, _) in self.active.items():
-                if channel == kind:
+                if channel == kind and not cancel.is_set():
+                    if reason == 'loss' and cancel.did_pause and self.policy_current is not None:
+                        continue
                     cancel.reason = reason
                     cancel.set()
 
@@ -207,8 +218,8 @@ class FileGuard:
         # No process queries, registry reads, logging or UI on the matcher thread.
         if kind not in ('delete', 'modify'):
             return
-        if action == 'loss':
-            self._disable(kind)
+        if action in ('loss', 'conflict'):
+            self._disable(kind, action)
             return
         token = kind, key
         with self.lock:
@@ -254,6 +265,7 @@ class FileGuard:
                 return
             cancel = threading.Event()
             cancel.did_pause = False
+            cancel.grace = True
             cancel.rechecked = not critical and prior is not None
             cancel.incident = prior[2] if cancel.rechecked else uuid4().hex
             if cancel.rechecked:
@@ -274,6 +286,7 @@ class FileGuard:
         name = ''.join(c for c in ntpath.basename(owner[2]) if c.isprintable())[:100].replace(' · ', ' ・ ')
         reason = ('核心文件' if critical else '批量') + {'delete': '删除', 'modify': '修改'}[kind]
         digest = None
+        deferred_final = None
 
         def describe():
             # Called after suspension. Only the verified desktop receives these labels.
@@ -295,6 +308,7 @@ class FileGuard:
             return {'summary': summary, 'lines': lines}
 
         def report(stage, code, *, decision=None, cause=None):
+            nonlocal deferred_final
             now = time.perf_counter()
             eid = uuid4().hex
             related = None
@@ -316,10 +330,19 @@ class FileGuard:
                     self.paused.pop(token, None)
                 if cause in (None, 'invalid', 'interrupt'):
                     cause = getattr(cancel, 'reason', cause)
+                # Drop the post-release grace only after confirmed abnormal release.
+                if (stage == 'final' and code in ('released', 'exit', 'unknown')
+                        and cause in ('loss', 'audit', 'conflict', 'invalid', 'interrupt', 'stop')):
+                    cancel.grace = False
             try:
-                self.log(file_record(cancel.incident, kind, pid, stage, code, event_id=eid,
+                record = file_record(cancel.incident, kind, pid, stage, code, event_id=eid,
                                      critical=critical, name=name, count=count, elapsed=(now-stamp)*1000,
-                                     related=related, decision=decision, reason=cause))
+                                     related=related, decision=decision, reason=cause)
+                if stage == 'final' and not cancel.grace:
+                    # Do not hold the process claim while waiting for the event log.
+                    deferred_final = record
+                else:
+                    self.log(record)
             except Exception:
                 self._disable(kind, 'audit')
 
@@ -329,13 +352,13 @@ class FileGuard:
                 return
             with pin_business(owner, self.sid, self.whitelist, cancel) as (handle, session, digest):
                 def valid():
-                    return (not cancel.is_set() and self.eligible(kind)
+                    return (not cancel.is_set() and self._valid_policy(kind, holding=cancel.did_pause)
                             and self.whitelist.allows_hash(digest) is False)
 
                 if cancel.rechecked:
                     report('verify', 'recheck')
                 with claim(pid, psutil.Process(pid).create_time(),
-                           retain=lambda: cancel.did_pause) as owned:
+                            retain=lambda: cancel.did_pause and cancel.grace) as owned:
                     if not owned:
                         report('skip', 'owned')
                         return
@@ -374,3 +397,8 @@ class FileGuard:
             with self.lock:
                 self.paused.pop(token, None)
                 self.active.pop(token, None)
+            if deferred_final is not None:
+                try:
+                    self.log(deferred_final)
+                except Exception:
+                    self._disable(kind, 'audit')

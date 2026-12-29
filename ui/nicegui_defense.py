@@ -831,15 +831,14 @@ class DefensePage:
             ui.label('桌面行为积分仅提醒；批量及核心文件暂停需服务授权和身份核验。首次手动启动前请在白名单页录制并核实可信程序。').classes(_TEXT_STYLE)
             if self._behavior is not None:
                 ui.label().classes(_TEXT_STYLE).bind_text_from(self._behavior, 'status')
-            ui.label('首次安装为手动启动，默认开启崩溃恢复。仅对异常退出重试两次（10 秒、60 秒），正常停止不恢复。'
+            ui.label('首次安装为手动启动，崩溃恢复固定开启。仅对异常退出重试两次（10 秒、60 秒），正常停止不恢复。'
                      '卸载前需先明确停止，只移除当前部署的服务注册。').classes(_TEXT_STYLE)
             self._service_provision_status = ui.label().classes(_TEXT_STYLE)
             self._service_action_status = ui.label().props('role=status').classes(_TEXT_STYLE)
             self._service_buttons = {}
             with ui.row().classes('flex-wrap gap-2'):
                 for action, label in (('install', '安装服务'), ('uninstall', '卸载服务'),
-                                      ('enable', '改为手动启动'), ('start', '启动服务'), ('stop', '停止服务'),
-                                      ('recover_on', '启用崩溃恢复'), ('recover_off', '关闭崩溃恢复')):
+                                      ('enable', '改为手动启动'), ('start', '启动服务'), ('stop', '停止服务')):
                     self._service_buttons[action] = ui.button(label, on_click=partial(self._service_action, action)).props(_ACTION_STYLE)
             self._update_service_buttons()
 
@@ -854,8 +853,6 @@ class DefensePage:
         if result.get('ok') is not True or result.get('deployment_matches') is not True:
             return tuple(actions)
         state, mode = result.get('service_state'), result.get('startup_mode')
-        if state in ('running', 'stopped') and _service_admin() and not self._policy_busy:
-            actions.extend(('recover_on', 'recover_off'))
         rights = result.get('control_rights', {})
         if state == 'stopped':
             if mode == 'disabled' and rights.get('enable') is True:
@@ -899,8 +896,6 @@ class DefensePage:
         provision = action in _SERVICE_PROVISION_ACTIONS
         text = {
             'install': '为当前部署安装 Windows 防御服务并开启崩溃恢复？手动启动，不会启动服务，也不会覆盖同名服务。',
-            'recover_on': '允许 Windows 在服务异常退出后最多重启两次？正常停止不会触发，不改变开机启动方式。',
-            'recover_off': '关闭当前部署的服务崩溃恢复？不会停止正在运行的服务。',
             'uninstall': '卸载已停止的 Windows 防御服务？只移除当前部署的服务注册，不删除文件、白名单或策略。',
             'enable': '允许手动启动此服务？这不会设置开机自启，也不会启动服务。',
             'start': '使用当前账户已保存的白名单启动服务？已授权且通过核验的行为可触发暂停；不更改开机名单。',
@@ -924,20 +919,6 @@ class DefensePage:
             if confirmed is not True or not self._session_available() or generation != self._activation:
                 return
             from core import defense_control
-            if action in ('recover_on', 'recover_off'):
-                if not _service_admin():
-                    return
-                enabled = action == 'recover_on'
-                result = await run.io_bound(partial(defense_control.set_recovery, enabled, allow_system_effects=True))
-                if not self._closed:
-                    if result.get('ok') and result.get('recovery_enabled') is enabled:
-                        text = '已启用崩溃恢复。' if enabled else '已关闭崩溃恢复。'
-                    elif result.get('code') == 'custom_recovery':
-                        text = '检测到自定义恢复策略，未覆盖。'
-                    else:
-                        text = '未能确认恢复策略，请检查服务归属和权限。'
-                    self._service_action_status.set_text(text)
-                return
             if provision:
                 current = await run.io_bound(service_status)
                 if not self._session_available() or generation != self._activation:

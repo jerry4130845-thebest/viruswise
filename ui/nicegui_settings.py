@@ -3,7 +3,8 @@ import asyncio
 from collections.abc import Callable, Mapping
 from functools import partial
 
-from nicegui import ui
+from nicegui import app, ui
+from webview import FileDialog
 
 from core.clamav_pool import THREAD_KEY, auto_limit, cpu_limit, read_limit
 from core.scanning import CLAMAV_BOOST_KEY, CLAMAV_MULTICORE_KEY, clamav_boost_enabled, clamav_multicore_enabled
@@ -13,6 +14,7 @@ from ui.nicegui_preferences import (
     desktop_close_action, desktop_preferences_from_config,
 )
 from utils.config import load_config, save_config
+from utils.storage_paths import TEMP_KEY, INSTALLER_KEY, validate_folder
 
 
 AUTO_QUARANTINE_KEY = 'nicegui_auto_quarantine_v1'
@@ -191,6 +193,22 @@ class SettingsPage:
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button(_text('取消', 'Cancel'), on_click=self._multicore_consent.close).props('flat rounded autofocus')
                 ui.button(_text('确认开启', 'Enable'), on_click=self._confirm_multicore).props('rounded unelevated')
+        with settings_card('存储路径', icon='folder_open'), settings_card_body():
+            ui.label('选择已有的本地文件夹，保存后从下次任务生效。留空保存即可恢复默认。').classes('vw-muted text-sm')
+            self._folders = {}
+            self._folder_actions = []
+            for key, label, default in ((TEMP_KEY, '软件 TEMP 目录', '默认：系统指定的私有扫描区及本地 Temp'),
+                                        (INSTALLER_KEY, '更新安装包目录', '默认：用户主目录下的 Downloads')):
+                with ui.row().classes('w-full items-center gap-2 flex-wrap'):
+                    field = ui.input(label, placeholder=default).props('outlined clearable').classes('grow min-w-48')
+                    self._folders[key] = field
+                    self._folder_actions.append(ui.button('选择', icon='folder_open',
+                        on_click=partial(self._choose_folder, key)).props('flat no-caps'))
+                    self._folder_actions.append(ui.button('保存', icon='save',
+                        on_click=partial(self._save_folder, key)).props('rounded unelevated no-caps'))
+                if key == TEMP_KEY:
+                    ui.label('用于扫描工作区、压缩包解压和 ClamAV 部署缓存。请选择 NTFS 分区。').classes('vw-muted text-sm')
+            self._folder_status = ui.label().props('role=status').classes('text-sm break-all')
         self._developer_options = settings_card('开发者选项')
         with self._developer_options, settings_card_body():
             ui.label('「扫描详情」中已显示 ClamAV 性能诊断。关闭开发者模式即可隐藏。').classes('vw-muted text-sm')
@@ -201,6 +219,39 @@ class SettingsPage:
                 self._preview_button.props('rounded unelevated no-caps')
         self._toggle_developer()
         self.refresh()
+
+    async def _choose_folder(self, key):
+        if self._restricted or not self._prefs_loaded:
+            return
+        window = app.native.main_window
+        if window is None:
+            self._folder_status.set_text('请在桌面窗口中选择文件夹，或直接输入完整路径。')
+            return
+        try:
+            paths = await window.create_file_dialog(FileDialog.FOLDER, allow_multiple=False)
+            if paths and self._prefs_loaded and not self._restricted:
+                self._folders[key].set_value(paths[0])
+                self._folder_status.set_text('已选择，点击对应的保存按钮生效。')
+        except (OSError, RuntimeError, AttributeError):
+            self._folder_status.set_text('无法打开文件夹选择器，请直接输入路径。')
+
+    def _save_folder(self, key):
+        if self._restricted or not self._prefs_loaded:
+            return
+        field = self._folders[key]
+        value = field.value or ''
+        label = '软件 TEMP' if key == TEMP_KEY else '更新安装包'
+        try:
+            if value:
+                value = validate_folder(value, temporary=key == TEMP_KEY, writable=True)
+        except ValueError as exc:
+            self._folder_status.set_text(f'{label}目录未保存：{exc}')
+            return
+        if not save_config({key: value}):
+            self._folder_status.set_text('保存失败，请检查本机设置文件权限。')
+            return
+        field.set_value(value)
+        self._folder_status.set_text(f'{label}目录已保存：{value}' if value else f'{label}目录已恢复默认。')
 
     def open_virustotal(self) -> None:
         """Reveal the key form when opened from the VirusTotal scan view."""
@@ -398,6 +449,11 @@ class SettingsPage:
         except (OSError, UnicodeError, ValueError):
             config = None
         self._prefs_loaded = config is not None
+        for key, field in self._folders.items():
+            field.set_value((config or {}).get(key, ''))
+        for control in (*self._folders.values(), *self._folder_actions):
+            control.set_enabled(self._prefs_loaded and not self._restricted)
+        self._folder_status.set_text('' if self._prefs_loaded else '无法读取存储路径。')
         self._refresh_desktop(config)
         self._set_safe_browsing_status(config)
         self._saved_sensitive = config is not None and config.get(_SENSITIVE_KEY) is True

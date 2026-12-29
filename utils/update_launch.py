@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from utils import update_checker, updater, user_storage
+from utils.storage_paths import installer_folder
 
 _MANIFEST = r'Software\VirusWise\OfflineSetup\80F161EE-6735-43D7-B559-316A090B8477'
 _SCOPES = {'machine': '/ALLUSERS', 'user': '/CURRENTUSER'}
@@ -63,7 +64,7 @@ def _locked_package(path):
             yield stream
 
 
-def launch(candidate, scope, cancel):
+def launch(candidate, scope, cancel, *, expected_path=None):
     """No caller-supplied path, arguments, or shell commands."""
     if scope not in _SCOPES or installed_scope() != scope:
         raise updater.UpdateError('安装范围无法确认，请手动更新。')
@@ -78,7 +79,10 @@ def launch(candidate, scope, cancel):
     name = f'viruswise_installer_v{candidate.version}{suffix}.exe'
     if asset.name != name:
         raise updater.UpdateError('安装包名称不匹配。')
-    path = updater._single_file(Path.home() / 'Downloads' / name)
+    path = installer_folder() / name
+    if expected_path is not None and path != expected_path:
+        raise updater.UpdateError('安装包目录已更改，请重新下载并校验。')
+    path = updater._single_file(path)
     expected = updater._expected_package(asset.size, asset.sha256)
     with _locked_package(path) as stream:
         updater._verify_package_stream(stream, asset.size, expected)

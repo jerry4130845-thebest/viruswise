@@ -4,7 +4,6 @@ import hashlib
 import json
 import webbrowser
 from collections.abc import Callable
-from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit
 
@@ -14,6 +13,7 @@ from yarl import URL
 
 from core.defense_control import status_for_ui
 from utils import update_checker, update_launch, updater
+from utils.storage_paths import installer_folder
 from versions import CURRENT_CHANNEL, CURRENT_VERSION
 
 _REPOSITORY_URL = f'https://github.com/{update_checker.REPOSITORY}'
@@ -90,7 +90,7 @@ def _save_installer(candidate, cancel, progress):
     asset = candidate.installer
     if not asset or not asset.sha256 or cancel.is_set():
         raise updater.UpdateError('下载已取消或缺少 SHA-256。')
-    folder = updater.safe_path(Path.home() / 'Downloads', kind='dir')
+    folder = installer_folder()
     path = folder / asset.name
     url = f'{update_checker.RELEASES_URL}/download/{candidate.tag}/{asset.name}'
     try:
@@ -348,7 +348,7 @@ class AboutPanel:
                 return
             self._download_status.set_text('正在锁定并复验安装包…')
             try:
-                launched = await asyncio.to_thread(update_launch.launch, candidate, scope, cancel)
+                launched = await asyncio.to_thread(update_launch.launch, candidate, scope, cancel, expected_path=path)
             except OSError:
                 self._download_status.set_text('安装包锁定或启动失败，请检查文件和运行权限。')
                 return
@@ -364,7 +364,7 @@ class AboutPanel:
                 self._download_status.set_text(f'{label}：{exc}')
         except (aiohttp.ClientError, OSError, ValueError, RecursionError):
             if not self._stopping:
-                self._download_status.set_text('请重新检查发布信息、网络和 Downloads 目录权限。')
+                self._download_status.set_text('请重新检查发布信息、网络和更新安装包目录权限。')
         finally:
             cancel_requested = cancel.is_set()
             cancel.set()

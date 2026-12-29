@@ -1094,6 +1094,9 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
 
         try:
             check_localsystem()
+            from core.defense_control import ensure_recovery
+            if not ensure_recovery(allow_system_effects=True).get('ok'):
+                servicemanager.LogInfoMsg('VirusWise: crash recovery policy not verified; check service health.')
             if len(self.baseline_args) == 1:
                 # SCM starts (boot or Services UI) use only the published machine policy.
                 try:
@@ -1160,7 +1163,8 @@ class VirusWiseService(win32serviceutil.ServiceFramework):
                 from core.service_file_monitor import FileObservation
                 def guard_factory(policy, source_ok):
                     from core.service_delete_guard import FileGuard
-                    return FileGuard(policy, account, self.whitelist, file_authorized, source_ok, log_event)
+                    return FileGuard(policy, account, self.whitelist, file_authorized, source_ok, log_event,
+                                     policy_current=file_observation.policy_current)
 
                 file_observation = FileObservation(etw_log=servicemanager.LogInfoMsg, guard_factory=guard_factory)
                 file_observation.start()
