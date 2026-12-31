@@ -244,7 +244,7 @@ class Desktop:
                 ui.button('以普通权限重启', icon='restart_alt', on_click=self._on_standard_restart).props('flat no-caps')
             ui.label(CURRENT_VERSION).classes('vw-muted text-sm')
         with ui.element('div').classes('vw-shell'):
-            with ui.column().classes('vw-nav'):
+            with ui.column().classes('vw-nav').style('max-height: calc(100vh - 80px); overflow-y: auto; flex-wrap: nowrap'):
                 ui.label('侧边栏').classes('vw-kicker px-3 pb-2')
                 nav = {name: ui.button(t(label), icon=icon, on_click=lambda name=name: navigate(name))
                        for name, label, icon in (
@@ -253,6 +253,7 @@ class Desktop:
                            ('downloads', '下载扫描', 'file_download'),
                            ('quarantine', PENDING_TITLE, 'inventory_2'),
                            ('whitelist', '白名单', 'verified_user'),
+                           ('browser', '浏览器保护', 'shield'),
                            ('security', '安全日志', 'policy'),
                            ('tools', '工具与维护', 'build'),
                            ('settings', '设置', 'settings'),
@@ -292,6 +293,12 @@ class Desktop:
                     self._quarantine = QuarantinePage(restricted_reason=self._restricted_reason)
                 with ui.column().classes('w-full gap-4') as whitelist:
                     self._whitelist = DefensePage(restricted_reason=self._restricted_reason, view='whitelist')
+                with ui.column().classes('w-full gap-4') as browser:
+                    if self._restricted_reason is None:
+                        from ui import nicegui_browser_guard
+                        nicegui_browser_guard.render()
+                    else:
+                        ui.label('受限模式下浏览器保护不可用。')
                 with ui.column().classes('w-full gap-4') as security:
                     self._security = SecurityHistoryPage(restricted_reason=self._restricted_reason, health=self._health)
                 with ui.column().classes('w-full gap-4') as tools:
@@ -320,7 +327,7 @@ class Desktop:
                 self._scan.refresh_controls()
 
         pages = dict(home=home, scan=scan, downloads=downloads, quarantine=quarantine,
-                     whitelist=whitelist, security=security, tools=tools, settings=settings, about=about)
+                     whitelist=whitelist, browser=browser, security=security, tools=tools, settings=settings, about=about)
         page_controllers = dict(tools=self._tools, quarantine=self._quarantine,
                                 whitelist=self._whitelist, security=self._security, settings=self._defense)
         page_refreshes = dict(settings=self._defense.refresh, security=self._security.refresh,
@@ -407,6 +414,8 @@ class Desktop:
 
             ui.timer(0.5, notification_click)
         self._client = ui.context.client
+        if self._restricted_reason is None:
+            nicegui_browser_guard.start()
         if self._defense_alert is not None:
             from ui.nicegui_defense_alert import install_alerts
             if self._service_alerts is not None:

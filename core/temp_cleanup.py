@@ -168,8 +168,8 @@ class _Windows:
             if output.value:
                 self.free(output)
 
-    def volume_root(self, drive):
-        if self.drive_type(drive + "\\") != 3:  # DRIVE_FIXED
+    def volume_root(self, drive, *, inventory=False):
+        if self.drive_type(drive + "\\") not in ((2, 3, 6) if inventory else (3, 6)):
             raise _Skip("unsafe_root")
         handle = self.create("\\\\?\\" + drive + "\\", _FILE_TRAVERSE | _FILE_READ_ATTRIBUTES,
                              _SHARE_RW, None, 3, 0x02200000, None)  # BACKUP_SEMANTICS, OPEN_REPARSE_POINT
@@ -251,7 +251,7 @@ class _Windows:
         if not 0 < basic.written <= cutoff:
             raise _Skip("recent")
         return (self.identity(handle), basic.created, basic.written, basic.changed, basic.attrs,
-                info.size)
+                 max(0, info.allocated), info.size)
 
     def entries(self, handle):
         buf = ct.create_string_buffer(64 * 1024)
@@ -328,6 +328,12 @@ def _local_temp(api):
     return ntpath.join(api.folder(_LOCAL_APP_DATA), "Temp")
 
 
+def effective_temp():
+    buf = ct.create_unicode_buffer(32768)
+    get_temp = _bind(ct.WinDLL('kernel32'), 'GetTempPathW', w.DWORD, w.DWORD, w.LPWSTR)
+    return buf.value.rstrip(os.sep) if 0 < get_temp(len(buf), buf) < len(buf) else ''
+
+
 def _is_under(path, base):
     path, base = ntpath.normcase(path), ntpath.normcase(base)
     try:
@@ -359,17 +365,17 @@ def _new_api():
 
 
 @contextmanager
-def _open_root(api, *, rule_root=None, system_rule=False, vendor_probe=False):
+def _open_root(api, *, rule_root=None, system_rule=False, vendor_probe=False, inventory=False):
     with ExitStack() as stack:
         try:
             root = _local_temp(api) if rule_root is None else rule_root
             drive, tail = ntpath.splitdrive(root)
             parts = tail.split("\\")[1:]
             if (not re.fullmatch(r"[A-Za-z]:", drive) or not tail.startswith("\\") or
-                    len(parts) < (1 if vendor_probe else 2) or (rule_root is None and parts[-1].casefold() != "temp") or
+                    len(parts) < (1 if vendor_probe or inventory else 2) or (rule_root is None and parts[-1].casefold() != "temp") or
                     any(not _valid_name(p) or p.casefold() in _RESERVED for p in parts)):
                 raise _Skip("unsafe_root")
-            handle = api.volume_root(drive)
+            handle = api.volume_root(drive, inventory=True) if inventory else api.volume_root(drive)
             stack.callback(api.close, handle)
             # A SUBST drive or a non-volume namespace cannot serve as the root of descent.
             if not re.fullmatch(r"\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\", api.final_path(handle, 1)):
@@ -397,6 +403,22 @@ def _open_root(api, *, rule_root=None, system_rule=False, vendor_probe=False):
                              ntpath.join(system_paths[1], 'Intel', 'DSA', 'Downloads'))
                 if ntpath.normcase(root) not in {ntpath.normcase(p) for p in locations}:
                     raise _Skip('unsafe_root')
+            elif inventory:
+                # Inventory-only callers never receive authority to delete outside the profile.
+                known = {ntpath.join(system.value, "Minidump"),
+                         *(ntpath.join(system_paths[1], "Microsoft", "Windows", "WER", leaf)
+                           for leaf in ("ReportArchive", "ReportQueue"))}
+                temp = effective_temp()
+                if ntpath.basename(temp).casefold() in ('temp', 'tmp'):
+                    known.add(temp)
+                from core.cleanup_catalog import redirected_caches
+                known.update(target for _, _, target in redirected_caches())
+                redirected = os.getenv("GRADLE_USER_HOME")
+                if redirected and ntpath.isabs(redirected) and ntpath.splitdrive(redirected)[0]:
+                    known.update(ntpath.join(redirected, leaf) for leaf in
+                                 ("caches", "daemon", "wrapper/dists", ".tmp"))
+                if ntpath.normcase(root) not in {ntpath.normcase(p) for p in known}:
+                    raise _Skip("unsafe_root")
             elif system_rule:
                 permitted = {ntpath.normcase(ntpath.join(system_paths[0], leaf))
                              for leaf in ("Temp", "Logs\\DISM", "Panther")}
